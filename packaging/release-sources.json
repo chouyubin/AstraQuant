@@ -313,6 +313,7 @@
     "src/aq_next/research/team_runtime.py",
     "src/aq_next/research/tool_records.py",
     "src/aq_next/research/tradingagents_runner.py",
+    "src/aq_next/research/weixin_report_archive.py",
     "src/aq_next/runtime.py",
     "src/aq_next/runtime_activity.py",
     "src/aq_next/runtime_paths.py",

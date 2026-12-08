@@ -1226,6 +1226,7 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
     if claimed is None:
         return None
     task, run = claimed
+    original_read_only = tier_of_task(task) == "research_only"
     started = clock.monotonic()
     for attempt in range(3):
         if stop and stop():
@@ -1339,6 +1340,9 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
                     task["status"] = "PAUSED" if succeeded else "FAILED"
                 elif task["status"] == "MISSED":
                     task["status"] = "ACTIVE"
+        from aq_next.research.weixin_report_archive import retain_read_only_report
+
+        retain_read_only_report(state, run, research_only=original_read_only, now=moment)
         _save(team_store, state)
     return task, run
 

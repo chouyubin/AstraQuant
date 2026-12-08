@@ -1104,18 +1104,10 @@ class Workbench:
         return ack
 
     def _personal_weixin_report(self, store, run_id, thread):
+        from aq_next.research.weixin_report_archive import read_report
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
-        from aq_next.weixin_delivery import safe_weixin_run_text
 
-        runs = SandboxMultiAgentStore(self.root, store.account_id).status()["scheduled_task_runs"]
-        for run in reversed(runs):
-            if (run.get("run_id") == run_id and run.get("status") == "COMPLETED" and
-                    (run.get("tier_outcome") or {}).get("tier") == "research_only"):
-                bound = run.get("weixin_delivery_thread")
-                if (bound == thread if bound else
-                        run.get("origin_mode") == "scheduled" and run.get("notify_weixin")):
-                    return safe_weixin_run_text(run.get("summary"), None)
-        return None
+        return read_report(SandboxMultiAgentStore(self.root, store.account_id), run_id, thread)
 
     def _personal_weixin_events(self, store, *, fills=None):
         from aq_next.ashare_symbol_resolver import AshareSymbolResolver

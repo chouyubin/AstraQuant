@@ -238,6 +238,7 @@ def _default_state(account_id: str) -> dict[str, Any]:
         "default_chat_model": None,
         "scheduled_tasks": [],
         "scheduled_task_runs": [],
+        "weixin_report_archive": [],
         "watchlist_items": {},
         "auto_trade_revisions": {},
         "close_stop_intents": {},
