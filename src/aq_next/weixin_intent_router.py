@@ -26,3 +26,19 @@ def route_weixin(text):
 def quote_query(text):
     match = _QUOTE.fullmatch(text.strip())
     return match[1] if match else None
+
+
+def ad_hoc_research_kind(text):
+    """Strictly opt in known read-only heavy requests; never reinterpret a mixed write."""
+    from aq_next.research.short_term_screener import screening_size
+
+    text = text.strip(" 。！!？?")
+    if re.fullmatch(r"(?:请|帮我)?完整盘后复盘", text):
+        return "close_review"
+    if re.fullmatch(r"(?:请|帮我)?多角色研判\s*[0-9]{6}\.(?:SH|SZ|BJ)", text):
+        return "team"
+    if screening_size(text) and re.fullmatch(
+            r"(?:请|帮我)?(?:找|选|筛选|挑选)\s*(?:[1-9][0-9]?|[一二两三四五])\s*(?:只|支)"
+            r"(?:适合)?(?:短线|短期|动量)(?:买入)?(?:的)?(?:股票|标的|股)", text):
+        return "short_term"
+    return None

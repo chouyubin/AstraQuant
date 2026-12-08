@@ -1046,12 +1046,30 @@ class Workbench:
             action, payload, authorization, sandbox_account=store.account_id, events=events,
             events_since=lambda cursor: self._personal_weixin_events(store, fills=store.fills_since(cursor)),
             report_lookup=lambda run_id, thread: self._personal_weixin_report(store, run_id, thread),
+            enqueue=lambda *a, **kw: self._enqueue_personal_weixin_research(store, *a, **kw),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
             open_thread=lambda: self._personal_weixin_thread(store),
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
+
+    def _enqueue_personal_weixin_research(self, store, thread, request_id, text, *, existing_only=False):
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_durable_queue import enqueue_research
+        from aq_next.weixin_intent_router import ad_hoc_research_kind
+
+        if not (kind := ad_hoc_research_kind(text)):
+            return None
+        if not existing_only and (not store.status()["active"] or
+                self.personal_weixin.notification_thread(store.account_id) != thread):
+            return "请先启用本地模拟沙盒和微信通知，这条只读任务尚未受理。"
+        team = SandboxMultiAgentStore(self.root, store.account_id)
+        ack = enqueue_research(team, thread=thread, request_id=request_id, goal=text, kind=kind,
+                               now=datetime.now(timezone.utc), existing_only=existing_only)
+        if ack and not existing_only:
+            self._sync_local_sandbox_autopilot(store, team)
+        return ack
 
     def _personal_weixin_report(self, store, run_id, thread):
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
@@ -1532,6 +1550,15 @@ class Workbench:
         from aq_next.sandbox_agent_runtime import run_configured_sandbox_agent_turn
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
 
+        if task.get("ad_hoc_kind"):
+            if task["weixin_delivery_thread"] != self.personal_weixin.notification_thread(store.account_id):
+                return {"status": "FAILED", "error_code": "WEIXIN_BINDING_CHANGED",
+                        "reply": "微信绑定已变更，只读任务未继续。"}
+            if task["ad_hoc_kind"] == "close_review":
+                from aq_next.sandbox_dispatch_actions import post_close_brief
+
+                result = post_close_brief(store, team_store)
+                return {"status": "SUCCESS", "reply": result["summary"]}
         route = team_store.bind_cloud_context(settings, {}, weixin=True)
         terminal = getattr(self, "_scheduled_market_terminal", None)
         if terminal is None:

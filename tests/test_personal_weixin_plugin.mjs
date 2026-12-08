@@ -200,3 +200,29 @@ test("uses Tencent outbound with the bound peer and records failed channel sends
     ...["empty", "error", "suppressed", "group"].map((id) => ({ id, ok: false, error: "WEIXIN_DELIVERY_FAILED" })),
   ]);
 });
+
+test("routes supported slash commands and claims terminal delivery before sending", async (t) => {
+  const id = "TASKRUN-DEADBEEFDEADBEEF";
+  let finished;
+  const done = new Promise((resolve) => { finished = resolve; });
+  const { request, service, requests } = await fixture(t, {
+    poll: () => ({ body: { deliveries: [{ id, text: "报告结果", account_id: CONTEXT.accountId,
+                                           sender_id: CONTEXT.conversationId }] } }),
+    claim: () => ({ body: { claimed: true } }),
+    send: async () => ({ channel: CHANNEL, messageId: "test-sent", outcome: "sent" }),
+    ack: () => { finished(); return { body: { ok: true } }; },
+  });
+  const trace = "/trace #DEADBEEFDEADBEEF";
+  assert.ok((await request({ ...EVENT, content: trace }, CONTEXT)).handled);
+  assert.equal(requests[0].body.text, trace);
+  let timeout;
+  try {
+    service.start();
+    await Promise.race([done, new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("no ack")), 2000); })]);
+  } finally {
+    clearTimeout(timeout);
+    await service.stop();
+  }
+  assert.deepEqual(requests.map(({ action }) => action), ["message", "poll", "claim", "ack"]);
+  assert.deepEqual(requests.at(-1).body, { id, ok: true });
+});

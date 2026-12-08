@@ -15,6 +15,10 @@ import threading
 import time
 
 from aq_next.weixin_formatter import mobile_text as _mobile_text, report_page
+from aq_next.weixin_durable_queue import (
+    can_send, expire_claims, fail_delivery, prune_transport_state, requires_claim,
+)
+from aq_next.weixin_watchdog import bridge_heartbeat, record_bridge_poll
 from aq_next.weixin_confirmation_gate import (
     HARD_ACTIONS, begin_hard_confirmation, hard_ticket, new_code as _new_code,
 )
@@ -24,7 +28,7 @@ from aq_next.sandbox_dispatch_actions import order_status_text as _order_status_
 
 QR_MANAGEMENT = {"qr-start", "qr-status", "qr-verify", "qr-cancel"}
 MANAGEMENT = {"status", "enable", "disable", "test-notification"} | QR_MANAGEMENT
-BRIDGE = {"message", "poll", "ack"}
+BRIDGE = {"message", "poll", "claim", "ack"}
 PAIRING_SECONDS = 600
 CONFIRM_SECONDS = 600
 DELIVERY_RETRY_SECONDS = 900
@@ -301,6 +305,7 @@ class PersonalWeixin:
             "connection_file": str(self.connection_file) if enabled else None,
             "notifications_enabled": state.get("notifications_enabled", False) and enabled,
             "last_delivery": state.get("last_delivery"),
+            "bridge_heartbeat": bridge_heartbeat(state, time.time()) if matches_account else "UNOBSERVED",
             "account_changed": enabled and not matches_account,
             "pairing_expires_at": expires if expires and expires > time.time() and not bound else None,
         }
@@ -572,7 +577,7 @@ class PersonalWeixin:
             return None
 
     def bridge(self, action, payload, authorization, *, sandbox_account, events, chat, submit, open_thread, record_reply,
-               events_since=None, decide=None, report_lookup=None):
+               events_since=None, decide=None, report_lookup=None, enqueue=None):
         with self._lease.operation(), self._lock:
             state = self._read()
             token = authorization.removeprefix("Bearer ")
@@ -584,14 +589,16 @@ class PersonalWeixin:
             if action == "message":
                 if isinstance(payload.get("text"), str) and token in payload["text"]:
                     raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
-                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup)
+                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup, enqueue)
             if action == "poll" and not payload:
                 return self._poll(state, events, events_since)
+            if action == "claim":
+                return self._claim_delivery(state, payload)
             if action == "ack":
                 return self._ack(state, payload)
             raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
 
-    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None):
+    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None, enqueue=None):
         if (set(payload) != {"account_id", "sender_id", "message_id", "text"}
                 or not all(_identifier(payload[k]) for k in ("account_id", "sender_id", "message_id"))
                 or not isinstance(payload["text"], str) or not 0 < len(payload["text"].strip()) <= 2000):
@@ -608,9 +615,11 @@ class PersonalWeixin:
             previous = state["messages"][command]
             if previous["fingerprint"] != fingerprint:
                 raise PersonalWeixinError("PERSONAL_WEIXIN_MESSAGE_CONFLICT", 409)
-            return _reply(previous.get(
-                "reply",
-                "这条消息已接收，结果待核对。请在桌面沙盒的「个人微信会话」和「账本」核对回执或委托，核对前请勿重发。",
+            reply = previous.get("reply")
+            if not reply and enqueue is not None and state.get("thread"):
+                reply = enqueue(state["thread"], command, text, existing_only=True)
+            return _reply(reply or (
+                "这条消息已接收，结果待核对。请在桌面沙盒的「个人微信会话」和「账本」核对回执或委托，核对前请勿重发。"
             ))
 
         if not binding:
@@ -627,11 +636,9 @@ class PersonalWeixin:
         else:
             # Persist the claim before executing commands against a separate store.
             # In-flight claims remain fenced after a restart.
-            state["messages"][command] = {"fingerprint": fingerprint}
-            for delivery in state["deliveries"].values():
-                delivery.pop("retry_at", None)
-            if state.get("last_delivery"):
-                state["last_delivery"]["retry_at"] = None
+            now = time.time()
+            prune_transport_state(state, now)
+            state["messages"][command] = {"fingerprint": fingerprint, "at": now}
             self._save(state)
             history_command, is_receipt = command, False
             try:
@@ -644,6 +651,8 @@ class PersonalWeixin:
                 elif text in {"待审提案", "查看待审提案"}:
                     result = "\n".join(_proposal_notice(state, event) for event in events().values()
                                        if isinstance(event, dict) and "proposal_id" in event) or "当前没有待审提案。"
+                elif enqueue is not None and (accepted := enqueue(state["thread"], command, text)):
+                    result = accepted
                 else:
                     result, history_command, is_receipt = self._execute(state, text, command, chat, submit, record_reply, decide)
             except LocalSandboxError as exc:
@@ -654,7 +663,7 @@ class PersonalWeixin:
                     result = f"{result}（{exc.code}）"
             if state.get("thread") and text and not text.startswith("绑定") and history_command:
                 record_reply(state["thread"], history_command, message=original_text, reply=result, receipt=is_receipt)
-        state["messages"][command] = {"fingerprint": fingerprint, "reply": result}
+        state["messages"][command] = {"fingerprint": fingerprint, "reply": result, "at": time.time()}
         self._save(state)
         return _reply(result)
 
@@ -1075,7 +1084,11 @@ class PersonalWeixin:
                 text = _proposal_notice(state, event)
             else:
                 text = _mobile_text(event)
-            deliveries[event_id] = {"id": event_id, **binding, "text": text}
+            deliveries[event_id] = {"id": event_id, **binding, "text": text, "at": time.time()}
+        now = time.time()
+        housekeeping = prune_transport_state(state, now)
+        housekeeping |= record_bridge_poll(state, now)
+        housekeeping |= expire_claims(state, now)
         if fresh:
             state["seen_events"] = list(current)
             if events_since is not None:
@@ -1083,14 +1096,24 @@ class PersonalWeixin:
                 state["seen_events"] = [key for key in current if not key.startswith("SBX-F-")]
                 if latest_fill:
                     state["seen_events"].append(latest_fill)
+        if fresh or housekeeping:
             self._save(state)
-        now = time.time()
         ready = [
-            {key: value for key, value in row.items() if key != "retry_at"}
-            for row in deliveries.values()
-            if row.get("retry_at", 0) <= now
+            {key: row[key] for key in ("id", "account_id", "sender_id", "text")}
+            for row in deliveries.values() if can_send(row, now)
         ]
         return {"deliveries": ready[:20]}
+
+    def _claim_delivery(self, state, payload):
+        if set(payload) != {"id"} or not _identifier(payload["id"]) or not requires_claim(payload["id"]):
+            raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
+        now = time.time()
+        row = state["deliveries"].get(payload["id"])
+        if not row or not state.get("binding") or not state["notifications_enabled"] or not can_send(row, now):
+            return {"claimed": False}
+        row["send_claimed_at"] = now
+        self._save(state)
+        return {"claimed": True}
 
     def _ack(self, state, payload):
         if (set(payload) not in ({"id", "ok"}, {"id", "ok", "error"})
@@ -1101,17 +1124,21 @@ class PersonalWeixin:
         if delivery_id not in state["deliveries"]:
             return {"ok": True}
         now = int(time.time())
-        retry_at = None
+        retry_at, error = None, None
         if payload["ok"]:
             if match := re.fullmatch(r"TASKRUN-([A-F0-9]{16})", delivery_id):
                 state["latest_research_delivery"] = {"run_id": match[1], "at": time.time()}
             del state["deliveries"][delivery_id]
         else:
-            retry_at = now + DELIVERY_RETRY_SECONDS
-            state["deliveries"][delivery_id]["retry_at"] = retry_at
+            row = state["deliveries"][delivery_id]
+            if requires_claim(delivery_id):
+                retry_at, error = fail_delivery(row, now, ambiguous=payload.get("error") == "WEIXIN_DELIVERY_UNKNOWN")
+            else:
+                retry_at, error = now + DELIVERY_RETRY_SECONDS, "WEIXIN_DELIVERY_FAILED"
+                row["retry_at"] = retry_at
         state["last_delivery"] = {
             "id": delivery_id, "ok": payload["ok"], "at": now, "retry_at": retry_at,
-            "error": None if payload["ok"] else "WEIXIN_DELIVERY_FAILED",
+            "error": error,
         }
         self._save(state)
         return {"ok": True}

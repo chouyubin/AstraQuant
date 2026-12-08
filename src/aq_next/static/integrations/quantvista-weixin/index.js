@@ -64,7 +64,8 @@ function messageHandler(path) {
     const content = typeof event.content === "string" ? event.content.trim() : "";
     if (!content) return;
     const command = /^\/qv(?:\s+([\s\S]*))?$/u.exec(content);
-    if (!command && (content.startsWith("/") || event.isGroup !== false)) return;
+    const localCommand = /^\/(?:last|trace(?: +#?[A-F0-9]{16})?|memory|new)$/iu.test(content);
+    if (!command && (!localCommand && content.startsWith("/") || event.isGroup !== false)) return;
     const reply = (text) => ({ handled: true, text });
     // Tencent 2.4.10 puts the authenticated from_user_id in OriginatingTo and To.
     // The host exposes that peer as conversationId. SenderId can be absent.
@@ -109,6 +110,15 @@ function notificationService(api, path) {
   async function poll(signal) {
     const connection = await readConnection(path);
     if (!connection) return;
+    for (const [id, saved] of sentAwaitingAck) {
+      if (saved.accountScope !== connection.token) {
+        sentAwaitingAck.delete(id);
+        continue;
+      }
+      if ((await post(connection, "ack", { id, ok: true }, BRIDGE_TIMEOUT_MS, signal))?.ok === true) {
+        sentAwaitingAck.delete(id);
+      }
+    }
     const { deliveries } = await post(connection, "poll", {}, BRIDGE_TIMEOUT_MS, signal);
     if (!Array.isArray(deliveries)) throw new Error("WEIXIN_DELIVERIES_INVALID");
     for (const delivery of deliveries) {
@@ -120,10 +130,19 @@ function notificationService(api, path) {
           typeof text === "string" && text.trim()) {
         // Retain a successful send until the bridge acknowledges it.
         const envelope = JSON.stringify([accountId, to, text]);
-        if (sentAwaitingAck.get(id) !== envelope) {
+        if (sentAwaitingAck.get(id)?.envelope !== envelope) {
+          const claimedRoute = /^TASKRUN-[A-F0-9]{16}$/u.test(id);
+          let sendStarted = false;
+          let claimRequested = false;
           try {
             const outbound = await api.runtime.channel.outbound.loadAdapter(CHANNEL);
-            const result = await outbound?.sendText?.({
+            if (typeof outbound?.sendText !== "function") throw new Error("WEIXIN_ADAPTER_UNAVAILABLE");
+            if (claimedRoute) {
+              claimRequested = true;
+              if ((await post(connection, "claim", { id }, BRIDGE_TIMEOUT_MS, signal))?.claimed !== true) continue;
+            }
+            sendStarted = true;
+            const result = await outbound.sendText({
               cfg: api.runtime.config.current(),
               accountId,
               to,
@@ -131,13 +150,16 @@ function notificationService(api, path) {
             });
             if (result?.channel === CHANNEL && identifier(result.messageId) &&
                 result.ok !== false && (!result.outcome || result.outcome === "sent")) {
-              sentAwaitingAck.set(id, envelope);
+              sentAwaitingAck.set(id, { envelope, accountScope: connection.token });
+            } else if (claimedRoute) {
+              ack.error = "WEIXIN_DELIVERY_UNKNOWN";
             }
           } catch {
-            // The bridge keeps a failed delivery pending and exposes its status.
+            if (claimRequested && !sendStarted) continue;
+            if (claimedRoute && sendStarted) ack.error = "WEIXIN_DELIVERY_UNKNOWN";
           }
         }
-        if (sentAwaitingAck.get(id) === envelope) ack = { id, ok: true };
+        if (sentAwaitingAck.get(id)?.envelope === envelope) ack = { id, ok: true };
       }
       const result = await post(connection, "ack", ack, BRIDGE_TIMEOUT_MS, signal);
       if (result?.ok !== true) throw new Error("WEIXIN_ACK_INVALID");

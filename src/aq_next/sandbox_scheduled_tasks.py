@@ -1485,8 +1485,9 @@ def weixin_run_due(run, moment):
         return False
     if run["status"] == "QUEUED":
         return True
+    lease = timedelta(seconds=120) if run.get("origin_mode") == "ad_hoc" else _RUN_LEASE
     return (run["status"] == "RUNNING" and
-            moment >= datetime.fromisoformat(run.get("started_at") or run["executed_at"]) + _RUN_LEASE)
+            moment >= datetime.fromisoformat(run.get("started_at") or run["executed_at"]) + lease)
 
 
 def _claim_queued_weixin_run(team_store, moment):
@@ -1498,6 +1499,14 @@ def _claim_queued_weixin_run(team_store, moment):
             if not weixin_run_due(run, moment):
                 continue
             task = _find_task(state["scheduled_tasks"], run["task_id"])
+            ad_hoc = run.get("origin_mode") == "ad_hoc"
+            if ad_hoc and run["status"] == "QUEUED" and run.get("ad_hoc_goal"):
+                run.update(status="RUNNING", started_at=moment.isoformat(), executed_at=moment.isoformat())
+                claim = ({"task_id": run["task_id"], "goal": run["ad_hoc_goal"], "read_only": True,
+                          "execution_tier": "research_only", "ad_hoc_kind": run.get("ad_hoc_kind"),
+                          "weixin_delivery_thread": run["weixin_delivery_thread"]}, dict(run))
+                dirty = True
+                break
             pinned_task = (task and task.get("updated_at") == run.get("task_revision")
                            and tier_of_task(task) == "research_only")
             if run["status"] == "QUEUED" and pinned_task:
@@ -1523,14 +1532,18 @@ def run_due_scheduled_tasks(team_store, *, run_agent, now: datetime | None = Non
     claimed = _claim_queued_weixin_run(team_store, detected) if not (stop and stop()) else None
     results = []
     if claimed:
-        queued = _run_task(team_store, claimed[0]["task_id"], run_agent, detected, mode="run_now",
+        mode = "ad_hoc" if claimed[0].get("ad_hoc_kind") else "run_now"
+        queued = _run_task(team_store, claimed[0]["task_id"], run_agent, detected, mode=mode,
                            stop=stop, origin_channel="weixin", claimed=claimed)
         if queued:
             task, run = queued
-            results.append(_finalize_task_run(
-                team_store, task, run, sandbox_store=sandbox_store, quote_fetcher=quote_fetcher,
-                moment=detected, mode="run_now", origin_channel="weixin",
-            ))
+            if mode == "ad_hoc":
+                results.append(run)  # Never enters any tier executor or touches account order state.
+            else:
+                results.append(_finalize_task_run(
+                    team_store, task, run, sandbox_store=sandbox_store, quote_fetcher=quote_fetcher,
+                    moment=detected, mode=mode, origin_channel="weixin",
+                ))
     with team_store._lock:
         tasks = team_store._load_unlocked()["scheduled_tasks"]
     due = [task["task_id"] for task in tasks if should_poll_scheduled_task(task, detected, team_store.profile_root)]

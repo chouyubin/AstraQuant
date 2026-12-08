@@ -38,7 +38,7 @@ def select_schemas(schemas, goal, *, scheduled):
         groups = ("operations", "portfolio")
     elif not scheduled and re.search(r"持仓|余额|资金|统计|盈亏|复盘|系统体检", goal):
         groups = ("portfolio", "research")
-    elif re.search(r"ETFs?|基金|股友圈|公告|新闻|消息|财报|研报|概览", goal, re.I):
+    elif re.search(r"ETFs?|基金|股友圈|公告|新闻|消息|财报|研报|概览|多角色", goal, re.I):
         groups = ("research", "screening")
     else:
         groups = ("screening", "research")
@@ -47,6 +47,7 @@ def select_schemas(schemas, goal, *, scheduled):
         (r"ETF", ("pingan_etf_filter",)), (r"基金", ("pingan_mutual_funds",)),
         (r"股友圈", ("pingan_guyouquan",)), (r"公告|新闻|消息", ("pingan_news", "get_stock_decision_brief")),
         (r"研报", ("search_research_documents", "pingan_research_reports")),
+        (r"多角色", ("invoke_team_research",)),
         (r"收盘|复盘", ("get_post_close_brief", "run_eod_review")),
         (r"热股|短线|选股", ("submit_screening_candidates", "screen_short_term_candidates", "screen_watchlist_quotes")),
         (r"平仓|清仓", ("propose_close_position",)), (r"撤单", ("cancel_sandbox_order",)),
