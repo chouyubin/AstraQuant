@@ -742,7 +742,7 @@ def _failure(detail, trace=()):
 def run_sandbox_agent_turn(message, *, llm_invoker, tools=None, pingan_client=None,
                            native_invoker=None, read_only=False, accepts_remaining=False,
                            on_event=None, cancel_event=None, memory=None, allow_proposals=None,
-                           emit_dispatch=True, emit_terminal=True, task_mode=None, compact_tools=False):
+                           emit_dispatch=True, emit_terminal=True, task_mode=None, compact_tools=False, light_budget=False):
     """Run Chat Completions tools or Structured JSON ReAct within one turn budget."""
     def emit(kind, **payload):
         if on_event is not None:
@@ -757,7 +757,7 @@ def run_sandbox_agent_turn(message, *, llm_invoker, tools=None, pingan_client=No
             message, llm_invoker=llm_invoker, tools=tools, pingan_client=pingan_client,
             native_invoker=native_invoker, read_only=read_only, accepts_remaining=accepts_remaining,
             emit=emit, cancel_event=cancel_event, memory=memory, allow_proposals=allow_proposals,
-            task_mode=task_mode, compact_tools=compact_tools,
+            task_mode=task_mode, compact_tools=compact_tools, light_budget=light_budget,
         )
     except AgentCancelled:
         result = {"status": "CANCELLED", "detail": "REQUEST_CANCELLED",
@@ -831,7 +831,8 @@ def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, 
 
 
 def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, read_only,
-              accepts_remaining, emit, cancel_event, memory, allow_proposals, task_mode=None, compact_tools=False):
+              accepts_remaining, emit, cancel_event, memory, allow_proposals, task_mode=None,
+              compact_tools=False, light_budget=False):
     callbacks = dict(tools or {})
     if not allow_proposals:
         callbacks = {name: callback for name, callback in callbacks.items() if name not in _PROPOSALS}
@@ -886,7 +887,12 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     attempts = TurnToolAttempts()
     native_supports_choice = _accepts_tool_choice(native_invoker) if native_invoker is not None else False
     turn_started = monotonic()
-    deadline = turn_started + (_SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT)
+    step_budget, seconds = MAX_AGENT_STEPS, _SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT
+    if light_budget:
+        from aq_next.weixin_intent_router import LIGHT_TIMEOUT_SECONDS, LIGHT_TOOL_STEPS
+
+        step_budget, seconds = LIGHT_TOOL_STEPS, LIGHT_TIMEOUT_SECONDS
+    deadline = turn_started + seconds
     input_tokens = output_tokens = None
 
     def unwrap(raw):
@@ -956,8 +962,8 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     force_tool_next = task_mode == "scheduled" and not any(row["ok"] for row in trace) and bool(schemas)
     saved_first_reply = None
     no_tool_preview = None
-    max_total_trace = prefetched_count + MAX_AGENT_STEPS
-    while model_turns <= MAX_AGENT_STEPS + (1 if nudged else 0):
+    max_total_trace = prefetched_count + step_budget
+    while model_turns <= step_budget + (1 if nudged else 0):
         _check_cancelled(cancel_event)
         if not synthesis and any(row["ok"] for row in trace) and (
                 len(trace) >= max_total_trace or deadline - monotonic() < 8):
@@ -1720,12 +1726,15 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             snippets = library.search_relevant(message[:160], limit=4, notes_only=True)
             if snippets:
                 context["knowledge"] = [{"text": snippet.snippet} for snippet in snippets]
+    from aq_next.weixin_intent_router import route_weixin
+
     result = run_sandbox_agent_turn(
         message, llm_invoker=invoke, tools=callbacks, pingan_client=pingan,
         native_invoker=native, read_only=read_only, accepts_remaining=True,
         memory=_memory_prompt(context), on_event=on_event, cancel_event=cancel_event,
         allow_proposals=allow_proposals, emit_dispatch=on_event is None, emit_terminal=on_event is None,
         task_mode=task_mode, compact_tools=channel == "weixin" or task_mode == "scheduled",
+        light_budget=channel == "weixin" and task_mode != "scheduled" and route_weixin(message) == "L1",
     )
     if result.get("status") == "SUCCESS" and not read_only:
         listed = result.get("verified_symbols") or ()

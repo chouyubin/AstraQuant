@@ -30,6 +30,12 @@ def post(base, path, payload=None, **headers):
         return error.code, json.load(error)
 
 
+def confirm_text(card):
+    found = re.search(r"回复：确认 ([0-9]{4})(?![0-9])", card)
+    assert found, card
+    return "确认 " + found[1]
+
+
 @contextmanager
 def http_sandbox(profile):
     with ProfileLease.acquire(profile) as lease:
@@ -179,10 +185,13 @@ def test_sandbox_confirmation_survives_interjection_and_rejects_old_terms(tmp_pa
             assert "已绑定" in send("bind", "绑定 " + enabled["pairing_code"])
             assert "每只还是合计" in send("clarify", "这两只买100股")
             first_exec = send("stage", "每只100股")
-            assert "回复：确认 " not in first_exec and "沙盒委托" in first_exec
+            assert "沙盒委托" in first_exec
             second_exec = send("stage-2", "买比亚迪")
-            assert "回复：确认 " not in second_exec and "沙盒委托" in second_exec
+            assert "沙盒委托" in second_exec
             assert send("cash", "查现金") == "现金查询"
+            assert not workbench._local_sandbox_store().status()["orders"]
+            send("confirm-1", confirm_text(first_exec))
+            send("confirm-2", confirm_text(second_exec))
             assert len(workbench._local_sandbox_store().status()["orders"]) == 2
             return
         else:
@@ -406,12 +415,15 @@ def test_weixin_pairing_orders_notifications_and_revoke(tmp_path, monkeypatch, s
         order_text = "买入 紫金矿业 100股 限价10元"
         rc, receipt = message("draft", order_text)
         assert rc == 200, receipt
-        assert "回复：确认 " not in receipt["text"]
-        assert "/qv" not in receipt["text"]
-        assert "沙盒委托" in receipt["text"] and "行情" in receipt["text"] and "已成交" not in receipt["text"]
+        assert "/qv" not in receipt["text"] and "沙盒委托" in receipt["text"]
         assert message("draft", "/qv " + order_text)[1] == receipt
         sandbox = workbench._local_sandbox_store()
-        assert sandbox.status()["fills"] == []
+        assert sandbox.status()["fills"] == sandbox.status()["orders"] == []
+        assert "四位确认码" in message("bare", "确认")[1]["text"]
+        code = confirm_text(receipt["text"])
+        placed = message("confirm-draft", code)[1]["text"]
+        assert "行情" in placed and "已成交" not in placed
+        assert message("repeat-new-id", code)[1]["text"] == placed
         assert len(sandbox.status()["orders"]) == 1
         rc, malformed = message("malformed-confirm", "确认 WX-123")
         assert rc == 200 and "回复：确认 " not in malformed["text"]
@@ -504,7 +516,7 @@ def test_weixin_pairing_orders_notifications_and_revoke(tmp_path, monkeypatch, s
         order_id = pending["order"]["order_id"]
         rc, cancel = message("cancel", f"撤单 {order_id}")
         assert rc == 200 and order_id in cancel["text"]
-        cancel_code = re.search(r"回复：确认 ([0-9]{6})$", cancel["text"])[1]
+        cancel_code = re.search(r"回复：确认 ([0-9]{4})$", cancel["text"])[1]
         assert next(row["state"] for row in sandbox.status()["orders"] if row["order_id"] == order_id) == "PENDING"
         rc, receipt = message("confirm-cancel", "确认 " + cancel_code)
         assert rc == 200 and order_id in receipt["text"] and "已撤单" in receipt["text"]
@@ -519,7 +531,7 @@ def test_weixin_pairing_orders_notifications_and_revoke(tmp_path, monkeypatch, s
         assert bridge("poll")[0] == 401
 
 
-@pytest.mark.parametrize("text", ["确认清空自选", "确认安排恢复 12345678", "确认动态规则 ABCDEF12",
+@pytest.mark.parametrize("text", ["确认安排恢复 12345678", "确认动态规则 ABCDEF12",
                                   "确认创建规则 AABBCCDD", "确认 WX-123"])
 def test_weixin_dispatches_non_code_confirmation(text):
     from aq_next.personal_weixin import PersonalWeixin
@@ -557,10 +569,10 @@ def test_weixin_pending_proposals_push_decide_and_replay(tmp_path, sandbox_marke
                 "status": "PENDING", "side": "BUY", "action": "BUY",
             })
         deliveries = bridge("poll", {})["deliveries"]
-        codes = {row["id"]: re.search(r"回复：批准 ([0-9]{6}) 或 忽略 \1", row["text"])[1] for row in deliveries}
+        codes = {row["id"]: re.search(r"回复：确认 ([0-9]{4}) 或 忽略 \1", row["text"])[1] for row in deliveries}
         assert codes.keys() == {"approve", "dismiss"} and len(set(codes.values())) == 2
         assert not store.status()["orders"]
-        assert "请核对" in send("wrong-verb", "确认 " + codes["approve"])
+        assert "四位确认码" in send("wrong-verb", "确认")
         assert "已忽略提案" in send("ignore", "忽略 " + codes["dismiss"])
         receipt = send("approve", "批准 " + codes["approve"])
         assert "已批准提案" in receipt and "SBX-O-" in receipt
@@ -600,6 +612,7 @@ def test_weixin_partial_watchlist_order_rejects_one_then_retries_only_that_ticke
         assert message("list", "看看我的自选")[0] == 200
         rc, batch = message("batch", "这两只分别买入100股，限价10元")
         assert rc == 200 and "601899.SH" in batch["text"], batch
+        rc, batch = message("batch-confirm", confirm_text(batch["text"]))
         assert "SANDBOX_INSUFFICIENT_CASH" in batch["text"]
         assert "603992.SH" in batch["text"] and "被拒绝" in batch["text"]
         assert "重试失败项" in batch["text"]
@@ -623,7 +636,9 @@ def test_weixin_partial_watchlist_order_rejects_one_then_retries_only_that_ticke
             "action": "deposit", "amount": "2000.00", "command_key": "isolated-retry-funds",
         })
         rc, retry_receipt = message("retry-failed", "重试失败项")
-        assert rc == 200 and "603992.SH" in retry_receipt["text"] and "行情" in retry_receipt["text"], retry_receipt
+        assert rc == 200 and "603992.SH" in retry_receipt["text"], retry_receipt
+        rc, retry_receipt = message("retry-confirm", confirm_text(retry_receipt["text"]))
+        assert rc == 200 and "行情" in retry_receipt["text"], retry_receipt
         sandbox = workbench._local_sandbox_store()
         match_confirmed_buy(sandbox, sandbox_market_clock, "603992.SH")
         final = sandbox.status()
@@ -654,10 +669,11 @@ def test_weixin_reserves_closed_orders_waits_for_session_quote_and_reports_ledge
             return reply["text"]
 
         send("pair", "绑定 " + enabled["pairing_code"])
-        reservation = send("closed-draft", "买入 紫金矿业 100 股 限价10元")
+        draft = send("closed-draft", "买入 紫金矿业 100 股 限价10元")
+        reservation = send("closed-confirm", confirm_text(draft))
         assert "休市预约已受理" in reservation and "目标交易日 2026-12-07" in reservation
         assert "已成交" not in reservation
-        assert reservation == send("closed-draft", "买入 紫金矿业 100 股 限价10元")
+        assert draft == send("closed-draft", "买入 紫金矿业 100 股 限价10元")
         store = workbench._local_sandbox_store()
         assert len(store.status()["orders"]) == 1 and store.status()["fills"] == []
         before = store.path.read_bytes()
@@ -670,7 +686,7 @@ def test_weixin_reserves_closed_orders_waits_for_session_quote_and_reports_ledge
         assert store.path.read_bytes() == before
 
         sandbox_market_clock[0] += timedelta(days=1)
-        waiting = send("open-draft", "买入 松霖科技 100 股 限价10元")
+        waiting = send("open-confirm", confirm_text(send("open-draft", "买入 松霖科技 100 股 限价10元")))
         assert "合格盘中行情" in waiting and "目标交易日 2026-12-07" in waiting
         assert "已成交" not in waiting and store.status()["fills"] == []
 
@@ -763,7 +779,9 @@ def test_weixin_confirms_each_watchlist_order_once(tmp_path, monkeypatch, sandbo
         watchlist = send("watchlist", "看看我的自选")
         assert all(symbol in watchlist for symbol in ("601899.SH", "603992.SH"))
         batch_reply = send("draft", "这两只分别买入100股，限价10元")
-        assert "回复：确认 " not in batch_reply and "601899.SH" in batch_reply and "603992.SH" in batch_reply
+        assert "601899.SH" in batch_reply and "603992.SH" in batch_reply
+        second_card = send("first-confirm", confirm_text(batch_reply))
+        send("second-confirm", confirm_text(second_card))
         sandbox = workbench._local_sandbox_store()
         assert [(row["symbol"], row["quantity"], row["state"]) for row in sandbox.status()["orders"]] == [
             ("601899.SH", 100, "PENDING"), ("603992.SH", 100, "PENDING"),
@@ -771,7 +789,8 @@ def test_weixin_confirms_each_watchlist_order_once(tmp_path, monkeypatch, sandbo
         assert send("draft", "这两只分别买入100股，限价10元") == batch_reply
         assert sandbox.status()["fills"] == []
         single_reply = send("unrelated-order", "购买海特高新一百股")
-        assert "回复：确认 " not in single_reply and "002023.SZ" in single_reply
+        assert "002023.SZ" in single_reply
+        send("single-confirm", confirm_text(single_reply))
         assert len(sandbox.status()["orders"]) == 3
         threads = workbench.execute("home_thread_list", {"scope": "sandbox"})
         assert threads["wechat_thread_id"]
@@ -811,7 +830,8 @@ def test_desktop_then_weixin_confirmation_replays_one_fill(tmp_path, monkeypatch
 
         send("pair", "绑定 " + enabled["pairing_code"])
         reply = send("draft", "买入 紫金矿业 100股 限价10元")
-        assert "回复：确认 " not in reply and "沙盒委托" in reply
+        assert "沙盒委托" in reply
+        send("confirm-order", confirm_text(reply))
         sandbox = workbench._local_sandbox_store()
         orders = sandbox.status()["orders"]
         assert len(orders) == 1
@@ -829,51 +849,31 @@ def test_desktop_then_weixin_confirmation_replays_one_fill(tmp_path, monkeypatch
         assert len(sandbox.status()["orders"]) == len(sandbox.status()["fills"]) == 1
 
 
-def test_weixin_staged_action_waits_for_sell_fill_and_uses_net_proceeds(monkeypatch):
+def test_pending_sell_confirmation_cannot_be_used_to_start_followup_twice(monkeypatch):
     from aq_next.personal_weixin import PersonalWeixin
+    from aq_next.weixin_confirmation_gate import hard_ticket
 
     now = __import__("time").time()
-    code = "WX-0123456789ABCDEF"
+    code = "0123"
     state = {"orders": {code: {
-        "command": "WX-CARD", "payload": {}, "expires_at": now + 600,
+        "command": "WX-CARD", "payload": {}, **hard_ticket(now),
         "resume": {"message": "用全部实际到账买入海特高新"},
     }}, "thread": "thread"}
     service = object.__new__(PersonalWeixin)
     monkeypatch.setattr(PersonalWeixin, "_save", lambda *_args: None)
-    calls = {"submit": 0, "chat": []}
+    calls = []
 
     def submit(*_args):
-        calls["submit"] += 1
-        if calls["submit"] == 1:
-            return {"status": "PENDING", "summary": "PENDING", "order": {"side": "SELL", "order_id": "O-1"}}
-        if calls["submit"] == 2:
-            return {
-                "status": "PENDING", "summary": "PENDING",
-                "order": {"side": "SELL", "order_id": "O-1", "filled_quantity": 100, "remaining_quantity": 100},
-            }
-        return {
-            "status": "FILLED", "summary": "FILLED", "order": {"side": "SELL", "order_id": "O-1"},
-            "fills": [
-                {"fill_id": "F-1", "notional": "1001.00", "fees": {"commission": "1.00", "total": "1.00"}},
-                {"fill_id": "F-2", "notional": "1000.50", "fees": {"commission": "0.50", "total": "0.50"}},
-            ],
-        }
+        calls.append(True)
+        return {"status": "PENDING", "summary": "PENDING", "order": {"side": "SELL", "order_id": "O-1"}}
 
-    def chat(thread, message, command, *, resume=None, pending_confirmations):
-        assert len(pending_confirmations) == 1
-        assert pending_confirmations[0]["id"] == code
-        assert pending_confirmations[0]["status"] == "filled"
-        calls["chat"].append((message, resume))
-        return thread, {"kind": "STATUS", "summary": "续做预览已生成"}
+    def unexpected_chat(*_, **__):
+        pytest.fail("pending sell must not start a follow-up")
 
-    first, _, _ = service._execute(state, "确认 " + code, "WX-M1", chat, submit, lambda *_a, **_k: None)
-    assert "尚未全部成交" in first and not calls["chat"] and state["orders"][code].get("resume")
-    state["orders"][code]["expires_at"] = now - 1
-    second, _, _ = service._execute(state, "确认 " + code, "WX-M2", chat, submit, lambda *_a, **_k: None)
-    assert "已成交 100 股，余 100 股" in second and not calls["chat"]
-    third, _, _ = service._execute(state, "确认 " + code, "WX-M3", chat, submit, lambda *_a, **_k: None)
-    assert "已成交" in third and "续做预览已生成" in third
-    assert calls["chat"][0][1]["actual_net_proceeds"] == "2000.00"
+    first, _, _ = service._execute(state, "确认 " + code, "WX-M1", unexpected_chat, submit, lambda *_: None)
+    assert "尚未全部成交" in first
+    second, _, _ = service._execute(state, "确认 " + code, "WX-M2", unexpected_chat, submit, lambda *_: None)
+    assert second == first and calls == [True]
 
 
 def test_weixin_actual_net_proceeds_buy_is_preflighted_as_a_new_confirmation(monkeypatch):
@@ -936,6 +936,8 @@ def test_weixin_restart_rotates_connection_and_preserves_binding(tmp_path, monke
 
         assert message("bind", "绑定 " + enabled["pairing_code"], **auth)[0] == 200
         workbench.execute("local_sandbox_enable", {})
+        _, card = message("prepare", "买入 紫金矿业 100股 限价10元", **auth)
+        confirmation = confirm_text(card["text"])
         save = workbench.personal_weixin._save
         prior_keys = set(workbench.personal_weixin._read()["messages"])
 
@@ -945,7 +947,7 @@ def test_weixin_restart_rotates_connection_and_preserves_binding(tmp_path, monke
             return save(state)
 
         monkeypatch.setattr(workbench.personal_weixin, "_save", interrupted_commit)
-        assert message("in-flight", "买入 紫金矿业 100股 限价10元", **auth)[0] == 503
+        assert message("in-flight", confirmation, **auth)[0] == 503
         sandbox = workbench._local_sandbox_store()
         assert len(sandbox.status()["orders"]) == 1 and not sandbox.status()["fills"]
         match_confirmed_buy(sandbox, sandbox_market_clock, "601899.SH")
@@ -958,7 +960,7 @@ def test_weixin_restart_rotates_connection_and_preserves_binding(tmp_path, monke
         assert post(base, prefix + "bridge/poll", **auth)[0] == 401
         assert post(base, prefix + "status", **{"X-AQN-CSRF": csrf})[1]["bound"]
         auth = {"Authorization": f"Bearer {current['token']}"}
-        status, interrupted = message("in-flight", "买入 紫金矿业 100股 限价10元", **auth)
+        status, interrupted = message("in-flight", confirmation, **auth)
         assert status == 200
         assert "结果待核对" in interrupted["text"] and "个人微信会话" in interrupted["text"]
         assert "核对前请勿重发" in interrupted["text"]
@@ -972,7 +974,7 @@ def test_weixin_restart_rotates_connection_and_preserves_binding(tmp_path, monke
         assert post(base, prefix + "bridge/poll", **auth)[1] == {"deliveries": []}
 
 
-def test_weixin_target_holding_add_and_omitted_unit_direct_orders(tmp_path, monkeypatch, sandbox_market_clock):
+def test_weixin_target_holding_add_and_omitted_unit_confirmation(tmp_path, monkeypatch, sandbox_market_clock):
     from aq_next import sandbox_chat_router
 
     monkeypatch.setattr(sandbox_chat_router, "fetch_market_context", lambda *_args, **_kwargs: {
@@ -1003,20 +1005,20 @@ def test_weixin_target_holding_add_and_omitted_unit_direct_orders(tmp_path, monk
             return reply["text"]
 
         assert "已绑定" in send("bind", "绑定 " + enabled["pairing_code"])
-        # 1. Target holding "追加到200股" -> delta = 200 - 100 = 100 shares, executed directly without 6-digit code.
+        # 1. Target holding "追加到200股" -> delta = 200 - 100 = 100 shares.
         r1 = send("target-200", "将002023.SZ持仓追加到200股")
-        assert "回复：确认 " not in r1
         assert "当前持仓 100 股，目标 200 股，拟追加买入 100 股" in r1
-        assert "沙盒委托" in r1 and "买入 100 股" in r1
+        assert "沙盒委托" in r1 and "买入 · 100 股" in r1
+        placed = send("target-confirm", confirm_text(r1))
         orders = sandbox.status()["orders"]
         assert len(orders) == 2 and orders[-1]["quantity"] == 100
-        assert orders[-1]["order_id"] in r1 and "限价 ¥7.75" in r1 and "目标交易日" in r1
+        assert orders[-1]["order_id"] in placed and "限价 ¥7.75" in r1
         assert send("target-200", "将002023.SZ持仓追加到200股") == r1
 
         # 2. Incremental add omitting "股" -> "将海特高新持股再追加300" -> buys 300 shares directly.
         r2 = send("inc-300", "将海特高新持股再追加300")
-        assert "回复：确认 " not in r2
-        assert "沙盒委托" in r2 and "002023.SZ" in r2 and "买入 300 股" in r2
+        assert "沙盒委托" in r2 and "002023.SZ" in r2 and "买入 · 300 股" in r2
+        send("inc-confirm", confirm_text(r2))
         orders = sandbox.status()["orders"]
         assert len(orders) == 3 and orders[-1]["quantity"] == 300
 
@@ -1037,7 +1039,8 @@ def test_weixin_target_holding_add_and_omitted_unit_direct_orders(tmp_path, monk
             ),
         )
         r3 = send("novel-synonym", "把海特高新多拿两手")
-        assert "回复：确认 " not in r3 and "沙盒委托" in r3 and "买入 200 股" in r3
+        assert "沙盒委托" in r3 and "买入 · 200 股" in r3
+        send("novel-confirm", confirm_text(r3))
         orders = sandbox.status()["orders"]
         assert len(orders) == 4 and orders[-1]["quantity"] == 200
 

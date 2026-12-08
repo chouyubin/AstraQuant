@@ -2858,6 +2858,29 @@ def dispatch_sandbox_chat(
         return {"kind": "STATUS", "summary": report["summary"], "system_health": report,
                 "zero_model": True, "read_only": True,
                 **({} if detailed else {"detail_url": "settings"})}
+    if (thread_context or {}).get("verified_weixin_thread"):
+        from aq_next.weixin_intent_router import quote_query, route_weixin
+
+        if route_weixin(message) == "L0":
+            if _account_fact_request(message):
+                return {**_state_reply(sandbox_store, team_store, message), "zero_model": True, "read_only": True}
+            if "成交" in message:
+                fill_rows = _sandbox_history_reply(sandbox_store, "查询成交记录", thread_context)
+                if fill_rows is not None:
+                    return {**fill_rows, "zero_model": True, "read_only": True}
+            if query := quote_query(message):
+                local_resolver = AshareSymbolResolver(profile_root, allow_network=False)
+                match = local_resolver.resolve_query(query).get("match")
+                if match:
+                    symbol = match["symbol"]
+                    market = fetch_market_context(symbol, sandbox_snapshot=sandbox_store.status(), allow_network=False)
+                    price, source = market.get("last_price"), market.get("source")
+                    summary = (f"{match['name']}（{symbol}）最近留存参考价 ¥{price}（{source}，"
+                               f"{market.get('as_of') or '报价时间未验证'}），并非实时价。"
+                               if price is not None else f"{match['name']}（{symbol}）没有可用的本地报价，请查看行情页。")
+                else:
+                    summary = "未能唯一核对该证券，请提供完整代码。"
+                return {"kind": "STATUS", "summary": summary, "zero_model": True, "read_only": True}
     _sandbox_context_budget(payload)
     payload = {**payload, "message": message}
     route_mode = str(payload.get("route_mode") or payload.get("mode") or "auto").lower()

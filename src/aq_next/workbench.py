@@ -1372,6 +1372,27 @@ class Workbench:
                               "preflight": terms}
         return result
 
+    @staticmethod
+    def _personal_weixin_order_preflight(store, result):
+        from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
+        from aq_next.sandbox_chat_router import _batch_summary, _update_batch_receipt
+
+        order = result.get("order") or {}
+        if not (order.get("quantity") and order.get("limit_price")) or result.get("preflight"):
+            return result
+        try:
+            with chat_projection():
+                return {**result, "preflight": store.preview_order(order)}
+        except LocalSandboxError as exc:
+            rows = result.get("per_symbol_results")
+            if not isinstance(rows, list) or exc.code == "SANDBOX_LEDGER_RECOVERY_REQUIRED":
+                raise
+            rejected = {"status": "REJECTED", "code": exc.code, "order": order}
+            rows = _update_batch_receipt(rows, rejected)
+            retry = [row["symbol"] for row in rows if row.get("status") == "REJECTED"]
+            return {"kind": "ACTION_RECEIPT", **rejected, "per_symbol_results": rows, "retry_symbols": retry,
+                    "summary": f"模拟委托未通过预检（{exc.code}）：{exc}。{_batch_summary(rows)}"}
+
     def _personal_weixin_submit(self, store, thread, card_command, message_command, order):
         from aq_next.home_conversation import internal_command_key
 
@@ -2348,6 +2369,8 @@ class Workbench:
                         settings_store, thread_context=context,
                     )
                 result = self._cap_proceeds_order(store, result, proceeds, message)
+            if weixin_pending is not None and result.get("kind") == "ACTION_CONFIRM" and result.get("action") == "order":
+                result = self._personal_weixin_order_preflight(store, result)
             result = {**result, "thread_id": thread, "command_key": client_command}
             if body.get("implicit_confirmation") is True and body.get("source_card_key"):
                 result["source_card_key"] = body["source_card_key"]

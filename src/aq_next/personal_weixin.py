@@ -15,6 +15,9 @@ import threading
 import time
 
 from aq_next.weixin_formatter import mobile_text as _mobile_text, report_page
+from aq_next.weixin_confirmation_gate import (
+    HARD_ACTIONS, begin_hard_confirmation, hard_ticket, new_code as _new_code,
+)
 from aq_next.local_sandbox_paper import LocalSandboxError
 from aq_next.providers.secret_store import atomic_write
 from aq_next.sandbox_dispatch_actions import order_status_text as _order_status_text
@@ -70,24 +73,17 @@ def _bare_candidates(orders, now):
     return rows
 
 
-def _new_code(orders):
-    while True:
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        if code not in orders:
-            return code
-
-
 def _proposal_notice(state, event):
     now = time.time()
     orders = state["orders"]
     proposal_id = event["proposal_id"]
     existing = next((code for code, row in orders.items() if row.get("proposal_id") == proposal_id
-                     and row["expires_at"] > now and "receipt" not in row), None)
-    code = existing or _new_code(orders)
+                     and row.get("exact_code") and row["expires_at"] > now and "receipt" not in row), None)
+    code = existing or _new_code(orders, hard=True)
     if not existing:
         _prune_order_cache(orders, now)
-        orders[code] = {"action": "proposal", "proposal_id": proposal_id, "expires_at": now + CONFIRM_SECONDS}
-    return f"{event['text']}\n10 分钟内可直接回复「确认」批准（或回复：批准 {code} 或 忽略 {code}）"
+        orders[code] = {"action": "proposal", "proposal_id": proposal_id, **hard_ticket(now)}
+    return f"{event['text']}\n90 秒内回复：确认 {code} 或 忽略 {code}"
 
 
 def _cooldown_notice(state, event):
@@ -177,9 +173,8 @@ def _apply_confirmation_correction(orders, previous, result, now):
         edits = {key: terms[key] for key in ("quantity", "limit_price")
                  if key in terms and str(terms[key]) != str(item.get(key))}
         if edits:
-            replacement = _new_code(orders)
-            orders[replacement] = {**order, "payload": {**order["payload"], **edits},
-                                   "expires_at": now + CONFIRM_SECONDS}
+            replacement = _new_code(orders, hard=True)
+            orders[replacement] = {**order, "payload": {**order["payload"], **edits}, **hard_ticket(now)}
             order.update(invalidated=True, expires_at=now)
             payload = orders[replacement]["payload"]
             replacements.append(
@@ -643,7 +638,8 @@ class PersonalWeixin:
                 if text and not text.startswith("绑定") and not state.get("thread"):
                     state["thread"] = open_thread()
                     self._save(state)
-                if report_lookup is not None and (text == "下一页" or re.match(r"详情(?:\s|#|$)", text)):
+                if report_lookup is not None and (text == "下一页" and state.get("report_cursor")
+                                                     or re.match(r"详情(?:\s|#|$)", text)):
                     result = self._report_reply(state, text, report_lookup)
                 elif text in {"待审提案", "查看待审提案"}:
                     result = "\n".join(_proposal_notice(state, event) for event in events().values()
@@ -692,6 +688,10 @@ class PersonalWeixin:
         if not (bare_confirm or bare_cancel or ordinal):
             return None
         rows = _bare_candidates(orders, now)
+        if bare_confirm or ordinal and ordinal[1] in {"确认", "批准", "撤单确认"}:
+            rows = [row for row in rows if row["action"] not in HARD_ACTIONS]
+            if not rows and any(row["action"] in HARD_ACTIONS for row in _bare_candidates(orders, now)):
+                return "NEED_EXACT_CODE"
         if ordinal:
             index = int(ordinal[2]) - 1
             if 0 <= index < len(rows):
@@ -716,7 +716,7 @@ class PersonalWeixin:
                                           for index, row in enumerate(target, 1)]
             return None
         act = target[0]["action"]
-        verb = "忽略" if act == "proposal" else "撤单确认" if act == "cancel_orders" else "取消"
+        verb = "忽略" if act == "proposal" else "取消"
         return f"{verb} {target[0]['code']}"
 
     def _execute(self, state, text, command, chat, submit, record_reply, decide=None):
@@ -727,8 +727,12 @@ class PersonalWeixin:
         orders = state["orders"]
         now = time.time()
         match = _CODE_COMMAND.fullmatch(text)
+        if re.fullmatch(r"确认清空自选[。！!]?", text):
+            return "请回复清空自选确认卡上的四位确认码。", command, False
         if match is None:
             resolved = self._resolve_bare_answer(state, text, orders, now)
+            if resolved == "NEED_EXACT_CODE":
+                return "此操作需要四位确认码，请按原卡回复「确认 1234」。", command, False
             if resolved is not None:
                 # Re-enter through the normal path with the code we just bound.
                 text = resolved
@@ -737,7 +741,7 @@ class PersonalWeixin:
                 choices = state.pop("_bare_choice_hint")
                 return ("当前有多项待处理，请回复序号或编号（例如「确认 1」或「取消 1」）：\n"
                         + "\n".join(choices)), None, False
-        if match and not (match[1] == "撤单确认" and match[2].startswith("WX-")):
+        if match:
             verb, code = match[1], match[2].upper()
             order = orders.get(code)
             if order is None:
@@ -747,7 +751,7 @@ class PersonalWeixin:
             expired = order["expires_at"] <= now
             action = order.get("action", "order")
             verbs = {
-                "proposal": ("批准", "忽略"),
+                "proposal": ("确认", "批准", "忽略"),
                 "cancel_orders": ("确认", "撤单确认", "取消"),
                 "order": ("确认", "取消"),
                 "cooldown_cancel": ("取消", "确认"),
@@ -756,6 +760,10 @@ class PersonalWeixin:
             allowed = verbs.get(action, ("确认", "取消"))
             if verb not in allowed:
                 return f"此码用于{'或'.join(allowed)}。请核对原提示。", command, False
+            if action in HARD_ACTIONS and verb in {"确认", "批准", "撤单确认"}:
+                blocked = begin_hard_confirmation(order, code, now, lambda: self._save(state))
+                if blocked is not None:
+                    return blocked, None, False
             if action == "order" and verb == "取消":
                 order["invalidated"] = True
                 order["receipt"] = "已取消该笔待确认模拟委托，未下单。"
@@ -803,7 +811,7 @@ class PersonalWeixin:
                 ready = status == "FILLED" or (independent and status == "PENDING")
                 if not ready:
                     if status == "PENDING":
-                        order["receipt"] += "\n委托尚未全部成交，成交后可在原会话再次回复确认以继续剩余指令。"
+                        order["receipt"] += "\n委托尚未全部成交，已用确认码不会再次执行。成交后请根据账本重新发送剩余指令。"
                     else:
                         order["receipt"] += "\n剩余指令未提交。"
                         del order["resume"]
@@ -867,105 +875,11 @@ class PersonalWeixin:
             thread, result = chat(state.get("thread"), text, command, pending_confirmations=pending)
         state["thread"] = thread
         correction = _apply_confirmation_correction(orders, pending, result, now)
-        if result.get("kind") == "ACTION_CONFIRM" and result.get("action") == "order":
-            order = result.get("order") or {}
-            if order.get("quantity") and order.get("limit_price") and not result.get("requires_explicit_confirmation"):
-                receipt = self._submit_direct_orders(state, command, result, chat, submit, record_reply)
-                return receipt + correction, command, True
         hint = state.pop("_bare_choice_hint", None)
         reply = self._chat_reply(state, command, result) + correction
         if hint:
             reply += "\n当前有 %d 项待确认，回复「确认 序号」或「确认 码」：\n%s" % (len(hint), "\n".join(hint))
         return reply, command, False
-
-    def _format_order_submission(self, result, payload, *, summary_prefix=""):
-        ticket = result.get("order") or {}
-        order_id = ticket.get("order_id")
-        status = result.get("status")
-        fills = result.get("fills") or []
-        if order_id:
-            symbol = ticket.get("symbol") or payload.get("symbol")
-            side = "买入" if (ticket.get("side") or payload.get("side")) == "BUY" else "卖出"
-            qty = ticket.get("quantity") or payload.get("quantity")
-            limit_price = ticket.get("limit_price") or payload.get("limit_price")
-            receipt_parts = [f"沙盒委托 {order_id}", symbol, f"{side} {qty} 股" if qty else side,
-                             f"限价 ¥{limit_price}" if limit_price else "", _order_status_text(ticket, status)]
-            if status == "FILLED" and ticket.get("fill_price"):
-                receipt_parts.append(f"成交价 ¥{ticket['fill_price']}")
-            fill_ids = [fill["fill_id"] for fill in fills if fill.get("fill_id")]
-            if fill_ids:
-                receipt_parts.append("成交编号 " + "、".join(fill_ids))
-            summary = " · ".join(filter(None, receipt_parts))
-        else:
-            summary = result.get("summary") or "委托已提交。"
-        if summary_prefix and summary_prefix not in summary:
-            return f"{summary_prefix}\n{summary}"
-        return summary
-
-    def _submit_direct_orders(self, state, command, first_result, chat, submit, record_reply):
-        receipts = []
-        current_cmd = command
-        current_result = first_result
-        for _ in range(10):
-            order = current_result.get("order") or {}
-            if not order.get("quantity") or not order.get("limit_price"):
-                receipts.append(self._chat_reply(state, current_cmd, current_result))
-                break
-            prefix = current_result.get("sizing_note", "")
-            try:
-                submit_result = submit(state["thread"], current_cmd, current_cmd, order)
-            except LocalSandboxError as exc:
-                receipts.append(f"{prefix}\n{exc}" if prefix else str(exc))
-                break
-            ticket = submit_result.get("order") or {}
-            status = submit_result.get("status")
-            fills = submit_result.get("fills") or []
-            formatted = self._format_order_submission(submit_result, order, summary_prefix=prefix)
-            receipts.append(self._chat_reply(state, current_cmd, {**submit_result, "summary": formatted}))
-            resume = current_result.get("resume")
-            if not resume:
-                break
-            independent = bool(current_result.get("per_symbol_results"))
-            ready = status == "FILLED" or (independent and status == "PENDING")
-            if not ready:
-                if status == "PENDING":
-                    receipts.append("本笔委托尚未全部成交，后续依赖指令未继续提交。")
-                else:
-                    receipts.append("剩余指令未提交。")
-                break
-            if ticket.get("side") == "SELL" and not independent:
-                try:
-                    notional, fees = submit_result.get("filled_notional"), submit_result.get("filled_fees")
-                    net = (
-                        Decimal(str(notional)) - Decimal(str(fees)) if notional is not None and fees is not None
-                        else sum((Decimal(str(fill["notional"])) - Decimal(str(fill["fees"]["total"]))
-                                  for fill in fills), Decimal("0"))
-                    )
-                    if not net.is_finite() or net <= 0:
-                        raise InvalidOperation
-                except (InvalidOperation, KeyError, TypeError, ValueError):
-                    receipts.append("实际净到账金额待核对，剩余指令未提交。")
-                    break
-                resume = {**resume, "actual_net_proceeds": format(net.quantize(Decimal("0.01")), "f")}
-            followup = "WX-" + _digest("continue", current_cmd)
-            try:
-                thread, next_result = chat(
-                    state["thread"], resume["message"], followup, resume=resume,
-                    pending_confirmations=_confirmation_projection(state["orders"], time.time()),
-                )
-                state["thread"] = thread
-                record_reply(thread, followup)
-            except ValueError as exc:
-                receipts.append(f"剩余指令未继续。{exc} 请单独发送剩余委托。")
-                break
-            if (next_result.get("kind") == "ACTION_CONFIRM" and next_result.get("action") == "order"
-                    and not next_result.get("requires_explicit_confirmation")):
-                current_cmd = followup
-                current_result = next_result
-                continue
-            receipts.append(self._chat_reply(state, followup, next_result))
-            break
-        return "\n".join(filter(None, receipts))
 
     def _chat_reply(self, state, command, result):
         return _mobile_text(self._build_chat_reply(state, command, result))
@@ -995,7 +909,7 @@ class PersonalWeixin:
                 return summary + f"\n候选 {symbols}\n请带上选定的证券代码重新发送指令。"
             return summary
         confirmation_text = (result.get("confirmation") or {}).get("confirmation_text")
-        if confirmation_text and confirmation_text not in summary:
+        if confirmation_text and confirmation_text not in summary and result.get("action") not in HARD_ACTIONS:
             summary += f"\n回复：{confirmation_text}"
         # Synchronous Weixin run_now / tier execution: register bare 取消 / 确认 ticket
         # directly on the originating turn so the outbox never needs a second bubble.
@@ -1030,21 +944,17 @@ class PersonalWeixin:
             _prune_order_cache(orders, now)
             existing = next(
                 (k for k, v in orders.items()
-                 if v.get("action") == "proposal"
+                 if v.get("action") == "proposal" and v.get("exact_code")
                  and v.get("proposal_id") == sync_proposal["proposal_id"]
                  and "receipt" not in v and v["expires_at"] > now),
                 None,
             )
-            code = existing or _new_code(orders)
+            code = existing or _new_code(orders, hard=True)
             if existing is None:
-                orders[code] = {
-                    "action": "proposal",
-                    "proposal_id": sync_proposal["proposal_id"],
-                    "expires_at": now + CONFIRM_SECONDS,
-                    "summary": summary[:200],
-                }
-            if f"批准 {code}" not in summary:
-                summary += f"\n可直接回复「确认」批准或「取消」忽略，也可回复：批准 {code}"
+                orders[code] = {"action": "proposal", "proposal_id": sync_proposal["proposal_id"],
+                                **hard_ticket(now), "summary": summary[:200]}
+            if f"确认 {code}" not in summary:
+                summary += f"\n90 秒内回复：确认 {code} 或 忽略 {code}"
             return summary
         if result.get("kind") != "ACTION_CONFIRM":
             return summary
@@ -1056,16 +966,15 @@ class PersonalWeixin:
         if action == "cancel_orders":
             orders = state["orders"]
             _prune_order_cache(orders, time.time())
-            code = _new_code(orders)
+            code = _new_code(orders, hard=True)
             order_ids = [row["order_id"] for row in result["orders"]]
-            orders[code] = {"action": action, "order_ids": order_ids, "expires_at": time.time() + CONFIRM_SECONDS}
-            return summary + f"\n待撤委托：{'、'.join(order_ids)}。10 分钟内可直接回复「确认」，或\n回复：确认 {code}"
+            orders[code] = {"action": action, "order_ids": order_ids, **hard_ticket(time.time())}
+            return summary + f"\n待撤委托：{'、'.join(order_ids)}。90 秒内回复：确认 {code}"
         if action in _WEIXIN_CONFIRMABLE:
             orders = state["orders"]
             _prune_order_cache(orders, time.time())
-            code = _new_code(orders)
-            ticket = {"action": action, "expires_at": time.time() + CONFIRM_SECONDS,
-                      "summary": result.get("summary") or summary}
+            code = _new_code(orders, hard=True)
+            ticket = {"action": action, **hard_ticket(time.time()), "summary": result.get("summary") or summary}
             if action == "clear_watchlist":
                 ticket["symbols"] = list(result.get("clear_watchlist_symbols") or result.get("watched_symbols") or ())
                 if not ticket["symbols"]:
@@ -1077,9 +986,7 @@ class PersonalWeixin:
             elif action == "scheduled_task_confirm":
                 ticket["command"] = dict(result.get("command") or {})
             orders[code] = ticket
-            hint = ("只有 1 项待确认时无需输入编号，可直接回复「确认」或「取消」。\n"
-                    f"也可精确回复：确认 {code}")
-            return summary + "\n" + hint
+            return summary + f"\n90 秒内回复：确认 {code}"
         if action in {"cooldown_cancel"}:
             orders = state["orders"]
             _prune_order_cache(orders, time.time())
@@ -1106,9 +1013,9 @@ class PersonalWeixin:
         _prune_order_cache(orders, now)
         if sum("receipt" not in row and row["expires_at"] > now for row in orders.values()) >= MAX_PENDING_ORDERS:
             return summary + "\n当前待确认委托较多，未新增委托。请先处理现有确认码或等待其过期。"
-        code = _new_code(orders)
+        code = _new_code(orders, hard=True)
         name = result.get("symbol_name", "")
-        orders[code] = {"command": command, "payload": order, "name": name, "expires_at": now + CONFIRM_SECONDS}
+        orders[code] = {"command": command, "payload": order, "name": name, **hard_ticket(now)}
         estimated_fee = ((result.get("preflight") or {}).get("fees") or {}).get("total")
         fee_note = f" · 预估费用 ¥{estimated_fee}" if estimated_fee is not None else ""
         rest = ""
@@ -1120,7 +1027,7 @@ class PersonalWeixin:
         return (
             f"{summary}\n沙盒委托 · {name} {order['symbol']} · {'买入' if order['side'] == 'BUY' else '卖出'} · "
             f"{order['quantity']} 股 · 限价 ¥{order['limit_price']}/股{fee_note}{rest}\n"
-            f"10 分钟内可直接回复「确认」，或回复：确认 {code}"
+            f"90 秒内回复：确认 {code}"
         )
 
     def _deliver_async_result(self, command, original_text, box, submit, record_reply):

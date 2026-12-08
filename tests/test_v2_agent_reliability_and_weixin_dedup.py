@@ -503,7 +503,8 @@ def test_weixin_bare_run_now_single_bubble_cooldown_intercept_and_ordinal_follow
             assert "请选执行档位" in q1
             q2 = send("m2", "选3档，单只1万，持仓20%")
             assert "3 档" in q2 and "10,000" in q2
-            q3 = send("m3", "确认")
+            from test_personal_weixin import confirm_text
+            q3 = send("m3", confirm_text(q2))
             assert "TASK-" in q3
 
             # Bare "立即运行" WITHOUT TASK-ID and WITHOUT the word "任务"!
