@@ -977,7 +977,7 @@ def retain_task_runs(runs):
 
 
 def _busy(task, moment) -> bool:
-    return (task["last_status"] == "RUNNING"
+    return task["last_status"] == "QUEUED" or (task["last_status"] == "RUNNING"
             and moment < datetime.fromisoformat(task["last_run_at"]) + _RUN_LEASE)
 
 
@@ -991,6 +991,7 @@ def _save(team_store, state):
 def manage_scheduled_tasks(team_store, payload: Mapping[str, Any], *, run_agent=None,
                            sandbox_store=None, quote_fetcher=None,
                            origin_channel: str = "desktop",
+                           weixin_delivery_thread: str | None = None,
                            now: datetime | None = None) -> dict[str, Any]:
     action = payload.get("action", "list")
     moment = _local_time(now)
@@ -999,6 +1000,19 @@ def manage_scheduled_tasks(team_store, payload: Mapping[str, Any], *, run_agent=
     if action in {"run_now", "catch_up"}:
         if run_agent is None:
             raise LocalSandboxError("SANDBOX_TASK_RUNNER_UNAVAILABLE", "当前无法运行研判任务，请稍后再试。")
+        if action == "run_now" and origin_channel == "weixin" and weixin_delivery_thread:
+            queued = _claim_run(team_store, task_id, moment, action, origin_channel=origin_channel,
+                                weixin_delivery_thread=weixin_delivery_thread)
+            if queued is not None:
+                task, run = queued
+                team_store.update_shared_context({
+                    "last_task_id": task["task_id"], "last_task_at": moment.isoformat(), "last_entity_type": "task",
+                })
+                from aq_next.weixin_delivery import safe_weixin_run_text
+
+                name = safe_weixin_run_text(run["task_name"], "只读研究")
+                return {**result, "task": task, "run": run,
+                        "summary": f"已受理定时任务 · {name}\n任务号 #{run['run_id']}，完成后推送结果。"}
         task, run = _run_task(
             team_store, task_id, run_agent, moment, mode=action,
             origin_channel=origin_channel,
@@ -1137,11 +1151,14 @@ def _run_record(task, moment, slot, status, *, origin_channel="background", orig
             "notify_desktop": task.get("notify_desktop", True), "notify_weixin": task["notify_weixin"]}
 
 
-def _claim_run(team_store, task_id, moment, mode, *, origin_channel="background"):
+def _claim_run(team_store, task_id, moment, mode, *, origin_channel="background",
+               weixin_delivery_thread=None):
     with team_store._lock:
         state = team_store._load_unlocked()
         task = _find_task(state["scheduled_tasks"], task_id, required=mode != "scheduled")
         if task is None:
+            return None
+        if weixin_delivery_thread and tier_of_task(task) != "research_only":
             return None
         if _busy(task, moment):
             if mode != "scheduled":
@@ -1163,13 +1180,18 @@ def _claim_run(team_store, task_id, moment, mode, *, origin_channel="background"
                 _save(team_store, state)
             if slot is None:
                 return None
-        run = _run_record(task, moment, slot, "RUNNING", origin_channel=origin_channel, origin_mode=mode)
+        phase = "QUEUED" if weixin_delivery_thread else "RUNNING"
+        run = _run_record(task, moment, slot, phase, origin_channel=origin_channel, origin_mode=mode)
+        if weixin_delivery_thread:
+            run.update(weixin_delivery_thread=weixin_delivery_thread, task_revision=task["updated_at"],
+                       notify_weixin=True)
         for prior in state["scheduled_task_runs"]:
             if prior["task_id"] == task_id and prior["status"] == "RUNNING":
                 prior.update(status="INTERRUPTED", error_code="SANDBOX_TASK_INTERRUPTED",
                              summary="上次调度中断，请手动试跑。")
-        task.update(last_run_at=run["executed_at"], last_status="RUNNING", last_summary="",
-                    updated_at=run["executed_at"])
+        task.update(last_run_at=run["executed_at"], last_status=phase, last_summary="")
+        if not weixin_delivery_thread:
+            task["updated_at"] = run["executed_at"]
         state["scheduled_task_runs"] = retain_task_runs(state["scheduled_task_runs"] + [run])
         _save(team_store, state)
         return {**task, "read_only": tier_of_task(task) == "research_only"}, run
@@ -1195,10 +1217,12 @@ def _transient(code):
     return bool(re.search(r"(?<!\d)429(?!\d)|RATE_LIMIT|TOO_MANY_REQUESTS|TIMEOUT|TIMED_OUT", code or "", re.I))
 
 
-def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=None, origin_channel="background"):
+def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=None,
+              origin_channel="background", claimed=None):
     if stop and stop():
         return None
-    claimed = _claim_run(team_store, task_id, moment, mode, origin_channel=origin_channel)
+    if claimed is None:
+        claimed = _claim_run(team_store, task_id, moment, mode, origin_channel=origin_channel)
     if claimed is None:
         return None
     task, run = claimed
@@ -1208,7 +1232,7 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
             return None
         answer = _attempt(run_agent, task)
         code = _safe_text(str(answer.get("error_code") or answer.get("code") or ""), 96)
-        if attempt == 2 or not _transient(code or str(answer.get("status", ""))):
+        if run.get("weixin_delivery_thread") or attempt == 2 or not _transient(code or str(answer.get("status", ""))):
             break
         clock.sleep(2**attempt)
     if stop and stop():
@@ -1451,20 +1475,67 @@ def _finalize_task_run(team_store, task, run, *, sandbox_store=None, quote_fetch
     return run
 
 
+def weixin_run_due(run, moment):
+    if not run.get("weixin_delivery_thread"):
+        return False
+    if run["status"] == "QUEUED":
+        return True
+    return (run["status"] == "RUNNING" and
+            moment >= datetime.fromisoformat(run.get("started_at") or run["executed_at"]) + _RUN_LEASE)
+
+
+def _claim_queued_weixin_run(team_store, moment):
+    with team_store._lock:
+        state = team_store._load_unlocked()
+        dirty = False
+        claim = None
+        for run in state["scheduled_task_runs"]:
+            if not weixin_run_due(run, moment):
+                continue
+            task = _find_task(state["scheduled_tasks"], run["task_id"])
+            pinned_task = (task and task.get("updated_at") == run.get("task_revision")
+                           and tier_of_task(task) == "research_only")
+            if run["status"] == "QUEUED" and pinned_task:
+                run.update(status="RUNNING", started_at=moment.isoformat(), executed_at=moment.isoformat())
+                task.update(last_status="RUNNING", last_run_at=run["executed_at"])
+                claim = ({**task, "read_only": True}, dict(run))
+            else:
+                run.update(status="INTERRUPTED", error_code="SANDBOX_TASK_INTERRUPTED",
+                           summary="任务中断或设置已变化，未重新运行。可在核对后再次发起。")
+                if task and task.get("last_run_at") == run["executed_at"]:
+                    task.update(last_status="INTERRUPTED", last_summary=run["summary"])
+            dirty = True
+            if claim:
+                break
+        if dirty:
+            _save(team_store, state)
+        return claim
+
+
 def run_due_scheduled_tasks(team_store, *, run_agent, now: datetime | None = None, stop=None,
                             sandbox_store=None, quote_fetcher=None) -> list[dict[str, Any]]:
     detected = _local_time(now)
+    claimed = _claim_queued_weixin_run(team_store, detected) if not (stop and stop()) else None
+    results = []
+    if claimed:
+        queued = _run_task(team_store, claimed[0]["task_id"], run_agent, detected, mode="run_now",
+                           stop=stop, origin_channel="weixin", claimed=claimed)
+        if queued:
+            task, run = queued
+            results.append(_finalize_task_run(
+                team_store, task, run, sandbox_store=sandbox_store, quote_fetcher=quote_fetcher,
+                moment=detected, mode="run_now", origin_channel="weixin",
+            ))
     with team_store._lock:
         tasks = team_store._load_unlocked()["scheduled_tasks"]
     due = [task["task_id"] for task in tasks if should_poll_scheduled_task(task, detected, team_store.profile_root)]
     if not due:
-        return []
+        return results
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sandbox-scheduled") as pool:
         futures = [pool.submit(copy_context().run, _run_task, team_store, task_id, run_agent, detected, stop=stop,
                                origin_channel="background")
                    for task_id in due]
         finished = [result for future in futures if (result := future.result())]
-    results = []
     for task, run in finished:
         if task is None or run is None:
             continue

@@ -54,3 +54,14 @@ def format_scheduled_receipt(command, runs):
         if not attempts and len(lines) == 1:
             lines.append("该任务没有留存模型调用诊断。")
     return "\n".join(lines)
+
+
+_LOCAL_PATH = re.compile(r"(?i)(?:\b[A-Z]:[\\/]|\\\\[A-Za-z0-9]|(?:^|\s)/(?:home|users|tmp|var|workspace|mnt)/)")
+
+
+def safe_weixin_run_text(value, fallback):
+    from aq_next.home_conversation import contains_sensitive_home_text
+
+    if not isinstance(value, str) or not value.strip() or contains_sensitive_home_text(value) or _LOCAL_PATH.search(value):
+        return fallback
+    return value

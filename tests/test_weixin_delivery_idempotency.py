@@ -1,4 +1,11 @@
-from datetime import datetime
+import json
+from pathlib import Path
+import re
+import time
+from threading import Event
+
+import pytest
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -42,3 +49,119 @@ def test_weixin_trace_reads_persisted_diagnostics_without_dispatch(tmp_path):
     store.account_id = "other-qa"
     _, other = Workbench._personal_weixin_chat(workbench, store, "test-thread", f"/trace #{run['run_id']}", "test-other")
     assert other["summary"] == "当前账户没有对应的定时任务回执。"
+
+
+@pytest.mark.parametrize("succeeded", [True, False])
+def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypatch, succeeded):
+    from test_personal_weixin import http_sandbox, post
+
+    started, release = Event(), Event()
+    attempts = []
+    prefix = "/api/personal-weixin/"
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        def research(_store, _team, _settings, task):
+            assert task["read_only"] is True
+            attempts.append(task["task_id"])
+            started.set()
+            assert release.wait(8)
+            if succeeded:
+                return {"reply": "隔离研究报告"}
+            return {"status": "FAILED", "detail": "DISPATCH_FINAL_REQUEST_INVALID",
+                    "reply": "最终合成请求未发出。"}
+
+        monkeypatch.setattr(wb, "_run_scheduled_research", research)
+        try:
+            wb.execute("local_sandbox_enable", {"initial_cash": "100000.00"})
+            store = wb._local_sandbox_store()
+            team = SandboxMultiAgentStore(tmp_path, store.account_id)
+            task = manage_scheduled_tasks(team, {"action": "create", "goal": "只研究隔离测试样本",
+                                           "execution_tier": "research_only", "schedule_kind": "daily",
+                                           "run_time": "09:50"})["task"]
+            # Pause the calendar task; manual run must still be serviced by the worker.
+            manage_scheduled_tasks(team, {"action": "pause", "task_id": task["task_id"]})
+            status, enabled = post(url, prefix + "enable", {"notifications_enabled": True}, **{"X-AQN-CSRF": csrf})
+            assert status == 200, enabled
+            token = json.loads(Path(enabled["connection_file"]).read_text())["token"]
+            bearer = {"Authorization": "Bearer " + token}
+
+            def bridge(action, payload=None):
+                code, result = post(url, prefix + "bridge/" + action, payload, **bearer)
+                assert code == 200, result
+                return result
+
+            def send(mid, txt):
+                return bridge("message", {"account_id": "wx-isolated", "sender_id": "owner",
+                                         "message_id": mid, "text": txt})["text"]
+
+            send("pair", "绑定 " + enabled["pairing_code"])
+            ack = send("trigger", "立即运行定时任务")
+            assert "已受理" in ack and not release.is_set()
+            run_id = re.search(r"#([A-F0-9]{16})", ack)[1]
+            assert send("trigger", "立即运行定时任务") == ack
+            assert started.wait(4)
+            assert bridge("poll")["deliveries"] == []
+            release.set()
+            until = time.monotonic() + 5
+            while not (deliveries := bridge("poll")["deliveries"]) and time.monotonic() < until:
+                time.sleep(.03)
+            assert len(deliveries) == 1, deliveries
+            [delivery] = deliveries
+            assert delivery["id"] == "TASKRUN-" + run_id
+            assert ("隔离研究报告" if succeeded else "最终合成请求未发出") in delivery["text"]
+            assert "#" + run_id in delivery["text"]
+            bridge("ack", {"id": delivery["id"], "ok": True})
+            assert all(not bridge("poll")["deliveries"] for _ in range(3))
+            runs = team.status()["scheduled_task_runs"]
+            assert len(runs) == len(attempts) == 1
+            assert runs[0]["status"] == ("COMPLETED" if succeeded else "FAILED")
+            assert store.status()["orders"] == []
+        finally:
+            release.set()
+            wb.close()
+
+
+def test_weixin_stale_run_is_not_replayed_or_forwarded_to_a_new_binding(tmp_path):
+    from aq_next.sandbox_scheduled_tasks import _claim_queued_weixin_run, run_due_scheduled_tasks
+
+    now = datetime(2026, 12, 4, 9, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    team = SandboxMultiAgentStore(tmp_path, "qa")
+    task = manage_scheduled_tasks(
+        team, {"action": "create", "name": r"C:\Users\private",
+               "goal": "模拟诊断", "schedule_kind": "daily", "run_time": "09:50"}, now=now,
+    )["task"]
+    tid = task["task_id"]
+    manage_scheduled_tasks(team, {"action": "pause", "task_id": tid}, now=now)
+    queue = manage_scheduled_tasks(
+        team, {"action": "run_now", "task_id": tid}, now=now, origin_channel="weixin",
+        weixin_delivery_thread="original-thread", run_agent=lambda _: pytest.fail("not inline"),
+    )
+    assert "private" not in queue["summary"]
+    assert _claim_queued_weixin_run(team, now)[1]["status"] == "RUNNING"
+    reopened = SandboxMultiAgentStore(tmp_path, "qa")
+    run_due_scheduled_tasks(reopened, now=now + timedelta(minutes=5), run_agent=lambda _: pytest.fail("no replay"))
+    [run] = reopened.status()["scheduled_task_runs"]
+    assert run["status"] == "INTERRUPTED" and run["run_id"] == queue["run"]["run_id"]
+    store = SimpleNamespace(account_id="qa", status=lambda: {"fills": []})
+    state = SimpleNamespace(root=tmp_path, personal_weixin=SimpleNamespace(notification_thread=lambda _: "new-thread"))
+    assert not Workbench._personal_weixin_events(state, store)
+    state.personal_weixin.notification_thread = lambda _: "original-thread"
+    [receipt] = Workbench._personal_weixin_events(state, store).values()
+    assert "#" + run["run_id"] in receipt and "private" not in receipt
+
+
+def test_unverified_channel_label_cannot_enable_background_weixin_push(tmp_path):
+    team = SandboxMultiAgentStore(tmp_path, "qa")
+    scheduled = manage_scheduled_tasks(
+        team, {"action": "create", "goal": "只读研究", "schedule_kind": "daily", "run_time": "09:50"},
+    )["task"]
+    workbench = SimpleNamespace(
+        root=tmp_path, _run_scheduled_research=lambda *_: {"reply": "同步结果"},
+        _sync_local_sandbox_autopilot=lambda *_: None,
+        personal_weixin=SimpleNamespace(notification_thread=lambda _: pytest.fail("unverified channel")),
+    )
+    store = SimpleNamespace(account_id="qa", status=lambda: {"active": True})
+    out = Workbench._manage_sandbox_task(
+        workbench, store, team, object(), {"action": "run_now", "task_id": scheduled["task_id"]},
+        origin_channel="weixin",
+    )
+    assert out["summary"] == "同步结果" and not out["run"].get("weixin_delivery_thread")

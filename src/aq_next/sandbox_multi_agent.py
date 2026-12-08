@@ -43,7 +43,9 @@ from aq_next import market_terminal as market_terminal_module
 from aq_next.persistence.profile_lease import ProfileLeaseError
 from aq_next.providers.secret_store import SecretStorageError
 from aq_next.sandbox_calendar import adjacent_trading_day, trading_day
-from aq_next.sandbox_scheduled_tasks import retain_task_runs, run_due_scheduled_tasks, should_poll_scheduled_task
+from aq_next.sandbox_scheduled_tasks import (
+    retain_task_runs, run_due_scheduled_tasks, should_poll_scheduled_task, weixin_run_due,
+)
 from aq_next.sandbox_execution_quote import (
     PRACTICE_LABEL, PRACTICE_MODE, STRICT_MODE, exchange_session_open, execution_quote_status,
     read_execution_quote, select_execution_quote,
@@ -5119,8 +5121,9 @@ class SandboxAutopilotWorker:
                         pass
                 if (active and self._scheduled_task_runner is not None
                         and (self._scheduled_task_thread is None or not self._scheduled_task_thread.is_alive())
-                        and any(should_poll_scheduled_task(row, moment, self.profile_root)
-                                for row in ts["scheduled_tasks"])):
+                        and (any(should_poll_scheduled_task(row, moment, self.profile_root)
+                                 for row in ts["scheduled_tasks"])
+                             or any(weixin_run_due(row, moment) for row in ts["scheduled_task_runs"]))):
                     self._scheduled_task_thread = Thread(
                         target=self._run_scheduled_tasks, args=(ctx, stop),
                         name=f"aqn-sandbox-scheduled-{self.account_id[:16]}", daemon=True,

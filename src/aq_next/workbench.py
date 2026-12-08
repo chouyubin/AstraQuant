@@ -1090,6 +1090,18 @@ class Workbench:
             if prop.get("proposal_id")
         }
         for run in team["scheduled_task_runs"]:
+            target_thread = run.get("weixin_delivery_thread")
+            if target_thread:
+                if run.get("status") not in {"COMPLETED", "FAILED", "INTERRUPTED"}:
+                    continue
+                if target_thread != self.personal_weixin.notification_thread(store.account_id):
+                    continue
+                from aq_next.weixin_delivery import safe_weixin_run_text
+
+                name = safe_weixin_run_text(run["task_name"], "只读研究")
+                summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
+                events["TASKRUN-" + run["run_id"]] = f"定时任务 · {name} #{run['run_id']}\n{summary}"
+                continue
             if run.get("origin_channel") == "weixin" and run.get("origin_mode") in {"run_now", "catch_up"}:
                 continue  # Already returned synchronously in the originating Weixin reply.
             if not (run["notify_weixin"] and run["summary"]):
@@ -1447,6 +1459,8 @@ class Workbench:
         should_run = bool(sbx["active"] and (
             sbx["pending_order_count"] or ts["autopilot"]["enabled"]
             or any(task["status"] == "ACTIVE" for task in ts["scheduled_tasks"])
+            or any(run.get("weixin_delivery_thread") and run.get("status") in {"QUEUED", "RUNNING"}
+                   for run in ts["scheduled_task_runs"])
             or any(cd.get("status") == "PENDING" for cd in ts.get("scheduled_cooldowns") or ())
             or any(alert.get("status") == "ACTIVE" for alert in ts.get("intraday_alerts") or ())
         ))
@@ -1494,16 +1508,23 @@ class Workbench:
             },
         )
 
-    def _manage_sandbox_task(self, store, team_store, settings, body, *, origin_channel: str = "desktop"):
+    def _manage_sandbox_task(self, store, team_store, settings, body, *, origin_channel: str = "desktop",
+                             verified_weixin_thread: str | None = None):
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
         from aq_next.sandbox_scheduled_tasks import manage_scheduled_tasks
 
+        delivery_thread = None
+        if (origin_channel == "weixin" and verified_weixin_thread and body.get("action") == "run_now"
+                and store.status()["active"]
+                and self.personal_weixin.notification_thread(store.account_id) == verified_weixin_thread):
+            delivery_thread = verified_weixin_thread
         result = manage_scheduled_tasks(
             team_store, body,
             run_agent=lambda task: self._run_scheduled_research(store, team_store, settings, task),
             sandbox_store=store,
             quote_fetcher=partial(read_profile_execution_quote, self.root),
             origin_channel=origin_channel,
+            weixin_delivery_thread=delivery_thread,
         )
         if result["action"] in {"create", "update", "pause", "resume", "delete", "run_now", "catch_up", "dismiss_missed"}:
             self._sync_local_sandbox_autopilot(store, team_store)
@@ -1550,6 +1571,7 @@ class Workbench:
         def manage_task(command):
             return self._manage_sandbox_task(
                 store, team_store, settings_store, command, origin_channel=origin_channel,
+                verified_weixin_thread=(thread_context or {}).get("verified_weixin_thread"),
             )
 
         if action == "local_sandbox_scheduled_tasks_runs":
@@ -2270,6 +2292,7 @@ class Workbench:
                     "model": body.get("model"),
                     "previous_sandbox_result": previous,
                     "dispatch_context": dispatch_context,
+                    "verified_weixin_thread": thread if weixin_pending is not None else None,
                     "execute_knowledge": execute_knowledge,
                 }
                 if result is None:

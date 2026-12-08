@@ -580,6 +580,14 @@ class PersonalWeixin:
             return bool(state.get("enabled") and state.get("binding") and state.get("notifications_enabled")
                         and state.get("sandbox_account") == sandbox_account)
 
+    def notification_thread(self, sandbox_account):
+        with self._lease.operation():
+            state = self._read()
+            if (state.get("enabled") and state.get("binding") and state.get("notifications_enabled")
+                    and state.get("sandbox_account") == sandbox_account):
+                return state.get("thread")
+            return None
+
     def pending_for_thread(self, thread, sandbox_account):
         with self._lease.operation(), self._lock:
             state = self._read()
