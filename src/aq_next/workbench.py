@@ -1045,6 +1045,7 @@ class Workbench:
         return service.bridge(
             action, payload, authorization, sandbox_account=store.account_id, events=events,
             events_since=lambda cursor: self._personal_weixin_events(store, fills=store.fills_since(cursor)),
+            report_lookup=lambda run_id, thread: self._personal_weixin_report(store, run_id, thread),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
@@ -1052,9 +1053,25 @@ class Workbench:
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
 
+    def _personal_weixin_report(self, store, run_id, thread):
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_delivery import safe_weixin_run_text
+
+        runs = SandboxMultiAgentStore(self.root, store.account_id).status()["scheduled_task_runs"]
+        for run in reversed(runs):
+            if (run.get("run_id") == run_id and run.get("status") == "COMPLETED" and
+                    (run.get("tier_outcome") or {}).get("tier") == "research_only"):
+                bound = run.get("weixin_delivery_thread")
+                if (bound == thread if bound else
+                        run.get("origin_mode") == "scheduled" and run.get("notify_weixin")):
+                    return safe_weixin_run_text(run.get("summary"), None)
+        return None
+
     def _personal_weixin_events(self, store, *, fills=None):
         from aq_next.ashare_symbol_resolver import AshareSymbolResolver
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_delivery import safe_weixin_run_text
+        from aq_next.weixin_formatter import report_preview
 
         events = {}
         if fills is None:
@@ -1096,11 +1113,9 @@ class Workbench:
                     continue
                 if target_thread != self.personal_weixin.notification_thread(store.account_id):
                     continue
-                from aq_next.weixin_delivery import safe_weixin_run_text
-
                 name = safe_weixin_run_text(run["task_name"], "只读研究")
                 summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
-                events["TASKRUN-" + run["run_id"]] = f"定时任务 · {name} #{run['run_id']}\n{summary}"
+                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], summary)
                 continue
             if run.get("origin_channel") == "weixin" and run.get("origin_mode") in {"run_now", "catch_up"}:
                 continue  # Already returned synchronously in the originating Weixin reply.
@@ -1117,7 +1132,12 @@ class Workbench:
                 if prop_id in pending_prop_ids:
                     merged_proposal_texts[prop_id] = f"定时任务 · {run['task_name']}\n{run['summary']}"
                 continue
-            events["TASKRUN-" + run["run_id"]] = f"定时任务 · {run['task_name']}\n{run['summary']}"
+            if outcome.get("tier") == "research_only":
+                name = safe_weixin_run_text(run["task_name"], "只读研究")
+                summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
+                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], summary)
+            else:
+                events["TASKRUN-" + run["run_id"]] = f"定时任务 · {run['task_name']}\n{run['summary']}"
         for proposal in team["pending_proposals"]:
             if proposal.get("origin_channel") == "weixin" and proposal.get("origin_mode") in {"run_now", "catch_up"}:
                 continue  # Already delivered & ticket bound synchronously in Weixin.
@@ -2175,6 +2195,20 @@ class Workbench:
                 execute_knowledge(preference_intent, message) if preference_intent is not None
                 else knowledge_command(self.root, account, message)
             )
+            if weixin_pending is not None and result is None:
+                from aq_next.weixin_session_state import SLOT_TTL, resolve_reference
+
+                slots = dispatch_context.get("_weixin_slots") or {}
+                recent = 0 <= datetime.now(timezone.utc).timestamp() - slots.get("at", 0) <= SLOT_TTL
+                reference = resolve_reference(message, slots.get("symbols", []) if recent else [])
+                if reference is not None:
+                    symbols, field = reference
+                    if not symbols:
+                        result = {"kind": "STATUS", "summary": "当前会话无法确定这些标的，请发送股票简称或代码。"}
+                    elif field == "watchlist":
+                        message = "把" + "、".join(symbols) + "加入自选"
+                    else:
+                        message = "查询" + "、".join(symbols) + "的" + field
             if body.get("card_decision") in {"cancel_orders", "dismiss_order"}:
                 from aq_next.local_sandbox_paper import LocalSandboxError
                 source_key = body.get("source_card_key")
@@ -2345,6 +2379,17 @@ class Workbench:
                     {"symbol": row["symbol"], "name": row.get("name") or row["symbol"]}
                     for row in listed if isinstance(row, dict) and row.get("symbol")
                 ]
+            if weixin_pending is not None:
+                from aq_next.weixin_session_state import is_position_query, listed_symbols
+
+                slot_items = listed
+                if result.get("kind") == "STATUS" and is_position_query(message):
+                    positions = (result.get("account_views") or {}).get("positions")
+                    if isinstance(positions, list):
+                        slot_items = [{"symbol": symbol} for symbol in positions]
+                if isinstance(slot_items, list):
+                    dispatch_context["_weixin_slots"] = {"at": datetime.now(timezone.utc).timestamp(),
+                                                        "symbols": listed_symbols(slot_items)}
             if "last_clarify" in result:
                 dispatch_context["last_clarify"] = result["last_clarify"]
             conversation.complete_sandbox_home_thread(

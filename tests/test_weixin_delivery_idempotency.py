@@ -65,7 +65,8 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
             started.set()
             assert release.wait(8)
             if succeeded:
-                return {"reply": "隔离研究报告"}
+                return {"reply": "隔离研究报告\n|证券|行情|来源|时点|状态|\n|---|---|---|---|---|\n"
+                                     "|002023.SZ|10.01|样本|15:00|只读|\n" + "分段正文" * 390}
             return {"status": "FAILED", "detail": "DISPATCH_FINAL_REQUEST_INVALID",
                     "reply": "最终合成请求未发出。"}
 
@@ -109,6 +110,14 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
             assert delivery["id"] == "TASKRUN-" + run_id
             assert ("隔离研究报告" if succeeded else "最终合成请求未发出") in delivery["text"]
             assert "#" + run_id in delivery["text"]
+            if succeeded:
+                assert len(delivery["text"]) <= 480 and "|---|" not in delivery["text"]
+                assert f"详情 #{run_id}" in delivery["text"]
+                first = send("page-1", f"详情 #{run_id}")
+                assert "1/5" in first and "002023.SZ · 10.01" in first
+                second = send("page-2", "下一页")
+                assert "2/5" in second and send("page-2", "下一页") == second
+                assert "3/5" in send("page-3", "下一页")
             bridge("ack", {"id": delivery["id"], "ok": True})
             assert all(not bridge("poll")["deliveries"] for _ in range(3))
             runs = team.status()["scheduled_task_runs"]

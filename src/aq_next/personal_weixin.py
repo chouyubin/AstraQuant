@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 
+from aq_next.weixin_formatter import mobile_text as _mobile_text, report_page
 from aq_next.local_sandbox_paper import LocalSandboxError
 from aq_next.providers.secret_store import atomic_write
 from aq_next.sandbox_dispatch_actions import order_status_text as _order_status_text
@@ -38,34 +39,6 @@ _BARE_CONFIRM = re.compile(r"(?:确认|确定|同意|批准|执行|确认执行|
 _BARE_CANCEL = re.compile(r"(?:取消|拦截|忽略|不确认|放弃|算了|不用了|撤回)[。！!，,\s]*")
 # "确认 1" / "取消 1" picks from the enumeration we just printed.
 _ORDINAL_COMMAND = re.compile(r"(确认|批准|忽略|撤单确认|取消)\s*(\d{1,2})[。！!]?")
-
-
-_MOBILE_NOISE = re.compile(r"^\s*(?:#{1,6}\s*|\|?\s*:?-{3,}:?\s*\|?(?:\s*\|?\s*:?-{3,}:?\s*\|?)*\s*$|---{3,}\s*$)")
-_TABLE_PIPE = re.compile(r"^\s*\|(.+?)\|\s*$")
-
-
-def _mobile_text(text):
-    """Strip Markdown furniture for a phone screen but keep every number.
-
-    Tables become 「a · b · c」 lines, ``###``/``---`` decoration disappears and
-    every other character — codes, prices, ¥, receipts — is left untouched.
-    """
-    lines = []
-    for raw in str(text or "").splitlines():
-        line = raw.rstrip()
-        if not line.strip() or _MOBILE_NOISE.match(line):
-            continue
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            line = stripped.lstrip("#").strip()
-        elif _TABLE_PIPE.match(stripped):
-            cells = [cell.strip() for cell in _TABLE_PIPE.match(stripped)[1].split("|")]
-            cells = [cell for cell in cells if not re.fullmatch(r":?-{3,}:?", cell)]
-            line = " · ".join(cell for cell in cells if cell)
-            if not line:
-                continue
-        lines.append(line)
-    return "\n".join(lines) if lines else str(text or "").strip()
 
 
 def _bare_candidates(orders, now):
@@ -596,7 +569,7 @@ class PersonalWeixin:
             return None
 
     def bridge(self, action, payload, authorization, *, sandbox_account, events, chat, submit, open_thread, record_reply,
-               events_since=None, decide=None):
+               events_since=None, decide=None, report_lookup=None):
         with self._lease.operation(), self._lock:
             state = self._read()
             token = authorization.removeprefix("Bearer ")
@@ -608,14 +581,14 @@ class PersonalWeixin:
             if action == "message":
                 if isinstance(payload.get("text"), str) and token in payload["text"]:
                     raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
-                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide)
+                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup)
             if action == "poll" and not payload:
                 return self._poll(state, events, events_since)
             if action == "ack":
                 return self._ack(state, payload)
             raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
 
-    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide):
+    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None):
         if (set(payload) != {"account_id", "sender_id", "message_id", "text"}
                 or not all(_identifier(payload[k]) for k in ("account_id", "sender_id", "message_id"))
                 or not isinstance(payload["text"], str) or not 0 < len(payload["text"].strip()) <= 2000):
@@ -662,7 +635,9 @@ class PersonalWeixin:
                 if text and not text.startswith("绑定") and not state.get("thread"):
                     state["thread"] = open_thread()
                     self._save(state)
-                if text in {"待审提案", "查看待审提案"}:
+                if report_lookup is not None and (text == "下一页" or re.match(r"详情(?:\s|#|$)", text)):
+                    result = self._report_reply(state, text, report_lookup)
+                elif text in {"待审提案", "查看待审提案"}:
                     result = "\n".join(_proposal_notice(state, event) for event in events().values()
                                        if isinstance(event, dict) and "proposal_id" in event) or "当前没有待审提案。"
                 else:
@@ -678,6 +653,28 @@ class PersonalWeixin:
         state["messages"][command] = {"fingerprint": fingerprint, "reply": result}
         self._save(state)
         return _reply(result)
+
+    @staticmethod
+    def _report_reply(state, text, report_lookup):
+        if text == "下一页":
+            cursor = state.get("report_cursor")
+            if not cursor or cursor["thread"] != state.get("thread"):
+                return "没有正在阅读的报告。请回复「详情 #任务号」。"
+            if not cursor["more"]:
+                return "已到报告末页。"
+            run_id, page = cursor["run_id"], cursor["page"] + 1
+        else:
+            match = re.fullmatch(r"详情\s*#?([A-Fa-f0-9]{16})", text)
+            if match is None:
+                return "用法：详情 #任务号。"
+            run_id, page = match[1].upper(), 0
+        report = report_lookup(run_id, state.get("thread"))
+        body, more = report_page(run_id, report, page) if report else (None, False)
+        if body is None:
+            state.pop("report_cursor", None)
+            return "当前会话没有可回看的对应报告。"
+        state["report_cursor"] = {"thread": state["thread"], "run_id": run_id, "page": page, "more": more}
+        return body
 
     def _resolve_bare_answer(self, state, text, orders, now):
         """Bind a bare 确认/取消 (or "确认 1") to the code it obviously means."""
