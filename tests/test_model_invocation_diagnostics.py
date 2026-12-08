@@ -24,3 +24,137 @@ def test_classifies_without_raw_message(exc, code, status, eligible):
     assert result.error_code.value == code and result.http_status == status
     assert result.fallback_eligible is eligible
     assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize(("status", "retry"), [(429, True), (503, True), (400, False), (401, False)])
+def test_read_only_fallback_switches_once_without_replaying_tool_exchange(status, retry):
+    from aq_next.providers.invocation_diagnostics import ReadOnlyModelFailover
+
+    trace = []
+    messages = [{"role": "user", "content": "已有研究证据"}]
+
+    def primary(received, remaining, **kwargs):
+        trace.append(("primary", received, remaining, kwargs))
+        raise HTTPError("https://example.invalid", status, "", {}, None)
+
+    def backup(received, remaining, **kwargs):
+        trace.append(("backup", received, remaining, kwargs))
+        if len(trace) > 2:
+            raise HTTPError("https://example.invalid", 503, "", {}, None)
+        return "备用报告"
+
+    def find_backup():
+        return backup, "approved-model"
+
+    invoke = ReadOnlyModelFailover(primary, find_backup, lambda: 10.0)
+    if retry:
+        assert invoke(messages, 8, schemas=None) == "备用报告"
+        with pytest.raises(HTTPError):
+            invoke(messages, 8, schemas=None)
+        assert [item[0] for item in trace] == ["primary", "backup", "backup"]
+        assert invoke.backup_model == "approved-model"
+    else:
+        with pytest.raises(HTTPError):
+            invoke(messages, 8, schemas=None)
+        assert [item[0] for item in trace] == ["primary"]
+        assert invoke.trace is None
+    assert all(item[1] is messages and item[2] == 8 and item[3] == {"schemas": None} for item in trace)
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, monkeypatch, approved):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from aq_next import sandbox_agent_runtime as agent, sandbox_multi_agent as team_module
+    from aq_next.providers import budgeted, configured_model
+
+    @dataclass
+    class Config:
+        timeout: int = 30
+        reasoning_effort: str | None = None
+
+    calls = []
+    picks = {
+        name: {"service_id": name, "model": name + "-model", "connection_id": name + "-id", "remote": True}
+        for name in ("main", "backup")
+    }
+
+    def bind(selector):
+        def check(config, key):
+            calls.append(("grant", selector["service_id"]))
+            assert key == selector["service_id"]
+
+        return {**selector, "allow_remote": True, "_cloud_grant_check": check}
+
+    class Team:
+        def sandbox_cloud_permissions(self, *_):
+            return {"grants": [{**picks["backup"], "weixin": True}]}
+
+        def bind_cloud_context(self, _settings, selector, *, weixin):
+            assert weixin
+            return bind(selector) if approved else selector
+
+        def status(self):
+            return {}
+
+        from threading import Lock
+        _lock = Lock()
+
+        def _load_unlocked(self):
+            return {}
+
+    class Client:
+        protocol = "openai-chat-completions"
+        timeout_seconds = 30
+
+        def __init__(self, service):
+            self.service = service
+
+        def prepare_request(self, messages, **kwargs):
+            assert messages[1]["content"] == "脱敏证据"
+            return SimpleNamespace(body_digest="digest")
+
+        def complete_with_metadata(self, _request_id, _messages, **kwargs):
+            assert kwargs["pre_dispatch_guard"]() is None
+            calls.append(("dispatch", self.service))
+            if self.service == "main":
+                raise BudgetedProviderError("REMOTE_RATE_LIMITED", "must not expose response body")
+            return SimpleNamespace(receipt=SimpleNamespace(content="备用结论", output_tokens=5), input_tokens=7)
+
+    class Capability:
+        def __init__(self, _config, key):
+            self.key = key
+
+        def create_usage_client(self, **kwargs):
+            return Client(self.key)
+
+    def drive(_goal, **kwargs):
+        request = [{"role": "system", "content": "仅限研究"}, {"role": "user", "content": "脱敏证据"}]
+        try:
+            turn = kwargs["native_invoker"](request, None, 9)
+        except BudgetedProviderError:
+            return {"status": "FAILED"}
+        return {"status": "SUCCESS", "reply": turn.content["content"]}
+
+    monkeypatch.setattr(budgeted, "BudgetStore", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(configured_model, "ConfiguredModelCapability", Capability)
+    monkeypatch.setattr(team_module, "_resolve_model_route",
+                        lambda _settings, requested_service, **_: (Config(), requested_service, picks[requested_service]))
+    monkeypatch.setattr(agent, "_local_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(agent, "_business_callbacks", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(agent, "run_sandbox_agent_turn", drive)
+    grant = bind(picks["main"])
+    result = agent.run_configured_sandbox_agent_turn(
+        "研究", sandbox_store=object(), team_store=Team(), payload=grant,
+        read_only=True, task_mode="scheduled",
+        runtime={"settings_store": object(), "profile_root": tmp_path, "profile_lease": object(),
+                 "thread_context": grant, "pingan_client": object()},
+    )
+    sent = [service for event, service in calls if event == "dispatch"]
+    assert sent == (["main", "backup"] if approved else ["main"])
+    if approved:
+        assert result["model"] == "backup-model" and result["fallback_trace"] == {"trigger": "RATE_LIMITED"}
+        assert result["reply"] == "备用结论"
+    else:
+        assert result["status"] == "FAILED" and "fallback_trace" not in result

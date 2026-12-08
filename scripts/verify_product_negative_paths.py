@@ -31,37 +31,15 @@ from aq_next.persistence.profile_lease import ProfileLease  # noqa: E402
 from aq_next.web import handler_for_bootstrap  # noqa: E402
 
 
-def configuration() -> dict:
+def configuration_inputs(symbol: str = "600000.SH") -> dict:
     return {
+        "symbols": [symbol],
         "strategy_version": "paper-default@1",
-        "policy_id": "PAPER_DEFAULT_POLICY",
-        "policy_digest": "a" * 64,
-        "calendar_id": "UAT-SSE",
-        "calendar_digest": "b" * 64,
-        "schedule_id": "uat-intraday",
-        "schedule_version": 1,
-        "schedule": {
-            "schema": "AQN-PAPER-SCHEDULE/1",
-            "schedule_id": "uat-intraday",
-            "version": 1,
-            "calendar_id": "UAT-SSE",
-            "trading_days": ["2026-09-17", "2026-09-18", "2026-09-21", "2026-09-22"],
-            "run_times": ["14:50:00"],
-            "window_start": "09:30:00",
-            "window_end": "15:00:00",
-            "freeze_time": "15:00:00",
-            "max_lateness_seconds": 600,
-            "max_clock_uncertainty_seconds": 1,
-            "timezone": "Asia/Shanghai",
-        },
-        "symbols": ["600000.SH"],
-        "model_grant_id": "local-qwen3-4b",
-        "model_grant_version": 1,
-        "model_account_id": "local-model",
-        "model_name": "aqn-qwen3-4b-pinned-candidate",
-        "model_provider_id": "llama-cpp",
-        "data_binding_id": "pending-real-data",
-        "clock_binding_id": "paper-trusted-clock@1",
+        "model_name": "controlled-unavailable-model",
+        "model_provider_id": "CONTROLLED_NO_MODEL_PROVIDER",
+        "trading_days": ["2026-09-17", "2026-09-18", "2026-09-21", "2026-09-22"],
+        "data_binding_id": "CONTROLLED_TEMP_PROFILE",
+        "clock_binding_id": "system-clock",
     }
 
 
@@ -169,16 +147,33 @@ def main() -> int:
         check("configure with an incomplete configuration", True, status, body)
 
         status, body = post(
+            "/api/workbench/derive_account_configuration",
+            {"minimal": configuration_inputs()},
+            csrf=token,
+            origin=base,
+        )
+        if status >= 400 or not isinstance(body.get("configuration"), dict):
+            raise RuntimeError(f"fixture configuration derivation failed: HTTP {status}, {body.get('error', '')}")
+        complete = body["configuration"]
+
+        status, body = post(
             "/api/workbench/configure_account",
-            {"command_key": "neg-cfg", "configuration": configuration()},
+            {"command_key": "neg-cfg", "configuration": complete},
             csrf=token,
             origin=base,
         )
         check("configure with a complete configuration", False, status, body)
 
         # Re-configuring with different values must be refused once locked.
-        changed = configuration()
-        changed["symbols"] = ["000001.SZ"]
+        status, body = post(
+            "/api/workbench/derive_account_configuration",
+            {"minimal": configuration_inputs("000001.SZ")},
+            csrf=token,
+            origin=base,
+        )
+        if status >= 400 or not isinstance(body.get("configuration"), dict):
+            raise RuntimeError(f"fixture alternate configuration derivation failed: HTTP {status}, {body.get('error', '')}")
+        changed = body["configuration"]
         status, body = post(
             "/api/workbench/configure_account",
             {"command_key": "neg-cfg-change", "configuration": changed},

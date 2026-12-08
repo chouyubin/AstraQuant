@@ -1507,6 +1507,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
     mock = runtime.get("llm_invoker")
     remote = False
     native = None
+    failover = None
     if mock is not None:
         def invoke(messages, _remaining):
             return mock("sandbox_agent", messages[0]["content"],
@@ -1530,10 +1531,10 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             return {**_failure("SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED"), "authorization_model": authorization_model}
         if remote:
             message = _redact_account_disclosures(message)
-        service = str(option.get("service_id") or "default")
-        suffix = "" if service == "default" else ":" + sha256(service.encode()).hexdigest()[:24]
-        effort, reported = _dispatcher_effort(option)
-        try:
+        def build_transport(config, key, option, authorization):
+            service = str(option.get("service_id") or "default")
+            suffix = "" if service == "default" else ":" + sha256(service.encode()).hexdigest()[:24]
+            effort, reported = _dispatcher_effort(option)
             capability = ConfiguredModelCapability(replace(config, reasoning_effort=None), key)
             client = capability.create_usage_client(
                 store=BudgetStore(Path(profile_root) / "model-budget.sqlite3", profile_lease=lease),
@@ -1547,41 +1548,74 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                 output_cap=1536,
                 use_local_output_floor=True,
             )
+            bind_agent_transport(client, cancel_event)
+
+            def guard():
+                if cancel_event is not None and cancel_event.is_set():
+                    return "REQUEST_CANCELLED"
+                if not _remote_context_allowed(option, authorization, payload, {}):
+                    return "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED"
+                check_grant = authorization.get("_cloud_grant_check")
+                if option.get("remote") and check_grant is not None:
+                    try:
+                        check_grant(config, key)
+                    except LocalSandboxError as exc:
+                        return exc.code
+                return None
+
+            def transport(messages, remaining, *, schemas=None, tool_choice=None):
+                started = monotonic()
+                reason = guard()
+                if reason:
+                    raise BudgetedProviderError(reason, "sandbox context access denied")
+                prepared = client.prepare_request(messages, chat_tools=schemas, tool_choice=tool_choice)
+                completion = client.complete_with_metadata(
+                    f"sandbox-agent:{uuid4().hex}", messages, chat_tools=schemas, tool_choice=tool_choice,
+                    expected_body_digest=prepared.body_digest,
+                    timeout_budget_seconds=min(client.timeout_seconds, remaining - (monotonic() - started)),
+                    pre_dispatch_guard=guard,
+                )
+                receipt = completion.receipt
+                content = _loads(receipt.content) if schemas is not None else receipt.content
+                return _ModelTurn(content, completion.input_tokens, receipt.output_tokens)
+
+            return transport, client.protocol
+
+        authorization = thread if thread is not None else payload
+        try:
+            invoke, protocol = build_transport(config, key, option, authorization)
         except Exception:
             return _failure("DISPATCH_PROVIDER_FAILED")
 
-        bind_agent_transport(client, cancel_event)
+        if read_only and task_mode == "scheduled" and remote and callable(authorization.get("_cloud_grant_check")):
+            from aq_next.providers.invocation_diagnostics import ReadOnlyModelFailover
 
-        def guard():
-            if cancel_event is not None and cancel_event.is_set():
-                return "REQUEST_CANCELLED"
-            if not _remote_context_allowed(option, thread, payload, {}):
-                return "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED"
-            check_grant = (thread or payload).get("_cloud_grant_check")
-            if remote and check_grant is not None:
+            def find_backup():
                 try:
-                    check_grant(config, key)
-                except LocalSandboxError as exc:
-                    return exc.code
-            return None
+                    grants = team_store.sandbox_cloud_permissions(settings, {})["grants"]
+                    for row in reversed(grants):
+                        if row.get("weixin") is not True or row["service_id"] == option["service_id"]:
+                            continue
+                        selector = {name: row[name] for name in ("connection_id", "service_id", "model")}
+                        approved = team_store.bind_cloud_context(settings, selector, weixin=True)
+                        if not callable(approved.get("_cloud_grant_check")):
+                            continue
+                        alt_config, alt_key, alt_option = _resolve_model_route(
+                            settings, requested_service=row["service_id"], requested_model=row["model"],
+                        )
+                        if not (alt_option.get("remote") and _remote_context_allowed(alt_option, approved, {}, {})):
+                            continue
+                        transport, alt_protocol = build_transport(alt_config, alt_key, alt_option, approved)
+                        if alt_protocol == protocol:
+                            return transport, str(alt_option["model"])
+                except (LocalSandboxError, KeyError, ValueError, BudgetedProviderError):
+                    return None
+                return None
 
-        def invoke(messages, remaining, *, schemas=None, tool_choice=None):
-            started = monotonic()
-            reason = guard()
-            if reason:
-                raise BudgetedProviderError(reason, "sandbox context access denied")
-            prepared = client.prepare_request(messages, chat_tools=schemas, tool_choice=tool_choice)
-            completion = client.complete_with_metadata(
-                f"sandbox-agent:{uuid4().hex}", messages, chat_tools=schemas, tool_choice=tool_choice,
-                expected_body_digest=prepared.body_digest,
-                timeout_budget_seconds=min(client.timeout_seconds, remaining - (monotonic() - started)),
-                pre_dispatch_guard=guard,
-            )
-            receipt = completion.receipt
-            content = _loads(receipt.content) if schemas is not None else receipt.content
-            return _ModelTurn(content, completion.input_tokens, receipt.output_tokens)
+            failover = ReadOnlyModelFailover(invoke, find_backup, monotonic)
+            invoke = failover
 
-        if client.protocol == "openai-chat-completions":
+        if protocol == "openai-chat-completions":
             tool_choice_supported = True
 
             def native(messages, schemas, remaining, tool_choice=None):
@@ -1656,6 +1690,9 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             )
     if mock is None:
         result["model"] = option["model"]
+        if failover is not None and failover.trace is not None:
+            result["model"] = failover.backup_model
+            result["fallback_trace"] = failover.trace
         if result.get("detail") == "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED":
             result["authorization_model"] = authorization_model
     elif payload.get("model"):

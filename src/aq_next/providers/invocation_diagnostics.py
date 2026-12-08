@@ -99,3 +99,34 @@ def final_synthesis_messages(system, final_instruction, task, context, observati
         {"role": "system", "content": f"{system}\n{final_instruction}"},
         {"role": "user", "content": "\n\n".join(sections)},
     ]
+
+
+class ReadOnlyModelFailover:
+    """Switch at most once, within the current model call and turn deadline."""
+
+    def __init__(self, invoke, find_backup, clock):
+        self._invoke = invoke
+        self._find_backup = find_backup
+        self._clock = clock
+        self.trace = None
+        self.backup_model = None
+
+    def __call__(self, messages, remaining, **kwargs):
+        expires = self._clock() + remaining
+        try:
+            return self._invoke(messages, remaining, **kwargs)
+        except Exception as exc:
+            diagnostic = classify_model_exception(exc)
+            # A transport timeout may have reached the provider. Do not resend an
+            # indeterminate dispatch or guess whether it incurred usage.
+            if (self.trace is not None or diagnostic.error_code not in {
+                    ModelErrorCode.RATE_LIMITED, ModelErrorCode.UPSTREAM_5XX,
+            } or expires - self._clock() < 1):
+                raise
+            backup = self._find_backup()
+            remaining = expires - self._clock()
+            if backup is None or remaining < 1:
+                raise
+            self._invoke, self.backup_model = backup
+            self.trace = {"trigger": diagnostic.error_code.value}
+            return self._invoke(messages, remaining, **kwargs)
