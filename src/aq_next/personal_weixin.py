@@ -578,7 +578,8 @@ class PersonalWeixin:
             return None
 
     def bridge(self, action, payload, authorization, *, sandbox_account, events, chat, submit, open_thread, record_reply,
-               events_since=None, decide=None, report_lookup=None, enqueue=None, finish_thread=None, canary=None):
+               events_since=None, decide=None, report_lookup=None, enqueue=None, finish_thread=None, canary=None,
+               model_directory_canary=None):
         with self._lease.operation(), self._lock:
             state = self._read()
             token = authorization.removeprefix("Bearer ")
@@ -591,13 +592,41 @@ class PersonalWeixin:
                 if isinstance(payload.get("text"), str) and token in payload["text"]:
                     raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
                 return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup, enqueue, finish_thread)
-            if action == "poll" and not payload:
-                return self._poll(state, events, events_since, canary)
             if action == "claim":
                 return self._claim_delivery(state, payload)
             if action == "ack":
                 return self._ack(state, payload)
-            raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
+            if action != "poll" or payload:
+                raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
+            previous = state.get("last_daily_canary")
+            result = self._poll(state, events, events_since, canary)
+            started = state.get("last_daily_canary")
+            scope = (state.get("token_digest"), state.get("binding"), sandbox_account)
+        if model_directory_canary is not None and started is not previous:
+            threading.Thread(target=self._check_daily_model_directories, daemon=True, name="weixin-model-canary",
+                             args=(scope, started["day"], model_directory_canary)).start()
+        return result
+
+    def _check_daily_model_directories(self, scope, day, check):
+        # The provider call runs without the bridge/lease locks. Its metadata
+        # belongs to the exact day and sandbox binding that queued the probe.
+        def current(state):
+            return state.get("enabled") and state.get("notifications_enabled") and (
+                state.get("token_digest"), state.get("binding"), state.get("sandbox_account")) == scope and (
+                state.get("last_daily_canary") or {}).get("day") == day
+        try:
+            with self._lease.operation(), self._lock:
+                if not current(self._read()):
+                    return
+            evidence = check()
+            with self._lease.operation(), self._lock:
+                state = self._read()
+                if current(state):
+                    state["last_daily_canary"]["model_directory"] = {"observed_at": int(time.time()), **evidence}
+                    self._save(state)
+        except (OSError, ValueError, RuntimeError):
+            # Shutdown or rebinding may invalidate the receipt. Leave it absent.
+            return
 
     def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None, enqueue=None, finish_thread=None):
         if (set(payload) != {"account_id", "sender_id", "message_id", "text"}

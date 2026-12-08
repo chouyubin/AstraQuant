@@ -162,3 +162,93 @@ def test_memory_governance_on_authenticated_http_is_zero_model_and_survives_new_
             datetime.now(timezone.utc) + timedelta(hours=8)).hour < 9
         assert not wb._local_sandbox_store().status()["orders"]
         wb.close()
+
+
+def test_canary_checks_only_approved_primary_and_one_compatible_backup(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from urllib.parse import urlsplit
+
+    from aq_next import sandbox_multi_agent
+    from aq_next.providers import openai_compatible as provider
+    from aq_next.weixin_watchdog import probe_model_directories
+
+    calls = []
+    grants = [{"service_id": name, "model": name, "connection_id": name, "weixin": True}
+              for name in ("backup", "unapproved", "different_protocol", "primary")]
+
+    class Team:
+        def bind_cloud_context(self, _settings, selection, *, weixin):
+            assert weixin
+            grant = next(row for row in grants if row["service_id"] == selection.get("service_id", "primary"))
+            if grant["service_id"] == "unapproved":
+                return grant
+            return {**grant, "_cloud_grant_check": lambda config, key: None}
+
+        def sandbox_cloud_permissions(self, _settings, _view):
+            return {"grants": grants}
+
+    def lookup(_settings, *, requested_service, requested_model):
+        config = provider.LLMProviderConfig(
+            provider_type="openai-compatible", base_url=f"https://{requested_service}.invalid/v1",
+            protocol="openai-responses" if requested_service == "different_protocol" else "openai-chat-completions",
+            deployment="USER_CONFIGURED_REMOTE", quick_model=requested_model, max_retries=3,
+        )
+        return config, "isolated-fixture", {"remote": True, "connection_id": requested_service}
+
+    def opener(request, *, timeout):
+        parts = urlsplit(request.full_url)
+        calls.append((parts.hostname, request.method, parts.path, request.data, timeout))
+        if parts.hostname == "backup.invalid":
+            raise HTTPError(request.full_url, 401, "private", {}, None)
+        return BytesIO(b'{"data":[{"id":"primary"}]}')
+
+    monkeypatch.setattr(sandbox_multi_agent, "_resolve_model_route", lookup)
+    monkeypatch.setattr(provider, "_DEFAULT_OPENER", opener)
+    assert probe_model_directories(Team(), object()) == {"primary": "MODEL_LISTED", "backup": "AUTH_FAILED"}
+    assert calls == [(name, "GET", "/v1/models", None, 4.0) for name in ("primary.invalid", "backup.invalid")]
+
+
+def test_daily_model_canary_never_blocks_bridge_or_repeats_today(tmp_path, monkeypatch):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from aq_next import personal_weixin
+
+    today = datetime(2026, 12, 8, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(personal_weixin.time, "time", lambda: today.timestamp())
+    started, release = Event(), Event()
+    calls = []
+
+    def check(_store):
+        calls.append(1)
+        started.set()
+        assert release.wait(5)
+        return {"primary": "MODEL_LISTED", "backup": "DIRECTORY_UNAVAILABLE"}
+
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        monkeypatch.setattr(wb, "_personal_weixin_model_directory_canary", check)
+        wb.execute("local_sandbox_enable", {"initial_cash": "100000", "start_automatic": False})
+        prefix = "/api/personal-weixin/"
+        rc, enabled = post(url, prefix + "enable", {"notifications_enabled": True}, **{"X-AQN-CSRF": csrf})
+        assert rc == 200, enabled
+        bearer = {"Authorization": "Bearer " + json.loads(Path(enabled["connection_file"]).read_text())["token"]}
+        assert post(url, prefix + "bridge/message", {"account_id": "wx-test", "sender_id": "owner",
+                    "message_id": "bind-probe", "text": "绑定 " + enabled["pairing_code"]}, **bearer)[0] == 200
+        try:
+            assert post(url, prefix + "bridge/poll")[0] == 401
+            assert calls == []
+            assert post(url, prefix + "bridge/poll", **bearer)[0] == 200
+            assert started.wait(2)
+            assert post(url, prefix + "bridge/message", {"account_id": "wx-test", "sender_id": "owner",
+                        "message_id": "balance-probe", "text": "查余额"}, **bearer)[0] == 200
+            assert post(url, prefix + "bridge/poll", **bearer)[0] == 200
+            assert calls == [1] and "model_directory" not in wb.personal_weixin._read()["last_daily_canary"]
+        finally:
+            release.set()
+        deadline = monotonic() + 3
+        while not (view := wb.personal_weixin._read()["last_daily_canary"].get("model_directory")) and monotonic() < deadline:
+            sleep(.02)
+        assert view == {"observed_at": int(today.timestamp()), "primary": "MODEL_LISTED",
+                        "backup": "DIRECTORY_UNAVAILABLE"}
+        wb.close()

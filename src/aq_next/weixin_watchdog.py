@@ -106,3 +106,59 @@ def due_daily_canary(state, now):
     if local.hour >= 9 and (state.get("last_daily_canary") or {}).get("day") != day:
         return day
     return None
+
+
+def probe_model_directories(team, settings):
+    """Check granted cloud routes with directory GETs only. Never infer chat health."""
+    from dataclasses import replace
+    from aq_next.providers.configured_model import ConfiguredModelError, validate_user_endpoint
+    from aq_next.providers.openai_compatible import ConnectionStatus, OpenAICompatibleProvider
+    from aq_next.sandbox_multi_agent import _resolve_model_route
+
+    unverified = {"primary": "NOT_AUTHORIZED", "backup": "NOT_AUTHORIZED"}
+    primary = team.bind_cloud_context(settings, {"channel": "weixin"}, weixin=True)
+    if not callable(primary.get("_cloud_grant_check")):
+        return unverified
+
+    def resolve(grant):
+        config, key, option = _resolve_model_route(
+            settings, requested_service=grant["service_id"], requested_model=grant["model"],
+        )
+        if (not option.get("remote") or option.get("connection_id") != grant["connection_id"]):
+            raise ValueError("route changed")
+        validate_user_endpoint(config)
+        return config, key
+
+    def probe(grant, config, key):
+        grant["_cloud_grant_check"](config, key)
+        provider = OpenAICompatibleProvider(replace(config, timeout=min(config.timeout, 4), max_retries=0), key)
+        status = provider.test_connection(model=grant["model"]).status
+        grant["_cloud_grant_check"](config, key)
+        return {
+            ConnectionStatus.CONNECTED: "MODEL_LISTED",
+            ConnectionStatus.CONNECTED_NO_MODEL_DIRECTORY: "DIRECTORY_UNAVAILABLE",
+        }.get(status, status.value)
+
+    errors = (ConfiguredModelError, ValueError, OSError)
+    result = dict(unverified)
+    try:
+        config, key = resolve(primary)
+        result["primary"] = probe(primary, config, key)
+    except errors:
+        return {**result, "primary": "UNVERIFIED"}
+    for entry in reversed(team.sandbox_cloud_permissions(settings, {})["grants"]):
+        if entry.get("weixin") is not True or entry["service_id"] == primary["service_id"]:
+            continue
+        selector = {name: entry[name] for name in ("service_id", "model", "connection_id")}
+        backup = team.bind_cloud_context(settings, selector, weixin=True)
+        if not callable(backup.get("_cloud_grant_check")):
+            continue
+        try:
+            alt_config, alt_key = resolve(backup)
+            if alt_config.protocol != config.protocol:
+                continue
+            result["backup"] = probe(backup, alt_config, alt_key)
+        except errors:
+            result["backup"] = "UNVERIFIED"
+        break
+    return result

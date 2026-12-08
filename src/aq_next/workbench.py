@@ -1051,12 +1051,21 @@ class Workbench:
             enqueue=lambda *a, **kw: self._enqueue_personal_weixin_research(store, *a, **kw),
             finish_thread=lambda thread: self._finish_personal_weixin_context(store, thread),
             canary=lambda: self._personal_weixin_canary(store, backup_schedule_status),
+            model_directory_canary=lambda: self._personal_weixin_model_directory_canary(store),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
             open_thread=lambda: self._personal_weixin_thread(store),
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
+
+    def _personal_weixin_model_directory_canary(self, store):
+        from aq_next.providers.settings import LLMSettingsStore
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_watchdog import probe_model_directories
+
+        settings = self._model_settings_store or LLMSettingsStore(self.root, profile_lease=self._profile_lease)
+        return probe_model_directories(SandboxMultiAgentStore(self.root, store.account_id), settings)
 
     def _personal_weixin_canary(self, store, backup_schedule_status=None):
         from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
