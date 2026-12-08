@@ -464,6 +464,7 @@
     "src/aq_next/windows_host_services.py",
     "src/aq_next/windows_plugin_isolation.py",
     "src/aq_next/windows_webview2.py",
+    "src/aq_next/weixin_delivery.py",
     "src/aq_next/workbench.py",
     "vendor/TRADINGAGENTS-LICENSE",
     "vendor/cli/__init__.py",

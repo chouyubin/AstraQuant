@@ -1263,6 +1263,10 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
                usage={key: value for key, value in usage.items()
                       if key in {"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens"}
                       and type(value) is int and value >= 0} if isinstance(usage, Mapping) else {})
+    if answer.get("model_attempts"):
+        from aq_next.providers.invocation_diagnostics import safe_model_attempts
+
+        run["model_attempts"] = safe_model_attempts(answer["model_attempts"])
     fallback = answer.get("fallback_trace")
     if isinstance(fallback, Mapping) and fallback.get("trigger") in ("RATE_LIMITED", "UPSTREAM_5XX"):
         run["fallback_trace"] = {"trigger": fallback["trigger"]}

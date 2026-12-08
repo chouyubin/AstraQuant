@@ -152,6 +152,11 @@ def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, m
                  "thread_context": grant, "pingan_client": object()},
     )
     sent = [service for event, service in calls if event == "dispatch"]
+    attempts = result["model_attempts"]
+    assert [row["error_code"] for row in attempts] == (["RATE_LIMITED", None] if approved else ["RATE_LIMITED"])
+    assert [row["fallback_used"] for row in attempts] == ([False, True] if approved else [False])
+    assert len({row["trace_id"] for row in attempts}) == len(attempts)
+    assert all(row["phase"] == "DISPATCH" and row["trace_id"].startswith("sandbox-agent:") for row in attempts)
     assert sent == (["main", "backup"] if approved else ["main"])
     if approved:
         assert result["model"] == "backup-model" and result["fallback_trace"] == {"trigger": "RATE_LIMITED"}

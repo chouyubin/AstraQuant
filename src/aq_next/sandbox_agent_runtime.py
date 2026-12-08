@@ -1508,6 +1508,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
     remote = False
     native = None
     failover = None
+    model_attempts = []
     if mock is not None:
         def invoke(messages, _remaining):
             return mock("sandbox_agent", messages[0]["content"],
@@ -1531,7 +1532,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             return {**_failure("SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED"), "authorization_model": authorization_model}
         if remote:
             message = _redact_account_disclosures(message)
-        def build_transport(config, key, option, authorization):
+        def build_transport(config, key, option, authorization, *, backup=False):
             service = str(option.get("service_id") or "default")
             suffix = "" if service == "default" else ":" + sha256(service.encode()).hexdigest()[:24]
             effort, reported = _dispatcher_effort(option)
@@ -1564,20 +1565,37 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                 return None
 
             def transport(messages, remaining, *, schemas=None, tool_choice=None):
+                from aq_next.providers.invocation_diagnostics import classify_model_exception
+
                 started = monotonic()
-                reason = guard()
-                if reason:
-                    raise BudgetedProviderError(reason, "sandbox context access denied")
-                prepared = client.prepare_request(messages, chat_tools=schemas, tool_choice=tool_choice)
-                completion = client.complete_with_metadata(
-                    f"sandbox-agent:{uuid4().hex}", messages, chat_tools=schemas, tool_choice=tool_choice,
-                    expected_body_digest=prepared.body_digest,
-                    timeout_budget_seconds=min(client.timeout_seconds, remaining - (monotonic() - started)),
-                    pre_dispatch_guard=guard,
-                )
-                receipt = completion.receipt
-                content = _loads(receipt.content) if schemas is not None else receipt.content
-                return _ModelTurn(content, completion.input_tokens, receipt.output_tokens)
+                request_id = f"sandbox-agent:{uuid4().hex}"
+                phase = "PREPARE"
+                error_code = None
+                try:
+                    reason = guard()
+                    if reason:
+                        raise BudgetedProviderError(reason, "sandbox context access denied")
+                    prepared = client.prepare_request(messages, chat_tools=schemas, tool_choice=tool_choice)
+                    phase = "DISPATCH"
+                    completion = client.complete_with_metadata(
+                        request_id, messages, chat_tools=schemas, tool_choice=tool_choice,
+                        expected_body_digest=prepared.body_digest,
+                        timeout_budget_seconds=min(client.timeout_seconds, remaining - (monotonic() - started)),
+                        pre_dispatch_guard=guard,
+                    )
+                    receipt = completion.receipt
+                    content = _loads(receipt.content) if schemas is not None else receipt.content
+                    return _ModelTurn(content, completion.input_tokens, receipt.output_tokens)
+                except Exception as exc:
+                    error_code = classify_model_exception(exc).error_code.value
+                    raise
+                finally:
+                    if read_only and task_mode == "scheduled":
+                        model_attempts.append({
+                            "trace_id": request_id, "phase": phase, "error_code": error_code,
+                            "provider_id": getattr(client, "provider_id", None), "model_id": option["model"],
+                            "latency_ms": max(0, int((monotonic() - started) * 1000)), "fallback_used": backup,
+                        })
 
             return transport, client.protocol
 
@@ -1605,7 +1623,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                         )
                         if not (alt_option.get("remote") and _remote_context_allowed(alt_option, approved, {}, {})):
                             continue
-                        transport, alt_protocol = build_transport(alt_config, alt_key, alt_option, approved)
+                        transport, alt_protocol = build_transport(alt_config, alt_key, alt_option, approved, backup=True)
                         if alt_protocol == protocol:
                             return transport, str(alt_option["model"])
                 except (LocalSandboxError, KeyError, ValueError, BudgetedProviderError):
@@ -1688,6 +1706,10 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             team_store.record_listed_items(
                 [{"symbol": symbol, "name": symbol} for symbol in listed], channel=channel,
             )
+    if model_attempts:
+        from aq_next.providers.invocation_diagnostics import safe_model_attempts
+
+        result["model_attempts"] = safe_model_attempts(model_attempts)
     if mock is None:
         result["model"] = option["model"]
         if failover is not None and failover.trace is not None:

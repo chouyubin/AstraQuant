@@ -1289,6 +1289,13 @@ class Workbench:
             enabled = store.status()["enabled"]
         if not enabled:
             raise LocalSandboxError("SANDBOX_NOT_ENABLED", "请先在桌面端开启本地沙盒。")
+        from aq_next.weixin_delivery import format_scheduled_receipt, scheduled_receipt_command
+
+        if (diagnostic_command := scheduled_receipt_command(message)) is not None:
+            from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+            runs = SandboxMultiAgentStore(self.root, store.account_id).status()["scheduled_task_runs"]
+            return thread, {"kind": "STATUS", "summary": format_scheduled_receipt(diagnostic_command, runs)}
         result = self._execute_local_sandbox("local_sandbox_dispatch", {
             **(resume or {}), "thread_id": thread, "message": message, "command_key": command,
         }, sandbox_store=store, weixin_pending=pending_confirmations or [])

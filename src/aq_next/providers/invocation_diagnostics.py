@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from enum import Enum
 import ssl
+import re
+from collections.abc import Mapping
 from urllib.error import HTTPError, URLError
 
 
@@ -130,3 +132,36 @@ class ReadOnlyModelFailover:
             self._invoke, self.backup_model = backup
             self.trace = {"trigger": diagnostic.error_code.value}
             return self._invoke(messages, remaining, **kwargs)
+
+
+_REQUEST_REF = re.compile(r"sandbox-agent:[0-9a-f]{32}\Z")
+_ROUTE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]*(?:/[A-Za-z0-9][A-Za-z0-9._:+-]*)?\Z")
+
+
+def safe_model_attempts(value):
+    """Close the scheduler archive boundary to request and response text."""
+    from aq_next.home_conversation import contains_sensitive_home_text
+
+    if not isinstance(value, list):
+        return []
+    result = []
+    for row in value[:24]:
+        if not isinstance(row, Mapping):
+            continue
+        ref, elapsed, phase = row.get("trace_id"), row.get("latency_ms"), row.get("phase")
+        if (not isinstance(ref, str) or not _REQUEST_REF.fullmatch(ref)
+                or type(elapsed) is not int or elapsed < 0 or phase not in ("PREPARE", "DISPATCH")
+                or type(row.get("fallback_used")) is not bool):
+            continue
+        code = row.get("error_code")
+        if code is not None and (not isinstance(code, str) or code not in {item.value for item in ModelErrorCode}):
+            continue
+        clean = {"trace_id": ref, "latency_ms": elapsed, "phase": phase,
+                 "fallback_used": row["fallback_used"], "error_code": code}
+        for key in ("provider_id", "model_id"):
+            label = row.get(key)
+            if (isinstance(label, str) and len(label) <= 128 and _ROUTE_LABEL.fullmatch(label)
+                    and not contains_sensitive_home_text(label)):
+                clean[key] = label
+        result.append(clean)
+    return result

@@ -116,7 +116,7 @@ class ModelFailureDiagnostic:
 2. 在 `invocation_diagnostics.py` 实现 `classify_model_exception(exc, provider_id, model_id) -> ModelFailureDiagnostic`，精确识别 HTTP 状态码、超时、SSL、本地预算超限、本地推理服务未启动，并对 `safe_debug_detail` 执行正则脱敏。
 3. 在 `configured_model.py` 与 `sandbox_scheduled_tasks.py` 透传 `ModelFailureDiagnostic`，禁止中间层覆盖为笼统中文报错。
 4. 当 `fallback_eligible=True`（`RATE_LIMITED`、`UPSTREAM_5XX`、`NETWORK_TIMEOUT`）时，调用 `model_fallback_discovery.py` 自动切换备选模型（最多切 **1 次**）并记录 `fallback_trace`。
-5. 将每次调用的 `trace_id`、`provider_id`、`model_id`、`latency_ms`、`error_code`、`fallback_used` 写入 `research/tool_records.py`。
+5. 将定时研究每次模型尝试的 `trace_id`、`provider_id`、`model_id`、`latency_ms`、`error_code`、`fallback_used` 按运行编号留在已有定时任务回执；调用标识与预算模块的请求标识一致。只记录允许字段，区分请求准备与调用阶段，未经发送的准备失败不当成网络请求。已有 `research/tool_records.py` 继续只记工具调用，不另外复制模型日志。
 
 #### 5. 验收标准
 - 新增 `tests/test_model_invocation_diagnostics.py`，覆盖 7 类异常分类、脱敏校验、429/5xx 自动切备模且最多切 1 次。
