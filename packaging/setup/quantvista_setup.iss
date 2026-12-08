@@ -416,6 +416,9 @@ var
   InstallerExe: String;
   Arguments: String;
   SupportResultFile: String;
+#ifdef MyQaPackage
+  QaInstallParent: String;
+#endif
   NativeDetails: String;
   ResultCode: Integer;
   IsUpgrade: Boolean;
@@ -506,6 +509,22 @@ begin
         'NOT_ATTEMPTED', 'NOT_STARTED', 'native_receipt=NOT_EXPECTED', IsUpgrade);
     Exit;
   end;
+#ifdef MyQaPackage
+  { On a new Windows profile, Programs may not exist. Create only this
+    fixed parent, not the app directory: the native helper publishes it. }
+  QaInstallParent := ExpandConstant('{localappdata}\Programs');
+  if not SupportPathHasNoReparse(QaInstallParent) or
+      (not DirExists(QaInstallParent) and not CreateDir(QaInstallParent) and
+       not DirExists(QaInstallParent)) or
+      not SupportPathHasNoReparse(QaInstallParent) then
+  begin
+    Result := '无法准备独立 QA 安装目录。现有安装未修改。' +
+      SetupFailureSupport('PREPARE_QA_INSTALL_PARENT', 'SETUP_QA_INSTALL_PARENT_FAILED',
+        'EXTRACTED_HASHES_MATCHED', 'NOT_ATTEMPTED', 'NOT_STARTED',
+        'native_receipt=NOT_EXPECTED', IsUpgrade);
+    Exit;
+  end;
+#endif
   try
 #ifndef MyQaPackage
     SupportResultFile := GenerateUniqueName(ExpandConstant('{tmp}'), '.aqn-install-support');
