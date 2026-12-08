@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QuantVista · 模拟</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="simulation">
+  <div class="shell">
+    <aside class="sidebar"><div class="brand"><span class="brand-mark">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <nav><a href="/ui/">首页</a><a href="/ui/data.html">数据</a><a href="/ui/research.html">研究</a><a href="/ui/simulation.html">模拟</a><a href="/ui/history.html">历史</a><a href="/ui/settings.html">设置</a><a href="/">工作台</a></nav>
+      <div class="sidebar-bottom"><small>Broker / Live 锁定</small></div></aside>
+    <main id="main-content" class="main stack-4">
+      <header class="topbar"><h1>模拟账户</h1><button class="btn btn-sm" type="button" id="refresh">刷新状态</button></header>
+      <section class="card">
+        <p id="stage" aria-live="polite">正在读取…</p>
+        <p id="pipeline" class="field-hint"></p>
+        <p id="notice" role="status" aria-live="polite"></p>
+
+        <form id="init-form" hidden>
+          <h2>空仓初始化</h2>
+          <label>模拟初始本金<input class="input" id="initial-cash" inputmode="decimal" placeholder="100000.00" required></label>
+          <button class="btn" type="submit" id="init-submit" disabled>创建空仓账户</button>
+        </form>
+
+        <form id="config-form" hidden>
+          <h2>同账户运行配置</h2>
+          <p>填写标的与交易日即可；行情服务由平台自动选择，策略摘要与日历摘要由后端按真实 policy / calendar 对象派生。</p>
+          <label>策略版本<input class="input" id="config-strategy-version" value="paper-default@1" required></label>
+          <label>标的<input class="input" id="config-symbols" value="600000.SH,000001.SZ" required></label>
+          <label>交易日（可选，留空则由后端按已核验日历取得）<input class="input" id="config-trading-days"></label>
+          <details>
+            <summary>高级配置（默认由后端派生，通常无需修改）</summary>
+            <label>配置方式<select class="input" id="config-mode"><option value="derived">由后端派生摘要（推荐）</option><option value="manual">手工填写全部字段（回退）</option></select></label>
+            <label>策略 ID<input class="input" id="config-policy-id" value="PAPER_DEFAULT_POLICY" required></label>
+            <label>策略摘要<input class="input" id="config-policy-digest" placeholder="由后端派生"></label>
+            <label>日历 ID<input class="input" id="config-calendar-id" value="PAPER-DEFAULT-CALENDAR" required></label>
+            <label>日历摘要<input class="input" id="config-calendar-digest" placeholder="由后端派生"></label>
+            <label>调度 ID<input class="input" id="config-schedule-id" value="PAPER-DEFAULT-SCHEDULE" required></label>
+            <label>调度版本<input class="input" id="config-schedule-version" type="number" min="1" value="1" required></label>
+            <label>运行时刻<input class="input" id="config-run-times" value="10:00:00" required></label>
+            <label>窗口开始<input class="input" id="config-window-start" value="09:30:00" required></label>
+            <label>窗口结束<input class="input" id="config-window-end" value="15:00:00" required></label>
+            <label>冻结时刻<input class="input" id="config-freeze-time" value="15:00:00" required></label>
+            <label>模型授权<input class="input" id="config-model-grant-id" value="local-qwen3-4b" required></label>
+            <label>模型授权版本<input class="input" id="config-model-grant-version" type="number" min="1" value="1" required></label>
+            <label>模型账户<input class="input" id="config-model-account-id" value="local-model" required></label>
+            <label>模型名称<input class="input" id="config-model-name" value="aqn-qwen3-4b-pinned-candidate" required></label>
+            <label>模型提供方<select class="input" id="config-model-provider-id" required>
+              <option value="USER_CONFIGURED_OPENAI_COMPATIBLE">用户配置的 OpenAI 兼容接口（MiMo / 设置页 Base URL 与 API Key）</option>
+              <option value="llama-cpp" selected>本地 llama.cpp（项目内置候选）</option>
+              <option value="kekeshop_remote_test">远端测试供应商（显式测试环境）</option>
+            </select><small>设置页的 provider_type=openai-compatible 是协议标记，不是账户 Provider ID；MiMo 必须使用第一项。</small></label>
+            <p>行情服务由平台自动选择并校验；未就绪时会显示真实资源缺口。</p>
+            <label>时钟绑定<input class="input" id="config-clock-binding-id" value="system-clock" required></label>
+          </details>
+          <button class="btn" type="submit" id="config-submit" disabled>保存配置</button>
+        </form>
+
+        <form id="assemble-form" hidden>
+          <h2>同账户装配</h2>
+          <button class="btn" type="submit" id="assemble-submit" disabled>装配 jobs/session/scheduler</button>
+        </form>
+
+        <div id="ledger" class="empty">账本摘要待后端返回。</div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

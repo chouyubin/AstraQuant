@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuantVista · 研究</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="research" class="ops-page">
+  <a href="#main-content" class="skip-link">跳转到主内容</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单"><ul class="nav-list" id="main-nav"></ul></nav>
+      <div class="sidebar-bottom"><span class="safe-dot" aria-hidden="true"></span><div><b>安全模拟环境</b><small>Paper / Shadow · 无真实提交</small></div></div>
+    </aside>
+    <main id="main-content" class="main">
+      <header class="topbar">
+        <div><div class="crumb">QUANTVISTA <span>/</span> RESEARCH</div><h1>研究判断</h1></div>
+        <div class="top-actions">
+          <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+          <button id="refresh-workbench" class="btn" type="button">刷新状态</button>
+        </div>
+      </header>
+      <div class="stack-4">
+        <section class="card ops-panel" aria-labelledby="research-evidence-heading">
+          <header class="ops-heading">
+            <div><h2 id="research-evidence-heading">本轮研判与证据</h2><p id="research-help" class="field-hint">等待工作台状态。</p></div>
+            <span id="research-badge" class="pill pill-neutral">读取中</span>
+          </header>
+          <div id="research-rationale" class="research-rationale" aria-live="polite">
+            <p>暂无权威研究判断。来源、反证和失效条件将在研究完成后显示。</p>
+          </div>
+          <div class="ops-page-actions">
+            <a class="btn btn-sm" href="#research-results">查看结论与反证</a>
+            <a class="btn btn-sm" href="/history.html#sandbox-history">查看已保存沙盒研究</a>
+            <a class="btn btn-sm" href="/data.html#snapshot-list-section">核对数据快照</a>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">策略讨论 · 非执行</span><h2 class="card-title">策略聊天室 · 讨论人格</h2>
+              <p class="card-subtitle">这里的 8 个聊天人格提供不同讨论视角，不是正式五角色执行记录。聊天不能启动自动研究、下单、改风控或写入 Paper 账本；模型与证据未就绪时仍显示真实缺口。</p>
+              <a class="btn" href="/app/?mode=paper#/team">查看正式五角色研究与运行记录</a></div>
+          </div>
+          <div class="strategy-room">
+            <section class="strategy-chat" aria-label="策略聊天">
+              <div class="strategy-chat-header">
+                <div><span class="eyebrow">对话范围</span><h3 id="strategy-channel-title">总聊天室</h3></div>
+                <span id="strategy-chat-status" class="pill pill-neutral">读取中</span>
+              </div>
+              <div id="strategy-channel-tabs" class="strategy-channel-tabs" role="tablist" aria-label="选择聊天室"></div>
+              <div id="strategy-chat-messages" class="strategy-messages" role="log" aria-live="polite">
+                <div class="empty"><div class="empty-icon" aria-hidden="true">✦</div><p>正在读取策略讨论记录…</p></div>
+              </div>
+              <form id="strategy-chat-form" class="chat-input-bar">
+                <label class="sr-only" for="strategy-chat-input">发送策略问题</label>
+                <textarea id="strategy-chat-input" class="textarea" rows="2" maxlength="4000" placeholder="例如：请说明本轮判断的证据、反证和策略改动建议" required></textarea>
+                <button id="strategy-chat-send" class="btn btn-primary" type="submit">发送</button>
+              </form>
+              <p id="strategy-chat-note" class="field-hint strategy-chat-note">总聊天室会按研究委员会上下文回答；对话只产生研究文本。</p>
+            </section>
+            <aside class="strategy-agents" aria-label="讨论人格与权限">
+              <div class="strategy-side-title"><div><span class="eyebrow">聊天视角与权限</span><h3>讨论人格（非执行）</h3></div></div>
+              <div id="agent-roster" class="agent-roster"><div class="empty">正在读取角色…</div></div>
+            </aside>
+          </div>
+        </section>
+
+        <section class="card" id="research-team-card">
+          <div class="card-header">
+            <div><span class="eyebrow">团队任务</span><h2 class="card-title">角色状态 · 结论与分歧</h2>
+              <p class="card-subtitle">只读展示多角色研究团队的真实运行记录：每个模型角色显示其实际使用的模型；程序证据服务是确定性角色，不作为模型分析；缺失数据如实标注局限，绝不编造价格、收益或随机图形。</p></div>
+          </div>
+          <div id="research-team" class="team-host" aria-live="polite">
+            <p class="team-view-empty">正在读取团队记录…</p>
+          </div>
+        </section>
+
+        <section class="card" id="research-form-card">
+          <div class="card-header"><div><span class="eyebrow">提交研究</span><h2 class="card-title">受限研究入口</h2></div></div>
+          <form id="research-form" class="stack-4">
+            <div class="field"><label for="research-snapshot">快照</label>
+              <select id="research-snapshot" class="select" required disabled><option value="">先导入或配置快照</option></select></div>
+            <fieldset id="symbol-options" class="field" disabled><legend>研究标的</legend><div id="symbols-empty" class="field-hint">先选择快照。</div></fieldset>
+            <div class="field"><label for="research-task">研究任务编号</label><input id="research-task" class="input" autocomplete="off" required></div>
+            <div class="field"><label for="research-expiry">研究有效期（ISO，含时区）</label><input id="research-expiry" class="input" placeholder="2026-09-16T15:00:00+08:00" required></div>
+            <button id="research-submit" class="btn btn-primary" type="submit" disabled>提交研究</button>
+          </form>
+          <p class="field-hint">重试会复用同一研究任务编号。已接受订单不等于成交。</p>
+        </section>
+
+        <section class="card">
+          <div class="card-header"><div><h2 class="card-title" id="research-results">研究结果与反证</h2></div></div>
+          <div id="research-results" class="empty" role="status"><div class="empty-icon" aria-hidden="true">✦</div><p>正在读取…</p></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">版本化草稿</span><h2 class="card-title">策略方案编辑器</h2>
+              <p class="card-subtitle">保存会写入当前 profile 的策略工作区并生成新版本；不会自动切换运行策略。要影响 Paper，必须经过明确的运行配置和验收。</p></div>
+          </div>
+          <div class="strategy-editor-inline">
+            <div class="field"><label for="strategy-title">版本标题</label><input id="strategy-title" class="input" maxlength="120" value="未命名策略草稿"></div>
+            <div class="field"><label for="strategy-draft">策略方案草稿</label><textarea id="strategy-draft" class="textarea" rows="8" maxlength="20000" placeholder="标的 / 方向 / 仓位 / 入场条件 / 止损条件 / 失效条件"></textarea></div>
+            <div class="strategy-version-row">
+              <div class="field"><label for="strategy-version-select">已保存版本</label><select id="strategy-version-select" class="select"><option value="">选择版本</option></select></div>
+              <div class="strategy-version-meta" id="strategy-bind-info">当前草稿不绑定执行策略。</div>
+            </div>
+            <p class="field-hint" id="strategy-status">未编辑</p>
+          </div>
+          <div class="actions">
+            <button id="strategy-save" class="btn btn-primary" type="button">保存新版本</button>
+            <button id="strategy-load" class="btn" type="button">载入版本</button>
+            <button id="strategy-clear" class="btn btn-ghost" type="button">清空编辑器</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="global-notice" class="notice" role="status" aria-live="polite"><div class="notice-title"></div><div class="notice-body"></div></div>
+  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/pages/research.js"></script>
+</body>
+</html>

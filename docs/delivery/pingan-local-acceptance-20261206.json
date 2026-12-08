@@ -1,0 +1,279 @@
+{
+  "date": "2026-12-06",
+  "scope": "isolated local simulation",
+  "regressions": [
+    {
+      "skipped": 0,
+      "failures": 0,
+      "passed": 12,
+      "cases": [
+        "tests.test_sandbox_followup_order::test_stages_previous_watchlist_in_one_card_at_a_time[\\u4e24\\u53ea\\u5206\\u522b\\u8d2d\\u4e70100\\u80a1]",
+        "tests.test_sandbox_followup_order::test_stages_previous_watchlist_in_one_card_at_a_time[\\u8fd9\\u4e24\\u53ea\\u5206\\u522b\\u4e70\\u5165100\\u80a1\\uff0c\\u9650\\u4ef710\\u5143]",
+        "tests.test_sandbox_followup_order::test_stages_previous_watchlist_in_one_card_at_a_time[\\u8fd9\\u4e24\\u53ea\\u5404\\u4e70\\u5165100\\u80a1\\uff0c\\u9650\\u4ef710\\u5143]",
+        "tests.test_sandbox_followup_order::test_stages_previous_watchlist_in_one_card_at_a_time[\\u6bcf\\u53ea\\u4e70\\u5165100\\u80a1]",
+        "tests.test_sandbox_followup_order::test_relative_buy_requests_clarification_for_missing_context_or_count",
+        "tests.test_sandbox_followup_order::test_named_purchase_with_chinese_share_count_uses_standard_confirmation",
+        "tests.test_sandbox_watchlist_allocations::test_explicit_watchlist_scope_uses_current_pool_and_each_allocation",
+        "tests.test_sandbox_watchlist_allocations::test_aggregate_share_count_is_conserved_and_impossible_lot_split_is_rejected",
+        "tests.test_sandbox_watchlist_allocations::test_retry_failed_batch_targets_only_rejected_symbols",
+        "tests.test_personal_weixin::test_weixin_partial_watchlist_order_rejects_one_then_retries_only_that_ticket",
+        "tests.test_personal_weixin::test_desktop_then_weixin_confirmation_replays_one_fill",
+        "tests.test_sandbox_stale_proposal::test_concurrent_approvals_with_new_client_keys_cannot_duplicate_order"
+      ],
+      "round": 1,
+      "errors": 0
+    },
+    {
+      "skipped": 0,
+      "failures": 0,
+      "passed": 5,
+      "cases": [
+        "tests.test_sandbox_price_rule_execution_v5::test_rule_execution_limit_is_separate_from_trigger_threshold",
+        "tests.test_sandbox_price_rule_execution_v5::test_next_trading_day_schedule_resolves_to_one_verified_future_day_and_blocks_unknown",
+        "tests.test_sandbox_price_rule_execution_v5::test_pending_rule_limit_occupies_budget_until_cancelled",
+        "tests.test_sandbox_price_rule_execution_v5::test_risk_rejection_does_not_complete_or_consume_rule_trigger",
+        "tests.test_sandbox_price_flow::test_confirmed_spoken_rule_through_patrol_to_one_fill_and_reopened_ledger"
+      ],
+      "round": 2,
+      "errors": 0
+    },
+    {
+      "skipped": 0,
+      "failures": 0,
+      "passed": 14,
+      "cases": [
+        "tests.test_sandbox_cash_adjustments::test_cash_adjustments_keep_positions_orders_fills_and_frozen_cash",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[None]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[True]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[NaN]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[Infinity]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[-1]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[0]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[1.001]",
+        "tests.test_sandbox_cash_adjustments::test_deposit_rejects_invalid_amount_without_writing[100000001]",
+        "tests.test_sandbox_cash_adjustments::test_drawdown_excludes_cash_movements_but_counts_market_loss",
+        "tests.test_sandbox_cash_adjustments::test_cash_adjustment_http_route_requires_csrf_and_uses_only_sandbox",
+        "tests.test_sandbox_price_rule_engine::test_price_rule_recovers_order_saved_by_a_separate_process_before_rule_log",
+        "tests.test_sandbox_profile_transfer::test_frozen_cli_exports_sandbox_and_imports_to_cold_manual_target",
+        "tests.test_personal_weixin::test_weixin_restart_rotates_connection_and_preserves_binding"
+      ],
+      "round": 3,
+      "errors": 0
+    }
+  ],
+  "probes": {
+    "build": "20261205T162011948Z-07711fed",
+    "source_matches": {
+      "src/aq_next/local_sandbox_paper.py": true,
+      "src/aq_next/personal_weixin.py": true,
+      "src/aq_next/sandbox_chat_router.py": true,
+      "src/aq_next/sandbox_multi_agent.py": true,
+      "src/aq_next/web.py": true,
+      "src/aq_next/workbench.py": true
+    },
+    "scenarios": [
+      {
+        "stage": 1,
+        "case": "draft makes no order",
+        "result": "PASS",
+        "observed": {
+          "orders": 0
+        }
+      },
+      {
+        "stage": 1,
+        "case": "closed market confirmation has zero fills",
+        "result": "FAIL",
+        "observed": {
+          "receipt": "沙盒委托 SBX-O-121B80DA · FILLED",
+          "order": {
+            "order_id": "SBX-O-121B80DA",
+            "symbol": "002023.SZ",
+            "state": "FILLED",
+            "created_at": "2026-12-06T02:22:00+08:00",
+            "filled_at": "2026-12-06T02:22:00+08:00",
+            "quote_source": "LOCAL_RETAINED_DAILY",
+            "quantity": 100,
+            "fill_price": "7.75"
+          },
+          "ledger": {
+            "available_cash": "99219.99",
+            "reserved_cash": "0.00",
+            "market_value": "775.00",
+            "total_fees": "5.01",
+            "total_equity": "99994.99"
+          },
+          "supplied_quote": {
+            "last_price": "7.75",
+            "source": "LOCAL_RETAINED_DAILY",
+            "as_of": "2026-12-04T15:00:00+08:00"
+          }
+        }
+      },
+      {
+        "stage": 1,
+        "case": "same card replay adds no order or fill",
+        "result": "PASS",
+        "observed": {
+          "same_reply": true
+        }
+      },
+      {
+        "stage": 2,
+        "case": "buy above limit cannot fill",
+        "result": "PASS",
+        "observed": {
+          "ledger": {
+            "available_cash": "97669.98",
+            "reserved_cash": "2330.02",
+            "market_value": "0.00",
+            "total_fees": "0.00",
+            "total_equity": "100000.00"
+          }
+        }
+      },
+      {
+        "stage": 2,
+        "case": "last price alone cannot prove full executable quantity",
+        "result": "FAIL",
+        "observed": {
+          "filled": [
+            300
+          ],
+          "quote": {
+            "last": "7.70",
+            "size": null,
+            "quote_time": null
+          },
+          "ledger": {
+            "available_cash": "97684.98",
+            "reserved_cash": "0.00",
+            "market_value": "2310.00",
+            "total_fees": "5.02",
+            "total_equity": "99994.98"
+          }
+        }
+      },
+      {
+        "stage": 2,
+        "case": "cancel releases original collateral exactly",
+        "result": "PASS",
+        "observed": {
+          "reserved_before": "2330.02",
+          "after": {
+            "available_cash": "100000.00",
+            "reserved_cash": "0.00",
+            "market_value": "0.00",
+            "total_fees": "0.00",
+            "total_equity": "100000.00"
+          }
+        }
+      },
+      {
+        "stage": 2,
+        "case": "ordinary DAY order expires by next trading session",
+        "result": "FAIL",
+        "observed": {
+          "day": "2026-12-07",
+          "order": "PENDING",
+          "reserved": "780.01"
+        }
+      },
+      {
+        "stage": 2,
+        "case": "same day sale is T+1 locked",
+        "result": "PASS",
+        "observed": {
+          "error": "SANDBOX_T1_LOCKED"
+        }
+      },
+      {
+        "stage": 2,
+        "case": "next session sale reconciles net cash including both fees",
+        "result": "PASS",
+        "observed": {
+          "ledger": {
+            "available_cash": "99989.59",
+            "reserved_cash": "0.00",
+            "market_value": "0.00",
+            "total_fees": "10.41",
+            "total_equity": "99989.59"
+          }
+        }
+      },
+      {
+        "stage": 3,
+        "case": "cold store replays identical order once",
+        "result": "PASS",
+        "observed": {
+          "fills": 2,
+          "order_id": "SBX-O-B2BA86BA"
+        }
+      },
+      {
+        "stage": 3,
+        "case": "changed quantity with same key explicitly conflicts",
+        "result": "FAIL",
+        "observed": {
+          "error": null,
+          "original_quantity": 100,
+          "retry_quantity": 200,
+          "stored_quantity": 100
+        }
+      },
+      {
+        "stage": 2,
+        "case": "user limit without market data cannot establish a fill",
+        "result": "FAIL",
+        "observed": {
+          "source": "USER_LIMIT_PRICE",
+          "state": "FILLED",
+          "fill_price": "7.75"
+        }
+      },
+      {
+        "stage": 3,
+        "case": "damaged existing ledger must surface recovery error",
+        "result": "FAIL",
+        "observed": {
+          "status": "DISABLED",
+          "reported_available": "100000.00",
+          "intact_copy_retained": true
+        }
+      }
+    ]
+  },
+  "long_use": {
+    "original": "SBX-O-C5A3D64F",
+    "retry_after_129_other_commands": "SBX-O-72CBC614",
+    "same_order": false,
+    "retry_cached": false,
+    "auction_cancel_local_result": "CANCELLED",
+    "new_order_reserved": "780.01",
+    "broker_submit": {
+      "status": "BROKER_LOCKED",
+      "external_call_count": 0
+    },
+    "broker_cancel": {
+      "status": "BROKER_LOCKED",
+      "external_call_count": 0
+    }
+  },
+  "frozen_transfer": {
+    "export": 0,
+    "import": 0,
+    "build_sha256": "584aab541b02d3cb44a81ce683cc3b8e6c7727ce1bc18df4a9652b127b9542da",
+    "target_status": "PAUSED",
+    "fill_ids_match": true,
+    "fill_count": 4,
+    "positions": [
+      [
+        "600519.SH",
+        400
+      ]
+    ],
+    "broker_enabled": false,
+    "live_enabled": false,
+    "target_autopilot": false
+  }
+}

@@ -1,0 +1,113 @@
+.conversation-sessions {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border-block-end: 1px solid var(--color-line);
+  color: var(--color-ink);
+}
+
+.conversation-sessions [hidden] { display: none; }
+
+.conversation-sessions-bar {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.conversation-sessions-current {
+  flex: 1 0 min(7rem, 100%);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.conversation-sessions-current [data-session-title] {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.conversation-sessions-current strong {
+  font-size: var(--text-md);
+  font-weight: var(--font-semibold);
+}
+
+[data-session-new-title] {
+  flex: 1 1 9rem;
+  width: auto;
+  min-width: 0;
+}
+
+.conversation-sessions-bar > button { flex: none; }
+
+.conversation-sessions-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-block-start: var(--space-1);
+}
+
+.conversation-sessions-context .pill {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.conversation-sessions-status { margin: var(--space-1) 0; }
+.conversation-sessions-status:empty { margin: 0; }
+
+.conversation-sessions-history,
+.conversation-sessions-older {
+  margin-block-start: var(--space-1);
+}
+
+.conversation-sessions summary {
+  width: fit-content;
+  padding-block: var(--space-1);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--color-ink-secondary);
+}
+
+.conversation-sessions-list {
+  max-block-size: min(19rem, 38vh);
+  overflow: auto;
+  padding: var(--space-1);
+}
+
+.conversation-sessions-list ul {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conversation-sessions-list > button { margin-block-start: var(--space-1); }
+
+.conversation-sessions .conversation-session-item {
+  display: grid;
+  justify-content: start;
+  gap: 0;
+  width: 100%;
+  height: auto;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.conversation-session-item small { color: var(--color-muted); }
+
+.conversation-sessions .conversation-session-item[aria-current="true"] {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
+  color: var(--color-ink);
+}
+
+.conversation-sessions[data-session-selecting] .conversation-session-item { cursor: wait; }
+
+.conversation-sessions :focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f4f6f2">
+  <title>AstraQuant · 离线体验</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/design-system/offline-workbench.css">
+  <script type="module" src="/js/offline-workbench.js"></script>
+</head>
+<body class="aqn-offline" data-offline-page="demo">
+  <a class="aqn-skip" href="#offline-main">跳转到主内容</a>
+  <div class="aqn-demo-shell">
+    <aside class="aqn-sidebar">
+      <div class="aqn-brand">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 1c1.4 7 4 9.6 11 11-7 1.4-9.6 4-11 11C10.6 16 8 13.4 1 12 8 10.6 10.6 8 12 1Z"/></svg>
+        <div><span>AstraQuant</span><small>模拟盘工作台</small></div>
+      </div>
+      <nav class="aqn-demo-nav" aria-label="离线体验导航">
+        <a href="#overview" data-offline-view="overview" aria-current="page">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v10h5v-5h4v5h5V10"/></svg>工作台
+        </a>
+        <a href="#research" data-offline-view="research">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1v14"/></svg>研究
+        </a>
+        <a href="#positions" data-offline-view="positions">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>模拟组合
+        </a>
+      </nav>
+      <div class="aqn-side-note"><span class="aqn-tag">离线体验</span><p>内置样例 · 不连接外部服务</p></div>
+    </aside>
+    <main class="aqn-demo-main" id="offline-main" tabindex="-1">
+      <header class="aqn-demo-top">
+        <div class="aqn-demo-account"><span class="aqn-dot" aria-hidden="true"></span><strong>演示账户</strong><span class="aqn-tag">离线 · 合成数据</span></div>
+        <a class="aqn-offline-button" href="/app">切换模式</a>
+      </header>
+      <div class="aqn-demo-content">
+        <section id="overview" data-offline-panel>
+          <div class="aqn-demo-heading">
+            <h1 tabindex="-1">离线工作台</h1>
+            <p class="aqn-muted">用合成数据了解账户、行情和研究流程。这里不会提交订单或更改任何设置。</p>
+          </div>
+          <div class="aqn-metrics" aria-label="合成账户概览">
+            <div class="aqn-metric"><span>账户净资产</span><strong>¥102,420.00</strong><small>演示账户 · 合成估值</small></div>
+            <div class="aqn-metric"><span>今日盈亏</span><strong class="aqn-positive">+¥620.00</strong><small>按合成前收估值</small></div>
+            <div class="aqn-metric"><span>累计盈亏</span><strong class="aqn-positive">+¥2,420.00</strong><small>相对演示期初</small></div>
+            <div class="aqn-metric"><span>可用资金</span><strong>¥66,000.00</strong><small>不含持仓市值</small></div>
+            <div class="aqn-metric"><span>当前持仓</span><strong>1 只</strong><a href="#positions">演示标的 A · 1,000 股 <span aria-hidden="true">›</span></a></div>
+          </div>
+          <section class="aqn-demo-card aqn-round" aria-labelledby="offline-round-heading">
+            <h2 id="offline-round-heading">日频模拟盘示例</h2>
+            <div class="aqn-round-line">
+              <div class="aqn-round-state">
+                <span class="aqn-status-mark"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></svg></span>
+                <div><strong id="offline-round-status" role="status">等待行情</strong><small>演示轮次 AQ-DEMO-01 · 不运行任务</small></div>
+              </div>
+              <div class="aqn-round-actions">
+                <label for="offline-scenario">演示场景</label>
+                <select id="offline-scenario"><option value="waiting">等待行情</option><option value="done">研究已完成</option></select>
+                <button id="offline-pause" type="button" aria-pressed="false">暂停演示</button>
+              </div>
+            </div>
+            <div class="aqn-callout" id="offline-round-note">样例：缺少决策日原始行情，因此这一轮不进入研究。</div>
+          </section>
+          <div class="aqn-demo-grid">
+            <section class="aqn-demo-card" aria-labelledby="offline-chart-heading">
+              <div class="aqn-card-top">
+                <div><h2 id="offline-chart-heading">专业 K 线</h2><p>演示标的 A · 未复权 · 合成行情</p></div>
+                <div class="aqn-chart-tools" aria-label="K 线设置">
+                  <button type="button" data-offline-period="day" aria-pressed="true">日 K</button>
+                  <button type="button" data-offline-period="week" aria-pressed="false">周 K</button>
+                  <button type="button" id="offline-ma" aria-pressed="true">均线</button>
+                  <button type="button" id="offline-zoom-in" aria-label="放大 K 线">＋</button>
+                  <button type="button" id="offline-zoom-out" aria-label="缩小 K 线">−</button>
+                  <button type="button" id="offline-chart-reset">复位</button>
+                </div>
+              </div>
+              <p class="aqn-quote" id="offline-quote" aria-label="当前 K 线报价">合成行情 · 收 36.42 CNY</p>
+              <canvas class="aqn-candles" id="offline-candles" tabindex="0" aria-label="合成 K 线，按左或右方向键查数" aria-describedby="offline-quote">合成 K 线。最近收盘价 36.42 元。</canvas>
+              <div class="aqn-chart-foot"><span>红涨绿跌 · 成交量 · MA5 / MA20</span><span>移动光标或按 ← → 查数，滚轮缩放</span></div>
+            </section>
+            <section class="aqn-demo-card aqn-team-card" aria-labelledby="offline-team-heading">
+              <div class="aqn-card-top">
+                <h2 id="offline-team-heading">研究团队对话</h2>
+                <select id="offline-role" aria-label="选择研究角色">
+                  <option value="team">团队总览</option><option value="market">市场角色</option><option value="fundamental">基本面角色</option><option value="news">公告角色</option><option value="counter">反证角色</option><option value="synthesis">综合角色</option>
+                </select>
+              </div>
+              <p class="aqn-muted aqn-team-meta">本地预设示例 · 未连接模型</p>
+              <div class="aqn-question-row">
+                <button type="button" data-offline-question="本轮为什么还没开始研究？">为什么没开始？</button>
+                <button type="button" data-offline-question="解释本轮结论和证据">解释本轮结论</button>
+              </div>
+              <div class="aqn-dialogue" id="offline-dialogue" role="log" aria-label="预设对话记录" aria-live="polite">
+                <p class="aqn-chat-prompt">这里可以体验研究问答。试试切换角色，或选择一个示例问题。</p>
+              </div>
+              <form class="aqn-chat-form" id="offline-chat">
+                <input type="text" maxlength="160" aria-label="输入演示问题" placeholder="问团队，或指定研究角色…" autocomplete="off" required>
+                <button type="submit">发送</button>
+              </form>
+              <p class="aqn-muted aqn-team-meta">输入仅在此页显示，不保存、不发送。</p>
+            </section>
+          </div>
+          <section class="aqn-demo-card aqn-round-links" aria-labelledby="offline-last-heading">
+            <h2 id="offline-last-heading">最近一轮</h2>
+            <p class="aqn-muted">AQ-DEMO-01 · 合成轮次</p>
+            <div class="aqn-last-grid">
+              <div><strong>研究</strong><span id="offline-research-summary">等待行情 · 尚未运行</span><a href="#research">查看示例证据 <span aria-hidden="true">›</span></a></div>
+              <div><strong>模拟订单</strong><span>本样例未生成订单</span></div>
+              <div><strong>模拟成交</strong><span>本样例未发生成交</span></div>
+            </div>
+          </section>
+        </section>
+        <section id="research" data-offline-panel hidden>
+          <div class="aqn-demo-heading"><h1 tabindex="-1">示例研究</h1><p class="aqn-muted">以下是固定的角色示例，不是模型生成的结论。</p></div>
+          <div class="aqn-demo-card aqn-research-card">
+            <h2>五角色证据</h2>
+            <p class="aqn-callout" id="offline-research-note">当前演示场景缺少决策日原始行情，未进入研究。以下仅展示报告样式。</p>
+            <details><summary>市场角色</summary><p>合成行情中，演示标的 A 的最近收盘价为 ¥36.42。该价格不代表实时行情。</p></details>
+            <details><summary>基本面角色</summary><p>本示例没有实时财务数据，不能推断公司的真实状况。</p></details>
+            <details><summary>公告角色</summary><p>没有连接公告源，覆盖未知。未知不能解读为没有公告。</p></details>
+            <details><summary>反证角色</summary><p>合成行情不提供真实性、可成交性或预期收益的证据。</p></details>
+            <details><summary>综合角色</summary><p>预设示例结论为继续观察，不生成新订单。</p></details>
+          </div>
+        </section>
+        <section id="positions" data-offline-panel hidden>
+          <div class="aqn-demo-heading"><h1 tabindex="-1">模拟组合</h1><p class="aqn-muted">只展示内置合成持仓。实际账户不会在这里读取或更改。</p></div>
+          <div class="aqn-demo-card">
+            <h2>演示持仓</h2>
+            <div class="aqn-table-wrap">
+              <table class="aqn-positions-table">
+                <caption class="aqn-muted">演示账户 · 合成估值（CNY）</caption>
+                <thead><tr><th scope="col">标的</th><th scope="col">数量</th><th scope="col">收盘价</th><th scope="col">市值</th></tr></thead>
+                <tbody><tr><th scope="row">演示标的 A</th><td>1,000 股</td><td>¥36.42</td><td>¥36,420.00</td></tr></tbody>
+              </table>
+            </div>
+            <p class="aqn-muted aqn-position-note">本体验不会创建订单或成交；退出后不保留示例互动。</p>
+          </div>
+        </section>
+        <footer class="aqn-demo-footer"><span>仅离线演示 · 数据不会带入真实数据模拟盘</span><a href="/app">返回模式选择</a></footer>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuantVista · 数据</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="data" class="ops-page">
+  <a href="#main-content" class="skip-link">跳转到主内容</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单"><ul class="nav-list" id="main-nav"></ul></nav>
+      <div class="sidebar-bottom"><span class="safe-dot" aria-hidden="true"></span><div><b>安全模拟环境</b><small>Paper / Shadow · 无真实提交</small></div></div>
+    </aside>
+    <main id="main-content" class="main">
+      <header class="topbar">
+        <div><div class="crumb">QUANTVISTA <span>/</span> DATA</div><h1>数据与证据</h1></div>
+        <div class="top-actions">
+          <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+          <button id="refresh-workbench" class="btn" type="button">刷新状态</button>
+        </div>
+      </header>
+      <div class="stack-4">
+        <section class="card ops-panel" aria-labelledby="free-data-title">
+          <div class="card-header">
+            <div><h2 id="free-data-title" class="card-title">免费 A 股日线快照</h2>
+              <p class="card-subtitle">以采集回执核对实际来源。已保存快照可供查看，研究和交易资格由对应账户另行核验。</p></div>
+            <span id="free-data-capability" class="pill pill-neutral">读取中</span>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label for="free-data-begin">开始日期</label><input id="free-data-begin" class="input" type="date" required></div>
+            <div class="field"><label for="free-data-end">结束日期</label><input id="free-data-end" class="input" type="date" required></div>
+          </div>
+          <div class="ops-page-actions">
+            <button id="capture-free-snapshot" class="btn btn-primary" type="button" disabled>抓取并导入免费日线</button>
+            <a class="btn btn-sm" href="#snapshot-list-section">核对已保存快照</a>
+            <a class="btn btn-sm" href="/settings.html#data-source-title">检查行情来源设置</a>
+          </div>
+          <p id="free-data-help" class="field-hint">需要已保存的同账户配置；网络失败会保留稳定错误分类，不自动重试。</p>
+        </section>
+        <section class="card">
+          <details id="import-advanced">
+            <summary class="card-header">
+              <div><span class="eyebrow">高级</span><h2 class="card-title">手工导入快照</h2>
+                <p class="card-subtitle">用于离线研究或回放取证。导入的快照标记为<strong>来源未核验</strong>，
+                  不授予真实行情或研究资格，不改变资金与持仓，也不会触发交易。</p></div>
+            </summary>
+            <div class="stack-4" style="margin-top:var(--space-4);">
+              <div class="field">
+                <label for="import-file">市场快照 JSON</label>
+                <input id="import-file" class="input" type="file" accept=".json,application/json">
+                <p class="field-hint">仅接受 AQN-MARKET-SNAPSHOT 文档，最大 512 KB。</p>
+              </div>
+              <div class="field">
+                <label for="import-cutoff">研究知识截止时间（含时区）</label>
+                <input id="import-cutoff" class="input" placeholder="2026-09-15T18:00:00+08:00">
+                <p class="field-hint">截止时间是校验声明，不是凭据：文档中晚于该时刻的数据会被排除。</p>
+              </div>
+              <button id="import-submit" class="btn" type="button">导入并检查</button>
+              <p id="import-help" class="field-hint">导入后仍为来源未核验；不会自动获得真实行情资格。</p>
+            </div>
+          </details>
+        </section>
+        <section class="card">
+          <div class="card-header" id="snapshot-list-section"><div><h2 class="card-title">已保存快照</h2></div>
+            <a class="btn btn-sm" href="/research.html#research-evidence-heading">查看研究如何使用证据</a></div>
+          <div id="snapshots" class="empty" role="status"><div class="empty-icon" aria-hidden="true">✦</div><p>尚无本次会话导入的快照。</p></div>
+        </section>
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">数据源目录</span><h2 class="card-title">可用数据源</h2>
+              <p class="card-subtitle">研究源可以扩展，但所有 Paper / Shadow 数据都必须先通过 AQ 标准化和质量检查。</p></div>
+            <span class="pill pill-neutral">ProviderEnvelope · DatasetRevision</span>
+          </div>
+          <div id="provider-catalog" class="empty" role="status">
+            <div class="empty-icon" aria-hidden="true">◈</div>
+            <p>当前启动未暴露数据源目录接口（Bootstrap 下 Legacy providers 未接入）。</p>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="global-notice" class="notice" role="status" aria-live="polite"><div class="notice-title"></div><div class="notice-body"></div></div>
+  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/pages/data.js"></script>
+</body>
+</html>

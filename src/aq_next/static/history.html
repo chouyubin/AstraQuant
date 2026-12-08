@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script type="module" blocking="render" src="/js/app.js"></script>
+  <title>QuantVista · 历史复盘</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+  <style>
+    #minute-observation .market-grid { stroke: var(--color-line); }
+    #minute-observation .market-axis { fill: var(--color-muted); font-size: 14px; }
+    #minute-observation .market-up { stroke: var(--color-rise); fill: var(--color-rise); }
+    #minute-observation .market-down { stroke: var(--color-fall); fill: var(--color-fall); }
+    #minute-observation .volume-bar { opacity: .45; }
+    #minute-observation .v-up { fill: var(--color-rise); }
+    #minute-observation .v-down { fill: var(--color-fall); }
+    #minute-observation .overlay-last { stroke: var(--color-muted); stroke-dasharray: 1 2; }
+    #minute-observation .market-chart { cursor: default; }
+    #minute-observation .table-wrap { max-block-size: 24rem; overflow: auto; }
+  </style>
+</head>
+<body data-page="history" class="ops-page">
+  <a href="#main-content" class="skip-link">跳转到主内容</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><div>QuantVista<small>PAPER · <span id="current-account-label" role="status">正在识别账户…</span></small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单"><ul class="nav-list" id="main-nav"></ul></nav>
+      <div class="sidebar-bottom"><span class="safe-dot" aria-hidden="true"></span><div><b>安全模拟环境</b><small>Paper / Shadow · 无真实提交</small></div></div>
+    </aside>
+    <main id="main-content" class="main">
+      <header class="topbar">
+        <div><div class="crumb">QUANTVISTA <span>/</span> JOURNAL</div><h1>历史复盘</h1></div>
+        <div class="top-actions">
+          <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+          <button id="refresh-workbench" class="btn" type="button">刷新状态</button>
+          <button id="export-history" class="btn" type="button">导出当前状态 JSON</button>
+        </div>
+      </header>
+      <div class="stack-4">
+        <section class="card ops-panel" id="sandbox-history" aria-labelledby="sandbox-history-title" hidden>
+          <header class="ops-heading">
+            <div><h2 id="sandbox-history-title">本地沙盒记录</h2><p class="field-hint">模拟研究、盘后复盘与操作回执</p></div>
+            <a class="btn btn-sm" href="/app/?mode=paper#/ledger">查看沙盒账本</a>
+          </header>
+          <div class="toolbar-inline" id="sb-history-filters">
+            <label>起始日 <input class="input" type="date" id="sb-history-from"></label>
+            <label>截止日 <input class="input" type="date" id="sb-history-to"></label>
+            <label>标的代码 <input class="input" id="sb-history-symbol" placeholder="如 600519"></label>
+            <label>事件类型 <select class="select" id="sb-history-type"><option value="">全部</option><option value="recent_runs">研判</option><option value="eod_reviews">复盘</option><option value="action_receipts">回执</option><option value="fills">成交</option><option value="events">账本事件</option></select></label>
+            <button type="button" class="btn btn-sm" id="sb-history-export">导出筛选记录 JSON</button>
+          </div>
+          <div id="sandbox-history-content"></div>
+        </section>
+        <section class="card stack-2" id="minute-observation" aria-labelledby="minute-observation-title">
+          <div class="card-header"><div>
+            <h2 id="minute-observation-title" class="card-title">历史分钟行情</h2>
+            <p class="card-subtitle">读取本机已留存的一分钟行情。</p>
+          </div></div>
+          <div><strong class="pill pill-warning">盘后观察，不参与模拟撮合</strong></div>
+          <form id="minute-observation-form" class="stack-2">
+            <div class="grid-2">
+              <div class="field"><label for="minute-observation-provider">来源</label>
+                <select id="minute-observation-provider" class="input" required>
+                  <option value="">选择来源</option><option value="ZZSHARE">自在量化</option>
+                </select>
+              </div>
+              <div class="field"><label for="minute-observation-symbol">自选股票</label>
+                <input id="minute-observation-symbol" class="input" type="text" list="minute-observation-watchlist"
+                  placeholder="选择自选或输入证券代码" autocomplete="off" maxlength="9" required>
+                <datalist id="minute-observation-watchlist"></datalist>
+              </div>
+              <div class="field"><label for="minute-observation-date">交易日期</label>
+                <input id="minute-observation-date" class="input" type="date" required>
+              </div>
+            </div>
+            <div class="top-actions">
+              <button class="btn btn-primary" type="submit">读取留存行情</button>
+              <button class="btn" id="minute-observation-collect" type="submit">获取并留存</button>
+            </div>
+            <p class="field-hint">获取会连接自在量化，仅用于已收盘的交易日。读取留存只访问本机。</p>
+          </form>
+          <p id="minute-observation-status" class="field-hint" role="status">选择来源、股票和交易日期后读取。</p>
+          <div id="minute-observation-result" class="stack-2"></div>
+        </section>
+        <section class="card" id="strategy-summary-block" aria-labelledby="strategy-summary-title">
+          <div class="card-header"><div><h2 id="strategy-summary-title" class="card-title">策略区间总结</h2><p class="card-subtitle">比较区间内各策略版本的实际交易和费用，查看研究偏差、团队建议与来源。</p></div></div>
+          <div class="grid-2">
+            <div class="field"><label for="strategy-summary-start">开始日期（上海）</label><input id="strategy-summary-start" class="input" type="date" required></div>
+            <div class="field"><label for="strategy-summary-end">结束日期（上海）</label><input id="strategy-summary-end" class="input" type="date" required></div>
+          </div>
+          <div class="top-actions"><button id="strategy-summary-generate" class="btn btn-primary" type="button">生成区间总结</button><button id="strategy-summary-load" class="btn" type="button">查看已保存总结</button><button id="strategy-summary-next" class="btn" type="button" disabled>下一页</button><button id="strategy-summary-export" class="btn" type="button" disabled>导出当前总结 JSON</button></div>
+          <p id="strategy-summary-status" class="field-hint" role="status" aria-live="polite">选定日期后生成；页面打开不会调用模型。改进建议须本人批准后才会改变策略。</p>
+          <div id="strategy-summary-list" class="top-actions"></div><div id="strategy-summary-content" class="stack-2" aria-live="polite"></div>
+        </section>
+        <section class="card" id="account-review-block" aria-labelledby="account-review-title">
+          <div class="card-header"><div><h2 id="account-review-title" class="card-title">账户日复盘</h2>
+            <p class="card-subtitle">按上海日期整理当前账户的交易、费用、研究依据与风险控制。报告不执行交易，也不批准策略变更。</p></div></div>
+          <div class="field"><label for="account-review-date">复盘日期（上海时间）</label><input id="account-review-date" class="input" type="date" required></div>
+          <div class="top-actions">
+            <button id="account-review-generate" class="btn btn-primary" type="button">生成或读取当日复盘</button>
+            <button id="account-review-refresh" class="btn" type="button">检查更新并补报当日修订</button>
+            <button id="account-review-load" class="btn" type="button">查看已保存复盘</button>
+            <button id="account-review-next" class="btn" type="button" disabled>下一页</button>
+          </div>
+          <p id="account-review-status" class="field-hint" role="status" aria-live="polite">点击后才读取记录；来源变化会保留新的报告版本。也可手动生成指定日期复盘。</p>
+          <p class="field-hint">账户宿主运行时，自动复盘默认在上海时间每日 16:00 后生成；电脑休眠或关机时不运行，恢复后仅补最近一个已结束日。</p>
+          <button id="account-review-schedule-refresh" class="btn" type="button">查看自动复盘状态</button>
+          <p id="account-review-schedule" class="field-hint" role="status" aria-live="polite">尚未读取调度状态；页面说明不代表本账户已完成自动复盘。</p>
+          <div id="account-review-list" class="top-actions"></div>
+          <div id="account-review-content" class="stack-2" aria-live="polite"></div>
+        </section>
+        <section class="card">
+          <div class="card-header"><div><h2 class="card-title">事件历史</h2>
+            <p class="card-subtitle">研究、风控、订单与成交使用各自来源记录。查询固定截至事件，导出与当前查询一致。</p></div></div>
+          <div class="grid-2">
+            <div class="field"><label for="history-from">起始交易日</label><input id="history-from" class="input" type="date"></div>
+            <div class="field"><label for="history-to">结束交易日</label><input id="history-to" class="input" type="date"></div>
+            <div class="field"><label for="history-instrument">标的（选填）</label><input id="history-instrument" class="input" placeholder="CN.SH.600000" maxlength="200"></div>
+            <div class="field"><label for="history-event-type">事件类型</label><select id="history-event-type" class="input"><option value="">全部</option></select></div>
+            <div class="field"><label for="history-round">轮次（选填）</label><input id="history-round" class="input" maxlength="200"></div>
+            <div class="field"><label for="history-role">研究角色（选填）</label><select id="history-role" class="input"><option value="">全部</option></select></div>
+            <div class="field"><label for="history-result">结果（选填）</label><select id="history-result" class="input"><option value="">全部</option></select></div>
+            <div class="field"><label for="history-severity">级别（选填）</label><select id="history-severity" class="input"><option value="">全部</option></select></div>
+          </div>
+          <div class="top-actions">
+            <button id="query-history" class="btn btn-primary" type="button" disabled>查询历史</button>
+            <button id="export-query-json" class="btn" type="button" disabled>导出查询 JSON</button>
+            <button id="export-query-csv" class="btn" type="button" disabled>导出查询 CSV</button>
+            <label class="field-hint" for="history-export-delivery">保存方式</label>
+            <select id="history-export-delivery" class="input" aria-label="历史导出保存方式">
+              <option value="picker" selected>选择保存位置</option>
+              <option value="server-download">准备后浏览器下载</option>
+            </select>
+            <button id="cancel-history-export" class="btn" type="button" hidden disabled>取消导出</button>
+              <a id="download-history-export" class="btn" hidden>下载完整文件</a>
+          </div>
+            <p id="history-export-status" class="field-hint" role="status" aria-live="polite">完整导出会按固定账户与事件边界逐页核验；可选择流式保存到指定位置，或由服务端准备完整临时文件后浏览器下载。</p>
+          <div id="history-events" class="stack-2" aria-live="polite">正在读取账户…</div>
+          <div id="history-pagination" class="top-actions" aria-label="历史结果分页" hidden>
+            <button id="history-first-page" class="btn" type="button" hidden disabled>回到历史首页</button>
+            <button id="history-previous-page" class="btn" type="button" disabled>上一页</button>
+            <span id="history-page-status" class="field-hint" aria-live="polite"></span>
+            <button id="history-next-page" class="btn" type="button" disabled>下一页</button>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">YOUR RESEARCH JOURNAL</span><h2 class="card-title">研究记录与订单</h2>
+              <p class="card-subtitle">每次研究和模拟都被保留下来。只读权威事件，不混用不同账户或版本摘要。</p></div>
+          </div>
+          <div id="history-list" class="empty">正在读取…</div>
+        </section>
+        <section class="card" id="bt-archive-block" aria-labelledby="bt-archive-title">
+          <div class="card-header">
+            <div><span class="eyebrow">CONTROLLED / REPLAY</span><h2 id="bt-archive-title" class="card-title">已归档回测</h2>
+              <p class="card-subtitle">独立只读查看较早的终态回测报告。读取现有归档，不重跑、不修改档案，也不影响近期回测列表。</p></div>
+          </div>
+          <div class="toolbar-inline">
+            <button id="bt-archive-refresh" class="btn" type="button">读取已归档回测</button>
+          </div>
+          <div id="bt-archive-list" class="stack-2" aria-live="polite">点击“读取已归档回测”按需查看归档清单。</div>
+          <div id="bt-archive-report" class="stack-2" aria-live="polite"></div>
+        </section>
+        <section class="card" id="finance-archive-block" aria-labelledby="finance-archive-title">
+          <div class="card-header">
+            <div><span class="eyebrow">LEDGER / READ ONLY</span><h2 id="finance-archive-title" class="card-title">财务事实档案</h2>
+              <p class="card-subtitle">按需读取 Ledger 原始财务事实，并以不可变 seq/digest 引用定位。只显示服务端原始内容，不重算订单、成交或费用。每页最多 50 条。</p></div>
+          </div>
+          <div class="toolbar-inline">
+            <button id="finance-archive-load" class="btn" type="button">读取财务档案</button>
+          </div>
+          <div id="finance-archive-status" class="field-hint" role="status" aria-live="polite">点击“读取财务档案”后按需读取一个只读页面。</div>
+          <div class="toolbar-inline" aria-label="财务档案分页">
+            <button id="finance-archive-previous" class="btn" type="button" disabled>上一页</button>
+            <span id="finance-archive-page-status" class="field-hint" aria-live="polite"></span>
+            <button id="finance-archive-next" class="btn" type="button" disabled>下一页</button>
+          </div>
+          <div id="finance-archive-rows" class="stack-2" aria-live="polite"></div>
+        </section>
+        <section class="card" id="restore-attempt-history-block" aria-labelledby="restore-attempt-history-title">
+          <div class="card-header">
+            <div><span class="eyebrow">PROFILE RECOVERY / READ ONLY</span><h2 id="restore-attempt-history-title" class="card-title">配置恢复尝试记录</h2>
+              <p class="card-subtitle">按需读取本机恢复尝试的不可变日志。仅显示 owner 返回的记录字段；不会恢复、启用或修改配置。</p></div>
+          </div>
+          <div class="toolbar-inline">
+            <button id="restore-attempt-history-load" class="btn" type="button">读取恢复记录</button>
+          </div>
+          <div id="restore-attempt-history-status" class="field-hint" role="status" aria-live="polite">点击“读取恢复记录”后按需读取一个只读页面。</div>
+          <div class="toolbar-inline" aria-label="恢复记录分页">
+            <button id="restore-attempt-history-previous" class="btn" type="button" disabled>上一页</button>
+            <span id="restore-attempt-history-page-status" class="field-hint" aria-live="polite"></span>
+            <button id="restore-attempt-history-next" class="btn" type="button" disabled>下一页</button>
+          </div>
+          <div id="restore-attempt-history-events" class="stack-2" aria-live="polite"></div>
+        </section>
+        <section class="card">
+          <div class="card-header"><div><span class="eyebrow">恢复与缺口</span><h2 class="card-title">诊断</h2></div></div>
+          <div id="recovery-errors" class="field-hint"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="global-notice" class="notice" role="status" aria-live="polite"><div class="notice-title"></div><div class="notice-body"></div></div>
+  <script src="/assets/account-context.js" defer></script>
+  <script type="module" src="/js/pages/history.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {renderTeamRecovery} from '../src/aq_next/static/js/terminal/team-recovery.js';
+const projection={schema:'AQN-PAPER-TEAM-RECOVERY/1',status:'EVALUATING',subject:{subject_id:'current'},attempt:{attempt_number:2},notification:{subject_id:'current',reason:'缺口已补充 <script>unsafe</script>',team_run_id:'team-1',occurred_at:'2026-10-19T09:00:00+08:00'},next_attempt_at:'2026-10-19T09:01:00+08:00'};
+let html=renderTeamRecovery({scheduler:{team_recovery:projection}});
+assert.match(html,/团队正在评估普通恢复/);assert.match(html,/第 2 次/);assert.match(html,/下次评估/);assert.match(html,/&lt;script&gt;/);assert.doesNotMatch(html,/<script>|data-act=/);
+html=renderTeamRecovery({scheduler:{team_recovery:{...projection,status:'RESUMED',subject:null}}});
+assert.match(html,/团队已恢复/);assert.match(html,/当前是否运行仍以账户与后台状态为准/);
+html=renderTeamRecovery({scheduler:{team_recovery:{...projection,status:'RESUMED'},emergency_stop:{reason:'user'}}});
+assert.match(html,/紧急停止/);assert.doesNotMatch(html,/团队已恢复|下次评估/);
+html=renderTeamRecovery({scheduler:{team_recovery:{...projection,notification:{...projection.notification,subject_id:'old',reason:'stale unsafe decision'}}}});
+assert.doesNotMatch(html,/stale unsafe decision|team-1/);assert.match(html,/尚未提供/);
+assert.match(renderTeamRecovery({scheduler:{team_recovery:{status:'RESUMED',schema:'untrusted'}}}),/暂不可确认/);
+assert.equal(renderTeamRecovery({scheduler:{team_recovery:{schema:projection.schema,status:'INACTIVE'}}}),'');
+assert.equal(renderTeamRecovery({scheduler:{}}),'');
+console.log('PASS: recovery notification, stop-generation isolation, escaping and emergency precedence; CONTROLLED DTOs.');

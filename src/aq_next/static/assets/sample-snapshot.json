@@ -1,0 +1,43 @@
+{
+  "snapshot_id": "demo-snapshot-001",
+  "revision_id": "rev-2026-09-15",
+  "cutoff_at": "2026-09-15T18:00:00+08:00",
+  "origin": "sample",
+  "instruments": [
+    {
+      "symbol": "600519.SH",
+      "instrument_id": "600519.SH",
+      "name": "贵州茅台",
+      "exchange": "SH",
+      "last_price": 1688.0,
+      "currency": "CNY"
+    },
+    {
+      "symbol": "000001.SZ",
+      "instrument_id": "000001.SZ",
+      "name": "平安银行",
+      "exchange": "SZ",
+      "last_price": 11.45,
+      "currency": "CNY"
+    },
+    {
+      "symbol": "000333.SZ",
+      "instrument_id": "000333.SZ",
+      "name": "美的集团",
+      "exchange": "SZ",
+      "last_price": 63.2,
+      "currency": "CNY"
+    }
+  ],
+  "bars": [
+    {
+      "symbol": "600519.SH",
+      "timestamp": "2026-09-15T15:00:00+08:00",
+      "open": 1675.0,
+      "high": 1695.0,
+      "low": 1668.0,
+      "close": 1688.0,
+      "volume": 28400
+    }
+  ]
+}

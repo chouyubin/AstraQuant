@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuantVista · 模拟账户</title>
+<link rel="stylesheet" href="/design-system/tokens.css">
+<link rel="stylesheet" href="/design-system/light.css">
+<link rel="stylesheet" href="/design-system/dark.css">
+<link rel="stylesheet" href="/design-system/base.css">
+<link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="accounts" class="product-page-shell ops-page"><a href="#main-content" class="skip-link">跳转到主内容</a><div data-product-shell></div><main class="main" id="main-content">
+<header class="topbar"><div><span class="eyebrow">QUANTVISTA · PAPER</span><h1>模拟账户</h1></div>
+<div class="top-actions"><button id="accounts-refresh" class="btn" type="button">刷新账户与比较</button><button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button></div></header>
+<section class="card ops-account-context" aria-label="当前窗口账户">
+<div class="ops-heading"><div><p class="field-hint">当前窗口账户</p><strong id="current-account-label" role="status">正在识别账户…</strong></div>
+<div class="ops-page-actions"><a class="btn btn-sm" href="#account-compare">比较账户</a><a class="btn btn-sm" href="#account-create-form">创建账户</a><a class="btn btn-sm" href="/app/?mode=paper#/ledger">查看当前账户账本</a></div></div>
+</section>
+<div class="stack-4">
+<section class="card ops-panel"><h2>账户目录</h2>
+<p class="field-hint">打开账户会进入其独立窗口。列表显示创建本金；后台连接与策略运行状态分别核对。</p>
+<details><summary>归档条件与影响</summary><p>仅已停止且无后台宿主占用的账户可归档。归档保留账户目录、资金、策略和历史；解除归档只恢复可用状态。</p></details>
+<p id="accounts-notice" role="status" aria-live="polite">正在读取账户…</p>
+<div class="table-wrap"><table><thead><tr><th>账户名称</th><th>初始本金（元）</th><th>状态</th><th>操作</th></tr></thead><tbody id="accounts-list"></tbody></table></div>
+<p id="accounts-empty" hidden>尚未创建账户。已有旧账户及其数据保持原样，可从原入口访问。</p></section>
+<section class="card ops-panel" id="account-compare"><h2>账户只读比较</h2>
+<p class="field-hint">估值时点按行显示。离线、过期或未经核验的字段保持未知。</p>
+<details><summary>资金、估值与收益的口径</summary><p>本金来自账户目录，现金和估值来自已验证宿主的只读数据。累计收益、回撤、未实现盈亏、持久化 NAV 与高水位分别显示；各账户的行情和 NAV 记录时间可能不同。</p></details>
+<div class="table-wrap"><table><thead><tr><th>账户</th><th>初始本金（元）</th><th>现金（元）</th><th>组合净值估计（元）</th><th>累计总收益（原DTO提供时）</th><th>未实现盈亏估计（元）</th><th>回撤（原DTO提供时）</th><th>最近持久化 NAV</th><th>高水位锚（持久化）</th><th>NAV来源/记录时间</th><th>统一计价时点</th><th>行情来源/时间</th><th>策略版本</th><th>运行/调度状态</th></tr></thead><tbody id="accounts-comparison-list"></tbody></table></div>
+<p id="accounts-comparison-empty" hidden>尚无已登记账户可比较。</p>
+<div class="ops-compare-layout">
+<form id="accounts-comparison-chat-form" class="stack-4" aria-label="账户只读比较对话">
+<h3>向账户比较提问</h3>
+<p>在上表勾选 2–8 个已登记账户，再输入问题。各账户数据可能来自不同时间；离线、归档或缺失字段保持未知，不会为补齐信息自动打开账户。仅比较当前可读信息，不会修改策略、风控或提交委托；需要变更时，请在目标账户按本人确认流程操作。</p>
+<p id="accounts-comparison-chat-selection" role="status">尚未选择账户。</p>
+<div><button id="accounts-comparison-chat-clear" class="btn" type="button">清空本次选择</button></div>
+<label for="accounts-comparison-chat-message">比较问题（最多 2000 个字符）</label>
+<textarea class="input" id="accounts-comparison-chat-message" rows="4" placeholder="例如：所选账户有哪些估值或数据缺口？哪些指标不宜直接比较？"></textarea>
+<div><button id="accounts-comparison-chat-send" class="btn btn-primary" type="submit" disabled>发送只读比较问题</button></div>
+<p id="accounts-comparison-chat-status" role="status" aria-live="polite">主动发送后才会请求比较回答，不会自动重试。</p>
+<div id="accounts-comparison-chat-result" class="stack-4" aria-live="polite"></div>
+<div id="accounts-comparison-chat-pending" class="stack-4"></div>
+</form>
+<details class="advanced-config" id="accounts-comparison-history"><summary>已保存的比较对话</summary>
+<p>只读取当前窗口所绑定账户保存的原问答，可在重新打开页面后主动查看。历史回答不是当前账户状态，各账户当时的读取时间也可能不同；读取不会重新提问、调用模型、打开账户或修改策略、风控及委托。此处仅显示有界范围内可核对的已保存记录，不能证明未列出的请求未执行。</p>
+<div><button id="accounts-comparison-history-load" class="btn" type="button">读取 / 重新发现历史</button> <button id="accounts-comparison-history-next" class="btn" type="button" disabled>继续读取下一页</button></div>
+<p id="accounts-comparison-history-status" role="status" aria-live="polite">尚未读取；只有明确点击才查询原记录。</p>
+<div id="accounts-comparison-history-items" class="stack-4"></div>
+</details></div></section>
+<section class="card"><h2>创建新的模拟账户</h2>
+<p>本金仅在创建时设置。创建后在该账户内配置模型、数据源和策略；策略须经你批准后才执行。</p>
+<p class="field-hint">新账户的首次 Setup 会显示新股最短上市期限，默认 12 个自然月，可设置为 1–120；此选择不会自动改写既有账户。</p>
+<form id="account-create-form" class="stack-4">
+<label>账户名称（最多100个字符） <input class="input" id="account-name" name="name" required autocomplete="off" placeholder="例如：稳健策略对照"></label>
+<label>初始本金（元） <input class="input" id="account-cash" name="initial_cash" type="text" inputmode="decimal" required pattern="[0-9]+([.][0-9]{1,2})?" value="100000"></label>
+<div><button class="btn btn-primary" type="submit" id="account-create">创建账户</button></div>
+</form></section>
+<p class="field-hint">仅模拟资金，不连接券商或提交实盘委托。账户打开失败时保留账户数据，可修复后重试。</p>
+</div></main><script type="module" src="/js/standalone-shell.js"></script><script src="/assets/account-context.js" defer></script><script src="/assets/accounts.js" defer></script></body></html>

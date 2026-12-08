@@ -1,0 +1,27 @@
+# Windows desktop window host. pywebview selects the platform default backend.
+# Windows deployments also require Microsoft Edge WebView2 Runtime (not a pip package).
+pywebview>=5.4,<7
+# Pinned, read-only A-share daily-data adapter used by the product data page.
+efinance==0.5.9
+akshare==1.18.95
+baostock==0.9.4
+# Dynamic XLSX parser used by the bounded official SZSE A-share directory.
+# Pin the already-installed versions; do not let AKShare's transitive range
+# select a different parser during a desktop rebuild.
+pandas==3.0.5
+openpyxl==3.1.5
+et-xmlfile==2.0.0
+# Bounded public CNINFO PDF text extraction; retain its BSD notice in the bundle.
+pypdf==7.1.0
+# Generate the personal Weixin sign-in QR locally.
+segno==1.6.6
+# Vendored TradingAgents Graph runtime used by the ordinary local research path.
+langchain-core==0.3.81
+langchain-openai==0.3.23
+langgraph==0.4.8
+langgraph-prebuilt==0.2.3
+langgraph-checkpoint==4.2.0
+langgraph-sdk==0.1.70
+langgraph-checkpoint-sqlite==3.1.1
+yfinance==1.4.1
+stockstats==0.6.5

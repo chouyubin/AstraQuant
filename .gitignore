@@ -1,0 +1,40 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/profile/
+data/test-profile/
+data/check-profile/
+data/packaged-*/
+build/
+dist/
+*.spec
+.venv/
+
+# Profile directories hold real ledgers, DPAPI secrets and scheduler anchors.
+# They must never be committed: several were previously unignored, so a bare
+# `git add -A` would have published account state into history irreversibly.
+data/phase1-envelope-profile/
+data/profile-fresh-*/
+data/view-shapes/
+.aq-next-profile.lock
+
+# Local model weights and artifacts are intentionally not part of the bundle.
+build/local-model-candidate-*/
+
+# Backtest artifacts (isolated profiles: ledgers + history cache) are products,
+# never committed -- authoritative account state stays under data/profile only.
+data/backtest/
+# --- build/test scratch litter (never source of truth) ---
+pip-unpack-*/
+pip-build-env-*/
+pytest-of-*/
+aq-next-pytest-user-data-*/
+aq-next-profile-cut-authority-*/
+.tmp-*/
+work/
+/ledger.py
+/test_resume_commit_fences.py
+.agent-teams/
+*.lockpip-*/
+pip-*
+*.egg-info/

@@ -1,0 +1,33 @@
+/* Dark theme */
+[data-theme="dark"] {
+  --color-bg: #13161c;
+  --color-surface: #191d25;
+  --color-surface-elevated: #202631;
+  --color-ink: #edf1f7;
+  --color-ink-secondary: #c5cedb;
+  --color-muted: #a2adbe;
+  --color-placeholder: #8490a2;
+  --color-line: #2b3340;
+  --color-line-strong: #475366;
+
+  --color-primary: #a6bdff;
+  --color-primary-soft: #27334c;
+  --color-primary-hover: #c3d2ff;
+  --color-primary-active: #a6bdff;
+  --color-on-primary: #13161c;
+  --color-on-negative: #13161c;
+
+  --color-positive: #63ddb2;
+  --color-positive-soft: #173b30;
+  --color-negative: #f2958d;
+  --color-negative-soft: #4a2323;
+  --color-warning: #f2c36f;
+  --color-warning-soft: #4a3a1f;
+  --color-info: #a6bdff;
+  --color-info-soft: #27334c;
+
+  --color-chat-accent: #a6bdff;
+  --color-chat-user-soft: #263858;
+
+  color-scheme: dark;
+}

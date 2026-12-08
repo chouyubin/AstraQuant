@@ -1,0 +1,299 @@
+{
+  "original_head": "fa665f82366091c44d0a1af48d7093f986419472",
+  "archived": [
+    {
+      "kind": "current",
+      "build_id": "20261208T045708940Z-111b745d",
+      "version": "0.1.0-rc.20261208.1258",
+      "source_head": "fa665f82366091c44d0a1af48d7093f986419472",
+      "source_origin": "GIT_COMMIT",
+      "uat": "NOT_READY",
+      "file": "QuantVista-20261208T045708940Z-111b745d-Setup-x64.exe",
+      "bytes": 88645398,
+      "sha256": "c8a73bb4387813bb14a8946bc9402ecbaa2189554e86d51dab51cf482350d68f"
+    },
+    {
+      "kind": "previous",
+      "build_id": "20261208T040634504Z-0b23baa2",
+      "version": "0.1.0-rc.20261208.1208",
+      "source_head": "713b0765b3f4411a63bd4c87df85a6d445e0ae36",
+      "source_origin": "GIT_COMMIT",
+      "uat": "NOT_READY",
+      "file": "QuantVista-20261208T040634504Z-0b23baa2-Setup-x64.exe",
+      "bytes": 88625442,
+      "sha256": "d8491c4cdcd3015bf82300c7e1d18e784781d812fcb43cdcc38bb73d19195a72"
+    },
+    {
+      "kind": "historical",
+      "build_id": "20261205T201104488Z-2aa19eb6",
+      "version": null,
+      "source_head": "8be0a6d77d3a787bba5cff8bde5267dfe83bd876",
+      "source_origin": "WORKSPACE",
+      "uat": "NOT_READY",
+      "file": "QuantVista-20261205T201104488Z-2aa19eb6-Setup-x64.exe",
+      "bytes": 89194875,
+      "sha256": "42c71be011e0bc6e38fba0f4ac20adce89fab456a33a40001bb4997158a91af4"
+    },
+    {
+      "kind": "historical-qa",
+      "build_id": "qa-20261203T132953957Z-63854e6e",
+      "version": null,
+      "source_head": "d307d001a8ec09d96afb6eebe3fc4c992ada1241",
+      "source_origin": "GIT_COMMIT",
+      "uat": "NOT_READY",
+      "file": "QuantVista-qa-20261203T132953957Z-63854e6e-Setup-x64.exe",
+      "bytes": 86290029,
+      "sha256": "cfcf27f5a0856a30438fb9ec9ca3b6b89c5f2322c8a910d6afbe89ac47f73e14"
+    }
+  ],
+  "local_inventory": [
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88632848
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88646987
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88682948
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88794494
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88823852
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88824193
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89018394
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89019391
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89026273
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89033690
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89065651
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89074067
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89163943
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89194015
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89194875
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 89214022,
+      "app_version": "0.1.0",
+      "package_build_id": "20261206T072617874Z-aa91c21a",
+      "source_origin": "WORKSPACE",
+      "git_head": "8be0a6d77d3a787bba5cff8bde5267dfe83bd876",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88223770,
+      "app_version": "0.1.0-rc.20261206.1706",
+      "package_build_id": "20261206T090635707Z-bbfbfe85",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "ccd393977c08220e345591876545de69bca77443",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88241072,
+      "app_version": "0.1.0-rc.20261206.1946",
+      "package_build_id": "20261206T114346589Z-f3a2cf8c",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "f11d3d7b480abf59d149a6795961ee2d44791ffa",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88239201,
+      "app_version": "0.1.0-rc.20261206.2005",
+      "package_build_id": "20261206T120353244Z-a17b8262",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "fdcbc3017ec4ad0a6f6b2de98b6d86596699222f",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88248790,
+      "app_version": "0.1.0-rc.20261206.2045",
+      "package_build_id": "20261206T124357267Z-96e674bf",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "9891ec64376c1ff588aedc320c2075513674dfd5",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88261256,
+      "app_version": "0.1.0-rc.20261206.2133",
+      "package_build_id": "20261206T133143826Z-c7aeeafb",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "0085e12c29d7643cf9cba32fd52638692bedeb0a",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88299311,
+      "app_version": "0.1.0-rc.20261207.1639",
+      "package_build_id": "20261207T083734281Z-8e34befe",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "63a6ee5b73367e3c2e8df67524f5c69da2d9627c",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88342386,
+      "app_version": "0.1.0-rc.20261207.1934",
+      "package_build_id": "20261207T113235962Z-03ee0d15",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "60842f15286f76177d4d35c90663d1d9e6aceaf6",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88394984,
+      "app_version": "0.1.0-rc.20261207.2047",
+      "package_build_id": "20261207T124605201Z-e1e0c824",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "8799ec58366277fa708682663ef580331a8ba267",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88494851,
+      "app_version": "0.1.0-rc.20261208.0131",
+      "package_build_id": "20261207T172945471Z-f3e0b0ce",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "d2f3c29f6d90c8fc96c48a875705ad9a79df1895",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-Setup-x64.exe",
+      "size_bytes": 88625442,
+      "app_version": "0.1.0-rc.20261208.1208",
+      "package_build_id": "20261208T040634504Z-0b23baa2",
+      "source_origin": "GIT_COMMIT",
+      "git_head": "713b0765b3f4411a63bd4c87df85a6d445e0ae36",
+      "user_paper_uat": "NOT_READY",
+      "package_flavor": "STANDARD"
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87340538
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87341560
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87379452
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87387657
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87390649
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87452940
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87450899
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 87459825
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 88633167
+    },
+    {
+      "file": "QuantVista-QA-Setup-x64.exe",
+      "size_bytes": 86290029
+    }
+  ],
+  "excluded_source_paths": [
+    "build/aq-commit-build-spec-check-244470b3384a48f081173887481f46cd/summary.json",
+    "build/aq-full-accept-1126-missing-825ecb9a85424e61943aa9691940a77a/missing-summary.json",
+    "build/aq-full-accept-1126-positive-validation-stack-4efaaf8a29ec4677b89d48203906fc41/positive-validation-stack-summary.json",
+    "build/aq-full-accept-1126-positive-validation-stack-4efaaf8a29ec4677b89d48203906fc41/run.json",
+    "build/aq-full-accept-1126-timeout-diag-133d4185cc324de586d52b05c6bffd2a/timeout-summary.json",
+    "build/aq-single-account-check-df9c83dfba024106a0d17e7cca57ec84/summary.json",
+    "build/aq-vendor-import-test-181eedd1eaf04ce9bdc4d5f7515cdf96/summary.json",
+    "build/news/LEDGER.md",
+    "build/news/REPORT.md",
+    "build/news/probe_news.py",
+    "build/rights/LEDGER.md",
+    "build/rights/REPORT.md",
+    "build/rights/probe-raw-B_personal_akshare.json",
+    "build/rights/probe-raw.json",
+    "build/rights/probe.py",
+    "build/rights/tests-baseline.log",
+    "build/rights/tests-complement.log",
+    "build/rights/tests-with-change.log",
+    "build/runner-first-received-20261126-01a21836/commands.jsonl",
+    "docs/handoff/CURRENT_STATE.md",
+    "tests/fixtures/real_workbench_status.json",
+    "tests/js/test_accounts_page.cjs",
+    "tests/test_budgeted_provider.py",
+    "tests/test_config6_prospective_v2.py",
+    "tests/test_configured_hithink_history.py",
+    "tests/test_configured_ifind_report_query_ui.mjs",
+    "tests/test_data_source_settings.py",
+    "tests/test_financial_provenance.py",
+    "tests/test_ifind_report_query.py",
+    "tests/test_model_directory_metadata.py",
+    "tests/test_openai_responses_input_tokens.py",
+    "tests/test_personal_research_policy.py",
+    "tests/test_profile_backup.py",
+    "tests/test_research_js_real_payload.mjs",
+    "tests/test_settings_model_list_js.mjs",
+    "tests/test_team_model_config_settings.py"
+  ]
+}

@@ -1,0 +1,211 @@
+"""Publish authorized MiniQMT level-one quotes for QuantVista local simulation."""
+
+import argparse
+from collections.abc import Mapping
+from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from time import sleep
+from uuid import uuid4
+
+
+SOURCE = "MINIQMT_XTDATA"
+SHANGHAI = timezone(timedelta(hours=8))
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+SYMBOL = re.compile(r"[0-9]{6}\.(?:SH|SZ|BJ)")
+UNITS = {"SHARE": 1, "LOT_100": 100}
+
+
+def read_file(path):
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(8193)
+        return json.loads(data.decode("utf-8")) if len(data) <= 8192 else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def write_file(path, data):
+    pending = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        pending.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def source_time(tick):
+    timestamp = tick.get("time")
+    if type(timestamp) is int:
+        try:
+            return (EPOCH + timedelta(milliseconds=timestamp)).astimezone(SHANGHAI)
+        except OverflowError:
+            return None
+    if timestamp is not None:
+        return None
+    label = tick.get("timetag")
+    if not isinstance(label, str) or not re.fullmatch(r"[0-9]{8} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?", label):
+        return None
+    pattern = "%Y%m%d %H:%M:%S.%f" if "." in label else "%Y%m%d %H:%M:%S"
+    try:
+        return datetime.strptime(label, pattern).replace(tzinfo=SHANGHAI)
+    except ValueError:
+        return None
+
+
+def session(moment):
+    clock = moment.time()
+    if moment.weekday() >= 5:
+        return None
+    if time(9, 30) <= clock < time(11, 30):
+        return "CONTINUOUS_AM"
+    if time(13) <= clock < time(14, 57):
+        return "CONTINUOUS_PM"
+    return None
+
+
+def level_one(tick, side):
+    prices, volumes = tick.get(f"{side}Price"), tick.get(f"{side}Vol")
+    if not isinstance(prices, (list, tuple)) or not prices or not isinstance(volumes, (list, tuple)) or not volumes:
+        return None
+    price, quantity = prices[0], volumes[0]
+    if type(price) not in (int, float) or type(quantity) not in (int, float):
+        return None
+    try:
+        price, quantity = Decimal(str(price)), Decimal(str(quantity))
+        if not Decimal("0.01") <= price <= 1_000_000 or not 1 <= quantity <= 1_000_000_000:
+            return None
+        cents = price.quantize(Decimal("0.01"))
+        if abs(price - cents) > Decimal("0.000000001") or quantity != quantity.to_integral_value():
+            return None
+    except InvalidOperation:
+        return None
+    return {"price": format(cents, ".2f"), "available_quantity": int(quantity)}
+
+
+def build_snapshot(symbol, tick, unit, now, publisher_id):
+    if not isinstance(tick, Mapping) or tick.get("openInt", tick.get("stockStatus")) != 13:
+        return None
+    observed = source_time(tick)
+    now = now.astimezone(SHANGHAI)
+    current_session = session(now)
+    if (observed is None or current_session is None or session(observed) != current_session
+            or observed.date() != now.date() or not timedelta(0) <= now - observed <= timedelta(seconds=60)):
+        return None
+    snapshot = {
+        "symbol": symbol, "source": SOURCE, "kind": "ORDER_BOOK", "quantity_unit": "SHARE",
+        "price_unit": "CNY", "adjustment_mode": "RAW", "as_of": observed.isoformat(),
+        "trade_date": observed.date().isoformat(), "session": current_session,
+    }
+    for side in ("bid", "ask"):
+        level = level_one(tick, side)
+        if level is not None and level["available_quantity"] * UNITS[unit] <= 1_000_000_000:
+            snapshot[side] = level
+    bid, ask = snapshot.get("bid"), snapshot.get("ask")
+    if not (bid or ask) or (bid and ask and Decimal(bid["price"]) >= Decimal(ask["price"])):
+        return None
+    # Derive identity from underlying data, independently of process, polling time and authorization.
+    snapshot["observation_id"] = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
+    snapshot["publisher_id"] = publisher_id
+    for level in (bid, ask):
+        if level is not None:
+            level["available_quantity"] *= UNITS[unit]
+    return snapshot
+
+
+def active_config(path):
+    config = read_file(path)
+    if (not isinstance(config, dict) or type(config.get("version")) is not int or config["version"] != 1
+            or config.get("source") != SOURCE or config.get("sandbox_execution_authorized") is not True
+            or not isinstance(config.get("publisher_id"), str) or not config["publisher_id"]
+            or config.get("quantity_unit") not in tuple(UNITS)):
+        return None
+    symbols = config.get("symbols")
+    if not isinstance(symbols, list) or not symbols or not all(isinstance(s, str) and SYMBOL.fullmatch(s) for s in symbols):
+        return None
+    return config
+
+
+def publish_once(directory, config, xtdata, *, clock=lambda: datetime.now(SHANGHAI)):
+    authorization = directory / "authorization.json"
+    if active_config(authorization) != config:
+        return False
+    try:
+        ticks = xtdata.get_full_tick(config["symbols"])
+    except Exception as exc:
+        print(f"MiniQMT get_full_tick: {exc}", file=sys.stderr)
+        ticks = None
+    if active_config(authorization) != config:
+        return False
+    now = clock()
+    for symbol in config["symbols"]:
+        tick = ticks.get(symbol) if isinstance(ticks, Mapping) else None
+        new = build_snapshot(symbol, tick, config["quantity_unit"], now, config["publisher_id"])
+        path = directory / "snapshots" / f"{symbol}.json"
+        previous = read_file(path)
+        if previous != new:
+            # An explicit null withdraws a previously published counterpart when the feed has no valid book.
+            write_file(path, new)
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True, type=Path, help="Current QuantVista profile directory")
+    commands = parser.add_subparsers(dest="command", required=True)
+    authorize = commands.add_parser("authorize", help="Enable a new local market-data authorization")
+    authorize.add_argument("--symbols", nargs="+", required=True, metavar="CODE.EXCHANGE")
+    authorize.add_argument("--quantity-unit", required=True, choices=UNITS,
+                           help="Unit of the actual feed's bidVol/askVol; choose LOT_100 only for lots of 100 shares")
+    authorize.add_argument("--confirm-market-data-license", required=True, action="store_true",
+                           help="Confirm your provider permits using this data for local simulated matching")
+    commands.add_parser("run", help="Read MiniQMT snapshots while the current authorization remains active")
+    commands.add_parser("revoke", help="Disable local market-data authorization")
+    args = parser.parse_args(argv)
+    if not args.profile.is_dir():
+        parser.error("--profile must name an existing QuantVista profile directory")
+    directory = args.profile / "local-sandbox-paper" / "execution-quotes"
+    authorization = directory / "authorization.json"
+    if args.command == "authorize":
+        symbols = list(dict.fromkeys(args.symbols))
+        if not all(SYMBOL.fullmatch(symbol) for symbol in symbols):
+            parser.error("Each symbol must have six digits and an uppercase .SH, .SZ or .BJ suffix")
+        (directory / "snapshots").mkdir(parents=True, exist_ok=True)
+        config = {"version": 1, "source": SOURCE, "sandbox_execution_authorized": True,
+                  "publisher_id": uuid4().hex, "quantity_unit": args.quantity_unit, "symbols": symbols}
+        if len(json.dumps(config, separators=(",", ":")).encode("utf-8")) > 8192:
+            parser.error("Too many symbols for the profile authorization file")
+        write_file(authorization, config)
+        print(f"MiniQMT local simulation authorization enabled: {authorization}")
+        return 0
+    if args.command == "revoke":
+        directory.mkdir(parents=True, exist_ok=True)
+        write_file(authorization, {"version": 1, "source": SOURCE, "sandbox_execution_authorized": False})
+        print(f"Local simulation quote authorization revoked: {authorization}")
+        return 0
+
+    config = active_config(authorization)
+    if config is None:
+        parser.error("MiniQMT publication requires an active authorization. See authorize --help.")
+    try:
+        from xtquant import xtdata
+    except ImportError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    print(f"Reading MiniQMT level-one data for {', '.join(config['symbols'])}. Press Ctrl+C to stop.", flush=True)
+    try:
+        while publish_once(directory, config, xtdata):
+            sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    print("Authorization changed. Publisher stopped.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

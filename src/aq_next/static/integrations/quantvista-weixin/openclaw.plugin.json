@@ -1,0 +1,15 @@
+{
+  "id": "quantvista-weixin",
+  "name": "QuantVista Personal Weixin",
+  "description": "Connects a personal Weixin ClawBot conversation to the local QuantVista sandbox.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "connectionFile": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

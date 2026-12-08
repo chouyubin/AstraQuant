@@ -1,0 +1,115 @@
+:root {
+  /* Typography */
+  --font-sans: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 27px;
+  --text-3xl: 32px;
+
+  --leading-none: 1;
+  --leading-tight: 1.25;
+  --leading-snug: 1.375;
+  --leading-normal: 1.6;
+  --leading-relaxed: 1.75;
+
+  --font-normal: 400;
+  --font-medium: 500;
+  --font-semibold: 600;
+  --font-bold: 700;
+  --font-extrabold: 800;
+
+  --tracking-wide: 0.05em;
+  --tracking-wider: 0.1em;
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Layout */
+  --sidebar-width: 238px;
+  --sidebar-collapsed: 64px;
+  --content-max: 1600px;
+  --header-height: 64px;
+
+  /* Radius */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 18px;
+  --radius-full: 9999px;
+
+  /* Shadow */
+  --shadow-sm: 0 1px 2px rgba(46, 58, 51, 0.05);
+  --shadow-md: 0 4px 10px rgba(79, 107, 88, 0.18);
+  --shadow-lg: 0 12px 35px rgba(125, 156, 134, 0.26);
+  --shadow-card: 0 2px 8px rgba(46, 58, 51, 0.06);
+
+  /* Motion */
+  --transition-fast: 120ms ease;
+  --transition-base: 180ms ease;
+  --transition-slow: 260ms ease;
+
+  /* Colors — light theme defaults */
+  --color-bg: #faf7f2;
+  --color-surface: #fffdfa;
+  --color-surface-elevated: #fdfbf7;
+  --color-ink: #2e3a33;
+  --color-ink-secondary: #5b665e;
+  --color-muted: #656e66;
+  --color-placeholder: #8b938c;
+  --color-line: #eae2d6;
+  --color-line-strong: #d7e3da;
+
+  --color-primary: #4f6b58;
+  --color-primary-soft: #e7efe9;
+  --color-primary-hover: #5c7a66;
+  --color-primary-active: #435b4a;
+
+  --color-rise: #b63536;
+  --color-fall: #15754f;
+  --color-positive: #3d6b4f;
+  --color-positive-soft: #e9f1ea;
+  --color-negative: #a5463a;
+  --color-negative-soft: #f6e8e5;
+  --color-warning: #8a6a24;
+  --color-warning-soft: #fdf6e6;
+  --color-info: #4f6b58;
+  --color-info-soft: #e7efe9;
+  --color-success: #3d6b4f;
+
+  /* Focus ring */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring-color: rgba(79, 107, 88, 0.6);
+
+  /* Option E palette aliases — additive, for markup carried over from the E prototype.
+     Production code keeps using --color-*; these never replace anything. */
+  --bg: var(--color-bg);
+  --surface-2: #f6f1e9;
+  --sage: #7d9c86;
+  --sage-soft: #eef3ef;
+  --sage-line: #d7e3da;
+  --accent: var(--color-primary);
+  --accent-soft: var(--color-primary-soft);
+  --accent-fg: #ffffff;
+  --up: var(--color-rise);
+  --down: var(--color-fall);
+  --focus: var(--color-primary);
+  --scroll-thumb: rgba(140, 130, 115, 0.4);
+  --proto-bg: #fdf6e6;
+  --proto-fg: #6b5320;
+  --proto-border: #ecdcb6;
+}

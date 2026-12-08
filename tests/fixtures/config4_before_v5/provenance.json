@@ -1,0 +1,15 @@
+{
+  "schema": "historical-test-fixture-provenance/v1",
+  "fixture_path": "tests/fixtures/config4_before_v5/paper_account_config.py",
+  "fixture_sha256": "b9e3466b23ba6f93262a800f47422d7e2aaaba749e4de258c66a93f2f6ab6b6b",
+  "origin": {
+    "recorded_source_path": "D:\\Jay\\Project\\AstraQuant-Next\\build\\autonomous-paper-20261004-d0-d1\\config5-luna\\implementation-01\\before\\src\\aq_next\\paper_account_config.py",
+    "recorded_source_sha256": "b9e3466b23ba6f93262a800f47422d7e2aaaba749e4de258c66a93f2f6ab6b6b",
+    "retained_source_path": "C:\\Users\\Ran-Dell\\Documents\\Codex\\2026-10-11\\astraquant-next-gpt6luna-max\\work\\retained-historical-fixtures\\config4-before-v5-r2\\paper_account_config.py",
+    "retained_source_sha256": "b9e3466b23ba6f93262a800f47422d7e2aaaba749e4de258c66a93f2f6ab6b6b",
+    "retained_verification_receipt_path": "C:\\Users\\Ran-Dell\\Documents\\Codex\\2026-10-11\\astraquant-next-gpt6luna-max\\work\\retained-historical-fixtures\\config4-before-v5-r2\\verification-receipt.json",
+    "retained_verification_receipt_sha256": "83d84a8afd238452e3503ef829ca6ac51f5894ce745f8c82e24f717b284991ff"
+  },
+  "purpose": "Test-only historical CONFIG4 source used by the CONFIG3/CONFIG4 golden encoding comparison.",
+  "scope": "Historical reference only; it has no current runtime authority."
+}

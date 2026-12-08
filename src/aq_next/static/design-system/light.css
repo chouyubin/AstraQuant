@@ -1,0 +1,33 @@
+/* Light theme — explicit mirror of :root defaults for documentation clarity */
+[data-theme="light"],
+:root:not([data-theme]) {
+  --color-bg: #faf7f2;
+  --color-surface: #fffdfa;
+  --color-surface-elevated: #fdfbf7;
+  --color-ink: #2e3a33;
+  --color-ink-secondary: #5b665e;
+  --color-muted: #656e66;
+  --color-placeholder: #8b938c;
+  --color-line: #eae2d6;
+  --color-line-strong: #d7e3da;
+
+  --color-primary: #4f6b58;
+  --color-primary-soft: #e7efe9;
+  --color-primary-hover: #5c7a66;
+  --color-primary-active: #435b4a;
+
+  --color-positive: #3d6b4f;
+  --color-positive-soft: #e9f1ea;
+  --color-negative: #a5463a;
+  --color-negative-soft: #f6e8e5;
+  --color-warning: #8a6a24;
+  --color-warning-soft: #fdf6e6;
+  --color-info: #4f6b58;
+  --color-info-soft: #e7efe9;
+  --color-success: #3d6b4f;
+
+  --color-chat-accent: #315f9a;
+  --color-chat-user-soft: #e8f1ff;
+
+  color-scheme: light;
+}

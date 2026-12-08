@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QuantVista · 历史</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="history">
+  <div class="shell">
+    <aside class="sidebar"><div class="brand"><span class="brand-mark">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <nav><a href="/ui/">首页</a><a href="/ui/data.html">数据</a><a href="/ui/research.html">研究</a><a href="/ui/simulation.html">模拟</a><a href="/ui/history.html">历史</a><a href="/ui/settings.html">设置</a><a href="/">工作台</a></nav>
+      <div class="sidebar-bottom"><small>Broker / Live 锁定</small></div></aside>
+    <main id="main-content" class="main stack-4">
+      <header class="topbar"><h1>历史</h1><button class="btn btn-sm" type="button" id="refresh">刷新状态</button></header>
+      <section class="card">
+        <p id="stage" aria-live="polite">正在读取…</p>
+        <div id="history" class="empty">尚无权威历史事件。</div>
+      </section>
+      <section class="card" aria-labelledby="event-history-title">
+        <h2 id="event-history-title">完整事件历史</h2>
+        <p>按固定账户与事件边界逐页浏览，并将完整筛选范围流式导出为 JSON 或 CSV。</p>
+        <a class="btn btn-primary" href="/history.html">打开事件历史与完整导出</a>
+      </section>
+      <section class="card" aria-labelledby="replay-history-title">
+        <h2 id="replay-history-title">历史回测与分钟数据</h2>
+        <p>导入本地分钟 CSV / Excel 或选择已配置的数据源，设置区间与虚拟本金，查看回测结果。</p>
+        <a class="btn btn-primary" href="/history.html#backtest-block">导入数据与开始回测</a>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

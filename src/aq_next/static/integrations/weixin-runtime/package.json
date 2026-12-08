@@ -1,0 +1,10 @@
+{
+  "name": "quantvista-personal-weixin-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@openclaw/fs-safe-win32-x64-msvc": "0.28.2",
+    "@tencent-weixin/openclaw-weixin": "2.4.10",
+    "openclaw": "2026.12.3"
+  }
+}

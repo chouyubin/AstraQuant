@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuantVista · 模拟交易</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="simulation" class="ops-page">
+  <a href="#main-content" class="skip-link">跳转到主内容</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单"><ul class="nav-list" id="main-nav"></ul></nav>
+      <div class="sidebar-bottom"><span class="safe-dot" aria-hidden="true"></span><div><b>安全模拟环境</b><small>Paper / Shadow · 无真实提交</small></div></div>
+    </aside>
+    <main id="main-content" class="main">
+      <header class="topbar">
+        <div><div class="crumb">QUANTVISTA <span>/</span> PAPER / SHADOW</div><h1>模拟交易</h1></div>
+        <div class="top-actions">
+          <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+          <button id="refresh-workbench" class="btn" type="button">刷新状态</button>
+          <span id="session-status" class="pill pill-neutral">读取中</span>
+        </div>
+      </header>
+      <p class="field-hint">当前窗口绑定账户：<strong id="current-account-label" role="status">正在识别账户…</strong> · <a href="/accounts.html">账户管理与切换</a>。本页初始化、配置和装配只作用于此账户；其他账户在独立窗口中打开。</p>
+      <div class="stack-4">
+        <section class="card ops-panel">
+          <div class="card-header">
+            <div><h2 class="card-title">Paper 执行进度</h2>
+              <p class="card-subtitle">预算、数量、可卖份额与委托有效期按账户风控核验。</p></div>
+          </div>
+          <dl class="ops-flow">
+            <div><dt>研究结论</dt><dd id="pipe-research">等待</dd></div>
+            <div><dt>交易建议</dt><dd id="pipe-proposal">等待</dd></div>
+            <div><dt>风险检查</dt><dd id="pipe-risk">等待</dd></div>
+            <div><dt>模拟成交</dt><dd id="pipe-fill">等待</dd></div>
+          </dl>
+          <div class="ops-page-actions">
+            <a class="btn btn-sm" href="#account-setup-panel">准备当前 Paper 账户</a>
+            <a class="btn btn-sm" href="/app/?mode=paper#/ledger">核对账本</a>
+            <a class="btn btn-sm" href="/app/?mode=paper#/home">打开本地沙盒工作台</a>
+          </div>
+        </section>
+
+        <section class="card" id="account-setup-panel">
+          <div class="card-header">
+            <div><span class="eyebrow">账户链</span><h2 class="card-title">空仓初始化 · 同账户配置 · 装配</h2>
+              <p class="card-subtitle">初始化、配置和装配只准备同一账户；打开 Paper 宿主并恢复后，调度自动运行研究→BUY/SELL/HOLD→风控接受→Paper 模拟报价成交。Broker/Live 始终关闭。</p></div>
+          </div>
+          <p id="account-setup-summary" class="field-hint" aria-live="polite">正在读取账户初始化状态。</p>
+          <form id="account-setup-form" class="stack-4" hidden>
+            <div class="field"><label for="initial-cash">模拟初始本金</label>
+              <input id="initial-cash" class="input" inputmode="decimal" autocomplete="off" placeholder="100000.00" required>
+              <p class="field-hint">格式：最多 18 位整数 + 两位小数，本金必须为正。</p></div>
+            <button id="initialize-account" class="btn btn-primary" type="submit" disabled>创建空仓账户</button>
+          </form>
+
+          <form id="account-config-form" class="stack-4" hidden style="margin-top:var(--space-4);border-top:1px solid var(--color-line);padding-top:var(--space-4);">
+            <h3 class="card-title">同账户运行配置</h3>
+            <p id="account-config-summary" class="field-hint">选择策略与模型并填写交易标的；行情服务由平台自动选择，策略摘要与日历摘要由后端按真实 policy / calendar 对象派生。</p>
+            <div class="grid-2">
+              <div class="field"><label for="config-strategy-choice">策略引用</label><select id="config-strategy-choice" class="select"><option value="paper-default@1">Paper 默认策略 · v1</option></select><p class="field-hint">此处保存账户的运行配置引用；自由文本策略不会自动成为可执行版本。请在研究页“可执行预设”中查看资格并审阅切换，再批准下一轮。</p></div>
+              <div class="field"><label for="config-model-choice">模型配置</label><select id="config-model-choice" class="select"><option value="local-qwen3-4b">本地 Qwen3-4B</option><option value="configured-llm">设置页中的 LLM 配置</option></select><p class="field-hint">接口地址和 API Key 在设置页填写。</p></div>
+              <div class="field" id="config-local-model-resource-field"><label for="config-local-model-resource-dir">本地模型资源目录（可选）</label><input id="config-local-model-resource-dir" class="input" type="text" maxlength="32760" autocomplete="off" spellcheck="false" placeholder="D:\AstraQuant-models\qwen3-4b"><p class="field-hint">填写已准备好的模型资源文件夹完整路径。留空沿用原默认位置；权重不会复制进安装包，运行时仍核验项目固定来源、哈希和清单。</p></div>
+              <div class="field"><span class="field-label">行情服务</span><p class="field-hint">由平台自动选择并校验真实行情；服务未就绪时，运行检查会显示具体缺口。</p></div>
+              <div class="field"><label for="config-symbols">交易标的（逗号分隔）</label><input id="config-symbols" class="input" value="600000.SH,000001.SZ" required><p class="field-hint">例如：600519.SH, 000001.SZ。</p></div>
+              <div class="field"><label for="config-trading-days">交易日（可选，逗号分隔）</label><input id="config-trading-days" class="input" placeholder="留空则由后端按已核验的交易所日历自动取得"><p class="field-hint">留空即可：后端从有来源的交易日历自动取得并缓存，并在回执中标明该日历是「来源核验」还是「手工声明」。手工填写仅用于固定特定窗口。</p></div>
+            </div>
+            <details class="advanced-config">
+              <summary>高级配置（默认由后端派生，通常无需修改）</summary>
+              <div class="field" style="margin-top:var(--space-3);"><label for="config-mode">配置方式</label><select id="config-mode" class="select"><option value="derived">由后端派生摘要（推荐）</option><option value="manual">手工填写全部字段（回退）</option></select><p class="field-hint">派生方式先调用 derive_account_configuration，用真实 policy / calendar 对象计算摘要，再把结果交给 configure_account 保存；手工方式直接提交下方全部字段，摘要需自行填写。</p></div>
+              <div class="grid-2" style="margin-top:var(--space-3);">
+                <div class="field"><label for="config-strategy-version">策略版本</label><input id="config-strategy-version" class="input" value="paper-default@1" required></div>
+                <div class="field"><label for="config-policy-id">策略 ID</label><input id="config-policy-id" class="input" value="PAPER_DEFAULT_POLICY" required></div>
+                <div class="field"><label for="config-policy-digest">策略绑定摘要</label><input id="config-policy-digest" class="input" placeholder="由后端派生" autocomplete="off"><p class="field-hint">派生方式下由后端按真实 policy 计算并回填；手工方式下需填写 64 位十六进制。</p></div>
+                <div class="field"><label for="config-calendar-id">日历 ID</label><input id="config-calendar-id" class="input" value="PAPER-DEFAULT-CALENDAR" required></div>
+                <div class="field"><label for="config-calendar-digest">日历绑定摘要</label><input id="config-calendar-digest" class="input" placeholder="由后端派生" autocomplete="off"><p class="field-hint">派生方式下由后端按真实日历与交易日计算并回填；手工方式下需填写 64 位十六进制。</p></div>
+                <div class="field"><label for="config-schedule-id">调度 ID</label><input id="config-schedule-id" class="input" value="PAPER-DEFAULT-SCHEDULE" required></div>
+                <div class="field"><label for="config-schedule-version">调度版本</label><input id="config-schedule-version" class="input" type="number" min="1" value="1" required></div>
+                <div class="field"><label for="config-run-times">运行时刻（HH:MM:SS）</label><input id="config-run-times" class="input" placeholder="页面按当前时间生成" required></div>
+                <div class="field"><label for="config-window-start">窗口开始</label><input id="config-window-start" class="input" value="09:30:00" required></div>
+                <div class="field"><label for="config-window-end">窗口结束</label><input id="config-window-end" class="input" value="15:00:00" required></div>
+                <div class="field"><label for="config-freeze-time">冻结时刻</label><input id="config-freeze-time" class="input" value="15:00:00" required></div>
+                <div class="field"><label for="config-model-grant-id">模型授权</label><input id="config-model-grant-id" class="input" value="local-qwen3-4b" required></div>
+                <div class="field"><label for="config-model-grant-version">模型授权版本</label><input id="config-model-grant-version" class="input" type="number" min="1" value="1" required></div>
+                <div class="field"><label for="config-model-account-id">模型账户</label><input id="config-model-account-id" class="input" value="paper-local" required></div>
+                <div class="field"><label for="config-model-name">模型名</label><input id="config-model-name" class="input" value="aqn-qwen3-4b-pinned-candidate" required></div>
+                <div class="field"><label for="config-model-provider-id">模型 Provider</label>
+                  <select id="config-model-provider-id" class="select" required>
+                    <option value="USER_CONFIGURED_OPENAI_COMPATIBLE">用户配置的 OpenAI 兼容接口（MiMo / 设置页 Base URL 与 API Key）</option>
+                    <option value="llama-cpp" selected>本地 llama.cpp（项目内置候选）</option>
+                    <option value="kekeshop_remote_test">远端测试供应商（显式测试环境）</option>
+                  </select>
+                  <p class="field-hint">设置页的 provider_type=openai-compatible 是协议标记，不是账户 Provider ID；MiMo 必须使用第一项。</p>
+                </div>
+                <div class="field"><label for="config-clock-binding-id">时钟绑定</label><input id="config-clock-binding-id" class="input" value="pending-trusted-clock" required></div>
+              </div>
+            </details>
+            <button id="save-account-config" class="btn btn-primary" type="submit" disabled>保存同账户配置</button>
+          </form>
+
+          <form id="account-assembly-form" class="stack-4" hidden style="margin-top:var(--space-4);border-top:1px solid var(--color-line);padding-top:var(--space-4);">
+            <h3 class="card-title">同账户装配</h3>
+            <p id="account-assembly-summary" class="field-hint">创建 jobs/session/scheduler，不重建账本。</p>
+            <button id="assemble-account" class="btn btn-primary" type="submit" disabled>装配运行文件</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">自动运行</span><h2 class="card-title">调度状态</h2>
+              <p class="card-subtitle">计划、进程、下一研究和任务结果分别显示；“已接受”代表模型意图已通过后端接受，随后会尝试用观测行情完成 Paper 模拟成交。</p></div>
+          </div>
+          <div id="scheduler-state" class="empty" aria-live="polite">正在读取自动调度状态。</div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">控制</span><h2 class="card-title">运行控制</h2></div>
+            <div class="actions">
+              <button data-control="pause" class="btn" type="button" disabled>暂停新增</button>
+              <button data-control="stop" class="btn btn-danger" type="button" disabled>停止并处理可撤订单</button>
+              <button data-control="resume" class="btn" type="button" disabled>恢复新增</button>
+              <button id="open-paper" class="btn btn-primary" type="button" disabled>打开同账户 Paper 宿主</button>
+              <button id="bind-policy" class="btn" type="button" disabled>绑定执行政策</button>
+              <button id="start-paper" class="btn btn-primary" type="button" disabled>一键启动自动模拟盘</button>
+            </div>
+          </div>
+          <p id="paper-runtime-action-summary" class="field-hint" aria-live="polite">完成同账户装配后，先打开 Paper 宿主，再绑定执行政策并恢复新增；之后调度自动研究并自动处理 BUY/SELL。</p>
+          <p class="field-hint">停止不会假装撤销已冻结订单。暂停轨迹显示与暂停交易分别处理。</p>
+        </section>
+
+        <section class="card">
+          <div class="card-header"><div><span class="eyebrow">账本</span><h2 class="card-title">订单与持仓</h2></div></div>
+          <div id="ledger-summary" class="field-hint" aria-live="polite"></div>
+          <div id="orders" class="empty">当前没有可显示的订单。</div>
+          <details style="margin-top:var(--space-3);"><summary>查看账本明细 JSON</summary><pre id="ledger-state">当前没有接入可操作的账本。</pre></details>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">辅助入口</span><h2 class="card-title">手动下单</h2>
+              <p class="card-subtitle">不替代自动主链。与自动流程共用核心检查。</p></div>
+          </div>
+          <p id="simulation-help" class="field-hint">当前阶段不提供辅助下单。</p>
+          <form id="manual-order-form" class="grid-2" hidden>
+            <div class="field"><label for="manual-symbol">标的代码</label><input id="manual-symbol" class="input" placeholder="600000.SH" autocomplete="off"></div>
+            <div class="field"><label for="manual-side">方向</label><select id="manual-side" class="select"><option>BUY</option><option>SELL</option></select></div>
+            <div class="field"><label for="manual-quantity">数量</label><input id="manual-quantity" class="input" type="number" min="1" step="1" value="100"></div>
+            <div class="field"><label for="manual-limit">限价（选填）</label><input id="manual-limit" class="input" inputmode="decimal" placeholder="留空由后台自动取价" autocomplete="off"></div>
+            <button class="btn btn-primary" type="submit" disabled>提交辅助订单</button>
+          </form>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="global-notice" class="notice" role="status" aria-live="polite"><div class="notice-title"></div><div class="notice-body"></div></div>
+  <script src="/assets/account-context.js" defer></script>
+  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/pages/simulation.js"></script>
+</body>
+</html>

@@ -1,0 +1,207 @@
+{
+  "package_id": "AQN-W1-PHASE-OWNER-20261010-V6",
+  "role_key": "data",
+  "interface_status": "FROZEN_FOR_CONTROLLER_REVIEW_NOT_ACCEPTED",
+  "production_catalog": "The immutable _AUDITED_PHASE_SOURCE_CATALOG remains EMPTY. The new pair-aware owner callback is required for any future admitted owner; no production source entry is added. Empty or unadmitted catalog returns NOT_READY before reader, clock, artifact or network I/O.",
+  "public_api": [
+    {
+      "method": "PhaseEvidenceProviderRegistry.issue_phase_counter_chain",
+      "signature": "issue_phase_counter_chain(provider_contract_id: str, request: PhaseEvidenceRequest) -> PhaseCounterChainResolution",
+      "scope": "Only FIXED_PRICE_MATCH with required_volume_scope FIXED_SESSION_CUMULATIVE_TOTAL_SHARE.",
+      "success_resolution": {
+        "status": "QUALIFIED",
+        "request_digest": "exact current request digest",
+        "counter_chain_digest": "registry-derived validated chain digest",
+        "capability": "exact registry-issued QualifiedPhaseCounterChainCapability; its projection includes the atomic snapshot receipt digest, generation_scope=CURRENT_AND_PREDECESSOR_PAIR, evidence_class=SOURCE|CONTROLLED and qualification=QUALIFIED|CONTROLLED",
+        "code": "SOURCE_QUALIFIED or CONTROLLED_QUALIFIED"
+      },
+      "non_success_resolution": {
+        "status": "NOT_READY | UNKNOWN | PARTIAL | ERROR",
+        "request_digest": "exact current request digest",
+        "counter_chain_digest": null,
+        "capability": null,
+        "code": "stable uppercase reason"
+      }
+    },
+    {
+      "method": "PhaseEvidenceProviderRegistry.revalidate_phase_counter_chain",
+      "signature": "revalidate_phase_counter_chain(capability: QualifiedPhaseCounterChainCapability, exact_request: PhaseEvidenceRequest) -> QualifiedPhaseCounterChainCapability",
+      "success": "Returns the same capability only while the original issuer, exact request, current and predecessor records, pair-wide monotonic source/rights/revocation generations, and owner validity interval still match. It obtains a fresh bounded ClockReading from the exact original owner and verifies it through the same acquisition authority; current.upper must be strictly earlier than valid_until. Expiry, loss of trusted time, owner revalidation exception, or any post-issue source/rights/revocation generation change permanently revokes this exact capability in the current registry. No provider data reader, artifact reader or network I/O.",
+      "failure": "Raises PhaseEvidenceError with a stable code and records irreversible local denial for the exact capability when owner revalidation cannot prove the issued pair current; it never upgrades a copied DTO or capability."
+    },
+    {
+      "method": "PhaseEvidenceProviderRegistry.revoke_phase_counter_chain",
+      "signature": "revoke_phase_counter_chain(capability: QualifiedPhaseCounterChainCapability) -> None",
+      "success": "After exact original-registry and issued-capability identity checks, records irreversible local denial immediately. Revocation does not depend on owner revalidation, clock availability, source readers, or network.",
+      "failure": "Raises PhaseEvidenceError for a wrong type, registry, or non-current capability."
+    },
+    {
+      "method": "PhaseEvidenceProviderRegistry.observe_phase_counter_chain",
+      "signature": "observe_phase_counter_chain(capability: QualifiedPhaseCounterChainCapability, exact_request: PhaseEvidenceRequest) -> PhaseCounterChainObservation",
+      "success": "First checks trusted current time and invokes the exact owner pair revalidator with the registry-held current evidence, predecessor request, predecessor baseline, and pair-wide generation snapshot; only then returns values derived from that exact issued pair.",
+      "I/O": "Original owner trusted-clock callback plus local pair-generation revalidation; no provider data reader, artifact reader, or network request.",
+      "consumer_rule": "The observation is data projection, not standalone authority. Keep the capability and revalidate it at the existing final acceptance gate."
+    }
+  ],
+  "resolution_shape": {
+    "dataclass": "PhaseCounterChainResolution",
+    "fields": [
+      "status",
+      "request_digest",
+      "counter_chain_digest",
+      "capability",
+      "code"
+    ],
+    "serialization": "as_dict() exposes exactly these fields; capability is its safe public projection."
+  },
+  "observation_shape": {
+    "dataclass": "PhaseCounterChainObservation",
+    "constructor": "Private; frozen immutable result issued only by the exact original registry.",
+    "fields": [
+      "schema_id",
+      "evidence_class",
+      "provider_contract_id",
+      "request_digest",
+      "previous_request_digest",
+      "evidence_digest",
+      "baseline_digest",
+      "counter_chain_digest",
+      "atomic_snapshot_receipt_digest",
+      "source_archive_schema_id",
+      "source_archive_sequence",
+      "source_archive_digest",
+      "source_archive_pair_digest",
+      "rights_receipt_digest",
+      "coverage_digest",
+      "generation_scope",
+      "source_generation",
+      "rights_generation",
+      "revocation_generation",
+      "exchange",
+      "instrument_id",
+      "target_date",
+      "phase_id",
+      "session_id",
+      "previous_source_record_id",
+      "previous_source_revision_id",
+      "previous_raw_payload_sha256",
+      "previous_source_as_of",
+      "previous_publisher_available_at",
+      "previous_acquired_at",
+      "previous_available_at",
+      "current_source_record_id",
+      "current_source_revision_id",
+      "current_source_revision_parent_sha256",
+      "current_raw_payload_sha256",
+      "current_source_as_of",
+      "current_publisher_available_at",
+      "current_acquired_at",
+      "current_available_at",
+      "knowledge_cutoff",
+      "event_at",
+      "physical_identity",
+      "physical_interval_start",
+      "physical_interval_end",
+      "previous_cumulative_shares",
+      "current_cumulative_shares",
+      "increment_shares"
+    ],
+    "serialization": "as_dict() exposes the fields above; it omits registry identity and the private capability pointer."
+  },
+  "owner_read_contract": {
+    "type": "PhaseCounterChainOwnerRead",
+    "input": "Exact current PhaseEvidenceRequest.",
+    "status_rule": "Only PRESENT is eligible for qualification. NOT_READY, UNKNOWN, PARTIAL and ERROR produce a non-qualified resolution with no capability or digest.",
+    "bindings": [
+      "exact current request digest",
+      "current CanonicalPhaseEvidence and its RAW evidence digest",
+      "exact previous PhaseEvidenceRequest and CanonicalPhaseCounterBaseline",
+      "same provider contract, issuer, exchange, instrument/board, target date, phase, session, order/event model, order, policy, accepted time, opportunity end, query-window start and cumulative share volume scope",
+      "strictly increasing cumulative RAW share counter and matching predecessor IDs, revision, raw digest, as-of, publisher availability and acquisition",
+      "adjacent physical interval with interval start equal to predecessor source_as_of",
+      "rights receipt, complete coverage digest, source/rights/revocation generations",
+      "current and predecessor availability no later than request knowledge cutoff",
+      "current acquisition timestamp within the exact owner validity interval"
+    ],
+    "qualification_rule": "validate_phase_counter_chain_owner_read remains a pure consistency validator and always returns CanonicalPhaseCounterChainLink with qualification UNQUALIFIED. Caller DTOs and hashes never grant authority. The owner-read generation tuple is explicitly pair-wide and never refers to the current record alone.",
+    "generation_scope": "CURRENT_AND_PREDECESSOR_PAIR",
+    "generation_scope_semantics": {
+      "source_generation": "One owner-controlled monotonic generation covers both current evidence and the exact predecessor source record/revision/availability. Advance it on any change to either record, revision, raw payload binding, source binding, availability, or acquisition evidence.",
+      "rights_generation": "One owner-controlled monotonic generation covers use rights for both current and predecessor records. Advance it when rights for either record/source change.",
+      "revocation_generation": "One owner-controlled monotonic generation covers revocation affecting either record, the provider, or the rights used by this pair. Advance it on any such revocation change.",
+      "pair_revalidation": "The owner revalidator receives the exact current evidence plus exact predecessor request and baseline together with the issued generation snapshot. It must read the owner’s current pair state and return owner state with the same pair generations only when every binding remains unchanged; a changed pair must advance the corresponding generation and cause issuer rejection."
+    },
+    "revalidation_callback": "revalidate_counter_chain(request, owner_read_pair, owner_state) -> current owner state for non-archived controlled readers; revalidate_counter_chain_snapshot(request, owner_read_pair, immutable_snapshot, owner_state) -> current owner state for persistent archive snapshots, including verification of the exact archive sequence/digest/pair and current rights, revocation, source generations and trusted clock.",
+    "atomic_snapshot_read": {
+      "operation": "read_atomic_phase_counter_chain_snapshot(request_digest) -> AtomicPhaseCounterChainSnapshot | PhaseCounterChainOwnerRead(non-PRESENT) | None",
+      "read_contract": "The registered original-owner path uses exactly one read-only operation for the current evidence, exact predecessor request/baseline, rights receipt, coverage, and pair-wide source/rights/revocation generations. A PRESENT result must include the atomic snapshot receipt. Typed UNKNOWN, PARTIAL, ERROR and NOT_READY outcomes remain distinct. The caller does not initialize or mutate any source archive or profile.",
+      "receipt_binding": "SHA-256 binds snapshot id, atomic read id, exact request digest, pair-wide generation scope/values, complete typed owner-read projection, and (when persistent) archive schema, sequence, archive digest and pair digest.",
+      "absence_or_error": "Absent snapshot is NOT_READY; typed UNKNOWN and PARTIAL remain UNKNOWN and PARTIAL; read exceptions and shape/request/generation/receipt mismatches are ERROR. A plain PRESENT owner DTO without the atomic snapshot wrapper is rejected. No partial pair is reused.",
+      "authority_boundary": "The receipt proves internal binding only. The source owner implementation, archive ownership, trusted clock, rights, revocation, revision history and production qualification remain independently unproven until the original authority admits and revalidates them. Missing archive-pointer revalidation remains fail-closed."
+    }
+  },
+  "capability_binding_fields": [
+    "provider_contract_id",
+    "evidence_class derived from the exact original registry",
+    "current request_digest",
+    "current evidence_digest",
+    "previous_request_digest",
+    "baseline_digest",
+    "counter_chain_digest",
+      "atomic_snapshot_receipt_digest",
+      "source_archive_schema_id",
+      "source_archive_sequence",
+      "source_archive_digest",
+      "source_archive_pair_digest",
+    "rights_receipt_digest",
+    "coverage_digest",
+    "generation_scope=CURRENT_AND_PREDECESSOR_PAIR",
+    "source_generation",
+    "rights_generation",
+    "revocation_generation",
+    "exact original registry identity",
+    "catalog-issued RegisteredPhaseSourceCapability"
+  ],
+  "failure_codes": {
+    "issue": {
+      "invalid_request_type": "PHASE_REQUEST_TYPE_INVALID",
+      "invalid_scope": "PHASE_COUNTER_CHAIN_SCOPE_INVALID",
+      "catalog_or_owner_absent": "PHASE_COUNTER_CHAIN_OWNER_NOT_IMPLEMENTED",
+      "invalid_owner_read": "PHASE_COUNTER_CHAIN_OWNER_READ_INVALID",
+      "owner_rights_or_coverage_unavailable": "PHASE_COUNTER_CHAIN_OWNER_NOT_READY",
+      "owner_generation_changed": "PHASE_COUNTER_CHAIN_OWNER_GENERATION_CHANGED",
+      "owner_read_status": {
+        "UNKNOWN": "PHASE_COUNTER_CHAIN_OWNER_READ_UNKNOWN",
+        "PARTIAL": "PHASE_COUNTER_CHAIN_OWNER_READ_PARTIAL",
+        "ERROR": "PHASE_COUNTER_CHAIN_OWNER_READ_ERROR"
+      },
+      "owner_pair_revalidator_absent": "PHASE_COUNTER_CHAIN_OWNER_REVALIDATION_NOT_IMPLEMENTED"
+    },
+    "revalidate_or_observe": {
+      "invalid_capability_type": "PHASE_COUNTER_CHAIN_CAPABILITY_NOT_QUALIFIED",
+      "wrong_registry": "PHASE_COUNTER_CHAIN_REGISTRY_MISMATCH",
+      "wrong_request": "PHASE_COUNTER_CHAIN_REQUEST_MISMATCH",
+      "revoked_or_not_current": "PHASE_COUNTER_CHAIN_CAPABILITY_NOT_CURRENT",
+      "owner_generation_changed": "PHASE_COUNTER_CHAIN_OWNER_GENERATION_CHANGED",
+      "expired_or_untrusted_owner_clock": "PHASE_COUNTER_CHAIN_OWNER_GENERATION_CHANGED"
+    },
+    "revoke": {
+      "invalid_capability_type": "PHASE_COUNTER_CHAIN_CAPABILITY_NOT_QUALIFIED",
+      "wrong_registry": "PHASE_COUNTER_CHAIN_REGISTRY_MISMATCH",
+      "not_current": "PHASE_COUNTER_CHAIN_CAPABILITY_NOT_CURRENT",
+      "owner_failure": "No owner failure can prevent immediate local denial after exact issuer identity checks."
+    }
+  },
+  "consumer_boundary": "Consumers use the resolution capability plus the observation values. A CanonicalPhaseCounterChainLink, raw owner DTO, hash, status string or serialized capability is never qualification. Issuance requires the exact registered owner's one-call atomic snapshot source and never falls back to the legacy row-pair callback. Generation scope is pair-wide. Owner read failures and post-issue rights/revocation changes permanently deny the exact current-registry capability; the atomic snapshot receipt is still not authority or source qualification.",
+  "commit_fence_contract": {
+    "registry_context": "PhaseEvidenceProviderRegistry.phase_counter_chain_commit_context(capability, exact_request)",
+    "signature": "phase_counter_chain_commit_context(capability: QualifiedPhaseCounterChainCapability, exact_request: PhaseEvidenceRequest) -> context yielding PhaseCounterChainCommitFence",
+    "validation": "The yielded fence exposes validate_before_commit(); it verifies the exact issued capability, exact request, original owner, owner source/rights/revocation generations and validity snapshot, and registry revocation record.",
+    "owner_callback": "counter_chain_commit_fence(capability, exact_request, owner_state, owner_read, immutable_snapshot) -> owner context manager yielding a local validate_before_commit() fence",
+    "owner_lock_order": ["original owner mutation fence", "registry revoke RLock"],
+    "inside_fence": "Hold both fences through SQLite commit or rollback. validate_before_commit() performs no source, clock, archive, reader, or network I/O. Owner source, rights, revocation, generation, and validity mutations must share the owner mutation lock.",
+    "revocation_order": "A revocation recorded before the commit fence is acquired fails closed. Cross-thread revocation waits for a fenced commit to commit or roll back, then linearizes afterward. Same-thread reentrant revocation is recorded by the registry RLock and the next validate_before_commit() rejects the fence.",
+    "missing_or_invalid_owner_fence": "PHASE_COUNTER_CHAIN_COMMIT_FENCE_NOT_CURRENT; no Ledger commit is permitted."
+  },
+  "interface_version": 6
+}

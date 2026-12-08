@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f4f6f2">
+  <title>AstraQuant · 选择体验模式</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/design-system/offline-workbench.css">
+  <script type="module" src="/js/offline-workbench.js"></script>
+</head>
+<body class="aqn-offline aqn-launch" data-offline-page="chooser">
+  <main class="aqn-launch-panel" aria-labelledby="launch-title">
+    <div class="aqn-brand">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 1c1.4 7 4 9.6 11 11-7 1.4-9.6 4-11 11C10.6 16 8 13.4 1 12 8 10.6 10.6 8 12 1Z"/></svg>
+      <span>AstraQuant</span>
+    </div>
+    <p class="aqn-eyebrow">模拟盘工作台</p>
+    <h1 id="launch-title">选择体验模式</h1>
+    <p class="aqn-launch-intro">先看一个离线示例，或进入使用已获授权数据的模拟盘。</p>
+    <div class="aqn-mode-options" aria-label="体验模式">
+      <a class="aqn-mode-card" href="?mode=offline" aria-labelledby="offline-option">
+        <span class="aqn-tag">无需设置</span>
+        <h2 id="offline-option">离线体验</h2>
+        <p>用合成行情查看账户、K 线和研究示例。不读取账户，也不连接数据或模型。</p>
+        <span class="aqn-mode-action">进入离线体验 <span aria-hidden="true">›</span></span>
+      </a>
+      <a class="aqn-mode-card" id="offline-enter-paper" href="?mode=paper" aria-labelledby="paper-option">
+        <span class="aqn-tag">使用授权数据</span>
+        <h2 id="paper-option">真实数据模拟盘</h2>
+        <p>查看或继续账户配置，检查就绪条件后再手动启动。资金与成交仍是模拟。</p>
+        <span class="aqn-mode-action">进入模拟盘 <span aria-hidden="true">›</span></span>
+      </a>
+    </div>
+    <p class="aqn-launch-foot">离线数据不会保存或带入模拟盘。选择模式不会启动或暂停交易计划。</p>
+  </main>
+</body>
+</html>

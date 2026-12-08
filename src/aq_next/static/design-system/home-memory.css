@@ -1,0 +1,11 @@
+.aqn-home-memory { min-inline-size: 0; overflow-wrap: anywhere; padding: var(--space-3, 12px); border: 1px solid var(--color-line); border-radius: var(--radius-md, 8px); background: var(--color-surface); color: var(--color-ink); }
+.aqn-home-memory summary { cursor: pointer; font-weight: 600; }
+.aqn-home-memory h3 { font-size: var(--text-md, 14px); margin-block: var(--space-3, 12px) var(--space-2, 8px); }
+.aqn-home-memory fieldset { min-inline-size: 0; border: 1px solid var(--color-line); margin-block: var(--space-2, 8px); }
+.aqn-home-memory legend { font-weight: 600; }
+.aqn-home-memory textarea, .aqn-home-memory select { display: block; box-sizing: border-box; max-inline-size: 100%; margin-block: var(--space-2, 8px); padding: var(--space-2, 8px); border: 1px solid var(--color-line-strong); border-radius: var(--radius-sm, 6px); background: var(--color-bg); color: inherit; }
+.aqn-home-memory textarea { inline-size: 100%; resize: vertical; }
+.aqn-home-memory small { display: block; color: var(--color-ink-secondary); }
+.aqn-home-memory .aqn-memory-actions, .aqn-home-memory .aqn-memory-options { display: flex; flex-wrap: wrap; gap: var(--space-2, 8px); margin-block: var(--space-2, 8px); }
+.aqn-home-memory button { max-inline-size: 100%; white-space: normal; }
+.aqn-home-memory :focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }

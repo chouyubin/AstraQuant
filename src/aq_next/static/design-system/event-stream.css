@@ -1,0 +1,171 @@
+/* Event stream panel (T09) — minimal additions only.
+   Reuses design-system tokens (tokens.css) and the shared component classes
+   (.card/.card-h/.deflist/.pill/.input/.btn/.empty); only the layout the
+   shared sheet does not cover lives here, mirroring risk.css. */
+
+.es-card .es-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-end;
+  margin: var(--space-3) 0;
+}
+
+.es-filters .es-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+
+.es-filters .input {
+  min-width: 110px;
+}
+
+.es-error {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-negative);
+  border-radius: var(--radius-md);
+  background: var(--color-negative-soft);
+  color: var(--color-negative);
+  font-size: var(--text-sm);
+}
+
+.es-new-wrap {
+  margin: var(--space-2) 0;
+}
+
+.es-new {
+  border-color: var(--color-info);
+  color: var(--color-info);
+}
+
+.es-loading {
+  padding: var(--space-3);
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+}
+
+.es-stream {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.es-round {
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.es-round-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-primary-soft);
+  border-bottom: 1px solid var(--color-line);
+  font-size: var(--text-sm);
+}
+
+.es-round-key {
+  font-weight: var(--font-semibold);
+}
+
+.es-round-day {
+  color: var(--color-muted);
+}
+
+.es-round-sum {
+  margin-left: auto;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+
+.es-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.es-item {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-line);
+  cursor: pointer;
+}
+
+.es-item:last-child {
+  border-bottom: none;
+}
+
+.es-item:hover,
+.es-item:focus-visible {
+  background: var(--color-info-soft);
+}
+
+.es-item-block {
+  border-left: 3px solid var(--color-negative);
+  background: var(--color-negative-soft);
+}
+
+.es-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.es-time {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.es-icon {
+  color: var(--color-muted);
+}
+
+.es-type {
+  font-weight: var(--font-semibold);
+}
+
+.es-symbol {
+  font-size: var(--text-sm);
+}
+
+.es-summary {
+  flex-basis: 100%;
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+}
+
+.es-item-block .es-summary {
+  color: inherit;
+}
+
+.es-resolution-note {
+  flex-basis: 100%;
+  margin-left: 1.5rem;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+
+.es-expand {
+  margin-top: var(--space-1);
+}
+
+.es-block-detail {
+  margin-top: var(--space-2);
+}
+
+.es-block-dl {
+  margin: 0;
+}
+
+.es-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0;
+}

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#faf7f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
+  <title>QuantVista · 交易终端</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+  <link rel="stylesheet" href="/design-system/single-page.css">
+  <link rel="stylesheet" href="/design-system/risk.css">
+  <link rel="stylesheet" href="/design-system/event-stream.css">
+</head>
+<body data-page="terminal">
+  <a href="#view-root" class="skip-link">跳转到主内容</a>
+
+  <header class="masthead">
+    <div class="mast-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">Q</span>
+        <div class="brand-text">QuantVista<small>严格 Paper 账户 · <span id="current-account-label" role="status">正在识别账户…</span></small></div>
+      </div>
+
+      <nav class="pillnav" id="nav" aria-label="主导航">
+        <a href="/app/?mode=paper#/home" data-nav="home" aria-current="page">工作台</a>
+        <a href="/app/?mode=paper#/ledger" data-nav="ledger">账本</a>
+        <a href="/history.html">历史</a>
+        <a href="/app/?mode=paper#/quick" data-nav="quick">设置</a>
+      </nav>
+
+      <div class="mast-tools">
+        <div id="runtime-status-panel" class="runtime-status-wrap" aria-label="自动运行实时状态">
+          <div class="runtime-status-loading" aria-live="polite">读取状态…</div>
+        </div>
+        <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+        <button id="refresh-workbench" class="btn btn-sm" type="button">刷新状态</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <div class="wrap">
+      <div class="stack" id="view-root" role="region" aria-live="polite" aria-busy="true">
+        <section class="card"><div class="empty" role="status">
+          <div class="empty-icon" aria-hidden="true">◍</div>
+          <p>正在读取本地工作台状态…</p>
+        </div></section>
+      </div>
+    </div>
+  </main>
+
+  <div id="global-notice" class="notice" role="status" aria-live="polite">
+    <div class="notice-title"></div>
+    <div class="notice-body"></div>
+  </div>
+
+  <script src="/assets/account-context.js" defer></script>
+  <script type="module" src="/js/terminal.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astraquant-next"
+version = "0.1.0"
+description = "AstraQuant Next: TradingAgents research plus deterministic A-share paper/shadow simulation"
+requires-python = ">=3.11"
+dependencies = [
+  "tzdata>=2026.4",
+  "efinance==0.5.9",
+  "akshare==1.18.95",
+  "openpyxl==3.1.5",
+  "pypdf==7.1.0",
+  "segno==1.6.6",
+]
+
+[project.optional-dependencies]
+market-data = [
+  "baostock==0.9.4",
+  "yfinance==1.4.1",
+]
+tradingagents = [
+  "langchain-core==0.3.81",
+  "langchain-openai==0.3.23",
+  "langgraph==0.4.8",
+  "langgraph-prebuilt==0.2.3",
+  "langgraph-checkpoint==4.2.0",
+  "langgraph-sdk==0.1.70",
+  "langgraph-checkpoint-sqlite==3.1.1",
+  "sqlite-vec==0.1.9",
+  "pandas>=2.3.0",
+  "yfinance==1.4.1",
+  "stockstats==0.6.5",
+]
+dev = ["pytest>=8.0", "hypothesis==6.168.3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

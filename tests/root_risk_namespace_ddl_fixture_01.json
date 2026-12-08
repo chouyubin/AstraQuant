@@ -1,0 +1,64 @@
+{
+  "evidence_type": "SOURCE_LITERAL_EXTRACTION",
+  "groups": {
+    "EventCurrent": [
+      "\nCREATE TABLE IF NOT EXISTS risk_events (\n  event_id      INTEGER PRIMARY KEY AUTOINCREMENT,\n  ts_utc        TEXT NOT NULL,\n  trading_day   TEXT NOT NULL,\n  type          TEXT NOT NULL,\n  severity      TEXT NOT NULL CHECK (severity IN ('INFO','WARN','BLOCK')),\n  round_key     TEXT,\n  task_key      TEXT,\n  symbol        TEXT,\n  payload_json  TEXT NOT NULL,\n  source        TEXT NOT NULL,\n  source_seq    INTEGER,\n  digest        TEXT,\n  created_at    TEXT NOT NULL\n)\n",
+      "CREATE UNIQUE INDEX IF NOT EXISTS ux_risk_events_source ON risk_events(source, source_seq) WHERE source_seq IS NOT NULL",
+      "CREATE INDEX IF NOT EXISTS ix_risk_events_round ON risk_events(round_key, event_id)",
+      "CREATE INDEX IF NOT EXISTS ix_risk_events_type ON risk_events(type, event_id)",
+      "ALTER TABLE risk_events ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE risk_events ADD COLUMN time_basis TEXT NOT NULL DEFAULT 'LEGACY_TIME_UNCLASSIFIED'",
+      "ALTER TABLE risk_events ADD COLUMN occurred_at TEXT",
+      "ALTER TABLE risk_events ADD COLUMN references_json TEXT NOT NULL DEFAULT '{}'",
+      "ALTER TABLE risk_events ADD COLUMN projection_hash TEXT",
+      "CREATE TABLE IF NOT EXISTS event_projection_cursors(source TEXT PRIMARY KEY,seq INTEGER NOT NULL,digest TEXT)",
+      "CREATE TABLE IF NOT EXISTS event_projection_meta(id INTEGER PRIMARY KEY CHECK(id=1),generation TEXT NOT NULL,last_id INTEGER NOT NULL)"
+    ],
+    "EventPreProjection": [
+      "\nCREATE TABLE IF NOT EXISTS risk_events (\n  event_id      INTEGER PRIMARY KEY AUTOINCREMENT,\n  ts_utc        TEXT NOT NULL,\n  trading_day   TEXT NOT NULL,\n  type          TEXT NOT NULL,\n  severity      TEXT NOT NULL CHECK (severity IN ('INFO','WARN','BLOCK')),\n  round_key     TEXT,\n  task_key      TEXT,\n  symbol        TEXT,\n  payload_json  TEXT NOT NULL,\n  source        TEXT NOT NULL,\n  source_seq    INTEGER,\n  digest        TEXT,\n  created_at    TEXT NOT NULL\n)\n",
+      "CREATE UNIQUE INDEX IF NOT EXISTS ux_risk_events_source ON risk_events(source, source_seq) WHERE source_seq IS NOT NULL",
+      "CREATE INDEX IF NOT EXISTS ix_risk_events_round ON risk_events(round_key, event_id)",
+      "CREATE INDEX IF NOT EXISTS ix_risk_events_type ON risk_events(type, event_id)"
+    ],
+    "NavCurrent": [
+      "\nCREATE TABLE IF NOT EXISTS daily_nav_snapshot (\n  trading_day   TEXT PRIMARY KEY,     -- YYYY-MM-DD，交易日历锚（D1）\n  nav           TEXT NOT NULL,        -- Decimal 字符串，元（CNY）\n  cash          TEXT NOT NULL,\n  market_value  TEXT NOT NULL,\n  status        TEXT NOT NULL CHECK (status IN ('INDICATIVE','INCOMPLETE','UNAVAILABLE')),\n  marks_digest  TEXT,\n  source        TEXT NOT NULL DEFAULT 'PORTFOLIO_VIEW',\n  created_at    TEXT NOT NULL\n)\n",
+      "\nCREATE TABLE IF NOT EXISTS nav_snapshot_recovery (\n  trading_day   TEXT PRIMARY KEY,     -- 缺口交易日（YYYY-MM-DD）\n  reason        TEXT NOT NULL,\n  created_at    TEXT NOT NULL\n)\n",
+      "\nCREATE TABLE IF NOT EXISTS high_water_mark (\n  account_key   TEXT PRIMARY KEY,\n  value         TEXT NOT NULL,        -- Decimal 字符串，元（CNY）\n  updated_at    TEXT NOT NULL\n)\n",
+      "ALTER TABLE daily_nav_snapshot ADD COLUMN observation TEXT"
+    ],
+    "NavPreObservation": [
+      "\nCREATE TABLE IF NOT EXISTS daily_nav_snapshot (\n  trading_day   TEXT PRIMARY KEY,     -- YYYY-MM-DD，交易日历锚（D1）\n  nav           TEXT NOT NULL,        -- Decimal 字符串，元（CNY）\n  cash          TEXT NOT NULL,\n  market_value  TEXT NOT NULL,\n  status        TEXT NOT NULL CHECK (status IN ('INDICATIVE','INCOMPLETE','UNAVAILABLE')),\n  marks_digest  TEXT,\n  source        TEXT NOT NULL DEFAULT 'PORTFOLIO_VIEW',\n  created_at    TEXT NOT NULL\n)\n",
+      "\nCREATE TABLE IF NOT EXISTS nav_snapshot_recovery (\n  trading_day   TEXT PRIMARY KEY,     -- 缺口交易日（YYYY-MM-DD）\n  reason        TEXT NOT NULL,\n  created_at    TEXT NOT NULL\n)\n",
+      "\nCREATE TABLE IF NOT EXISTS high_water_mark (\n  account_key   TEXT PRIMARY KEY,\n  value         TEXT NOT NULL,        -- Decimal 字符串，元（CNY）\n  updated_at    TEXT NOT NULL\n)\n"
+    ],
+    "Policy": [
+      "\nCREATE TABLE IF NOT EXISTS risk_policy_store (\n  account_id          TEXT PRIMARY KEY,\n  policy_json         TEXT NOT NULL,\n  risk_policy_version INTEGER NOT NULL,\n  updated_at          TEXT NOT NULL\n);\nCREATE TABLE IF NOT EXISTS risk_policy_audit (\n  audit_id     INTEGER PRIMARY KEY AUTOINCREMENT,\n  account_id   TEXT NOT NULL,\n  version      INTEGER NOT NULL,\n  actor        TEXT NOT NULL CHECK (actor IN ('USER_SESSION','SYSTEM_RECOVERY')),\n  patch_digest TEXT NOT NULL,\n  created_at   TEXT NOT NULL,\n  confirmation TEXT CHECK (confirmation IS NULL OR confirmation = 'USER_INTENT')\n);\nCREATE TRIGGER IF NOT EXISTS trg_risk_policy_audit_no_update\nBEFORE UPDATE ON risk_policy_audit\nBEGIN\n  SELECT RAISE(ABORT, 'RISK_POLICY_AUDIT_APPEND_ONLY');\nEND;\nCREATE TRIGGER IF NOT EXISTS trg_risk_policy_audit_no_delete\nBEFORE DELETE ON risk_policy_audit\nBEGIN\n  SELECT RAISE(ABORT, 'RISK_POLICY_AUDIT_APPEND_ONLY');\nEND;\n"
+    ],
+    "QuotaCurrent": [
+      "CREATE TABLE IF NOT EXISTS round_quota (  round_key           TEXT PRIMARY KEY,  trading_day         TEXT NOT NULL,  risk_policy_version INTEGER NOT NULL,  bought_qty          INTEGER NOT NULL DEFAULT 0,  sold_qty            INTEGER NOT NULL DEFAULT 0,  total_qty           INTEGER NOT NULL DEFAULT 0,  orders_used         INTEGER NOT NULL DEFAULT 0,  buy_amount          TEXT NOT NULL DEFAULT '0',  updated_at          TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS round_quota_reservation (  reservation_key TEXT PRIMARY KEY,  round_key       TEXT NOT NULL,  symbol          TEXT NOT NULL,  side            TEXT NOT NULL CHECK (side IN ('BUY','SELL')),  qty             INTEGER NOT NULL,  amount          TEXT NOT NULL DEFAULT '0',  state           TEXT NOT NULL CHECK (state IN ('ACTIVE','SETTLED','RELEASED','UNKNOWN')),  created_at      TEXT NOT NULL,  updated_at      TEXT NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS ix_quota_reservation_round ON round_quota_reservation(round_key, state)"
+    ],
+    "RiskLockCore": [
+      "\n                CREATE TABLE IF NOT EXISTS risk_lock (\n                  lock_id             TEXT PRIMARY KEY,   -- risk-lock- + sha256(rule+trading_day+指标快照摘要)[:32]\n                  rule                TEXT NOT NULL,      -- R1..R14\n                  mode                TEXT NOT NULL CHECK (mode IN ('RESEARCH_ONLY','REDUCE_ONLY')),\n                  metric_value        TEXT,               -- 触发时指标值（Decimal 字符串/JSON）\n                  threshold           TEXT,\n                  snapshot_ref        TEXT,               -- 行情/账户快照引用\n                  risk_policy_version INTEGER NOT NULL,\n                  trading_day         TEXT NOT NULL,\n                  triggered_at        TEXT NOT NULL,\n                  recovery            TEXT NOT NULL CHECK (recovery IN ('USER_ACKNOWLEDGE','NEXT_TRADING_DAY_RECHECK','EXPLICIT_RELEASE_RECHECK')),\n                  status              TEXT NOT NULL CHECK (status IN ('ACTIVE','RELEASED')),\n                  released_at         TEXT,\n                  release_evidence    TEXT\n                );\n                CREATE INDEX IF NOT EXISTS ix_risk_lock_status ON risk_lock(status, triggered_at);\n                CREATE TABLE IF NOT EXISTS risk_lock_trigger_seq (\n                  rule        TEXT NOT NULL,\n                  trading_day TEXT NOT NULL,\n                  last_seq    INTEGER NOT NULL,\n                  PRIMARY KEY (rule, trading_day)\n                );\n                CREATE TABLE IF NOT EXISTS risk_lock_events (\n                  seq INTEGER PRIMARY KEY AUTOINCREMENT,\n                  lock_id TEXT NOT NULL,\n                  phase TEXT NOT NULL CHECK(phase IN ('TRIGGER','RELEASE')),\n                  payload TEXT NOT NULL,\n                  digest TEXT NOT NULL,\n                  UNIQUE(lock_id,phase)\n                );\n                CREATE TRIGGER IF NOT EXISTS trg_risk_lock_events_no_update BEFORE UPDATE ON risk_lock_events\n                BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END;\n                CREATE TRIGGER IF NOT EXISTS trg_risk_lock_events_no_delete BEFORE DELETE ON risk_lock_events\n                BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END;\n                "
+    ],
+    "Safe15": [
+      "CREATE TABLE IF NOT EXISTS risk_lock_safety_contracts (lock_id TEXT PRIMARY KEY REFERENCES risk_lock(lock_id),payload TEXT NOT NULL,digest TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS risk_lock_safety_observations (lock_id TEXT NOT NULL REFERENCES risk_lock(lock_id),ordinal INTEGER NOT NULL,previous_digest TEXT,payload TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(lock_id,ordinal))",
+      "CREATE TRIGGER IF NOT EXISTS trg_risk_lock_safety_contracts_no_update BEFORE UPDATE ON risk_lock_safety_contracts BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END",
+      "CREATE TRIGGER IF NOT EXISTS trg_risk_lock_safety_contracts_no_delete BEFORE DELETE ON risk_lock_safety_contracts BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END",
+      "CREATE TRIGGER IF NOT EXISTS trg_risk_lock_safety_observations_no_update BEFORE UPDATE ON risk_lock_safety_observations BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END",
+      "CREATE TRIGGER IF NOT EXISTS trg_risk_lock_safety_observations_no_delete BEFORE DELETE ON risk_lock_safety_observations BEGIN SELECT RAISE(ABORT,'SOURCE_FACTS_APPEND_ONLY'); END"
+    ]
+  },
+  "schema": "AQN-ROOT-PINNED-RISK-PEER-DDL/1",
+  "source_inputs_sha256": {
+    "build/autonomous-paper-20261004-d0-d1/root-backup-owner-dispatch-independent-review-01/source-evidence/owner-schemas.json": "5e52742cf70d016380e28be105b643fcf5b718ac1c2baa05cceebb852a74fe0f",
+    "build/autonomous-paper-20261004-d0-d1/root-backup-owner-dispatch-independent-review-01/src/aq_next/execution/daily_nav_snapshot.py": "6e7091a2a4d6cae2c473ba84394f074483629b8c385c596a6fee6d584ceacac0",
+    "build/autonomous-paper-20261004-d0-d1/root-backup-owner-dispatch-independent-review-01/src/aq_next/execution/risk_event_stream.py": "92b01f3d5d66536a89aeadfdec490efd4a65f2dc4c52ccef78a0e154cfd09e98",
+    "build/autonomous-paper-20261004-d0-d1/root-backup-owner-dispatch-independent-review-01/src/aq_next/execution/risk_policy_store.py": "1763893f07452a1ba50a22b6f8f99e6eab0a1492da321e589484ac8766553cc7",
+    "build/autonomous-paper-20261004-d0-d1/root-backup-owner-dispatch-independent-review-01/src/aq_next/execution/round_quota_ledger.py": "e7fb56d7174e19fba28638edf2b2f1e088fbd363e930e51f46a2927507f0e36c"
+  },
+  "source_rows_or_constructors_run": false,
+  "tests_run": false
+}

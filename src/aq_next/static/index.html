@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#faf7f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
+  <title>QuantVista · 首页</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="index">
+  <a href="#main-content" class="skip-link">跳转到主内容</a>
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span><div>QuantVista<small>PAPER</small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单"><ul class="nav-list" id="main-nav"></ul></nav>
+      <div class="sidebar-bottom"><span class="safe-dot" aria-hidden="true"></span><div><b>安全模拟环境</b><small>Paper / Shadow · 无真实提交</small></div></div>
+    </aside>
+    <main id="main-content" class="main">
+      <header class="topbar">
+        <div><div class="crumb">QUANTVISTA <span>/</span> DASHBOARD</div><h1>首页</h1></div>
+        <div class="top-actions">
+          <button id="theme-toggle" class="btn btn-ghost icon-btn" aria-label="切换深色/亮色主题" type="button">◐</button>
+          <button id="refresh-workbench" class="btn" type="button">刷新状态</button>
+          <a href="/research.html" class="btn btn-primary">开始一次 AI 研究</a>
+          <a href="/simulation.html" class="btn">进入模拟交易</a>
+        </div>
+      </header>
+      <div class="stack-4">
+        <section class="card" aria-labelledby="overview-title">
+          <div class="card-header">
+            <div>
+              <span class="eyebrow">运行概览</span>
+              <h2 id="overview-title" class="card-title">系统状态</h2>
+              <p class="card-subtitle">实际进度、数据覆盖、等待原因与来源。NOT_READY 只限制相关业务操作。</p>
+            </div>
+            <span id="overview-badge" class="pill pill-warning"><span class="pill-dot" aria-hidden="true"></span>读取中</span>
+          </div>
+          <div class="grid-4">
+            <article class="card card-muted"><span class="eyebrow">用户模拟盘验收</span><strong id="overview-uat" style="display:block;font-size:var(--text-xl);margin-top:var(--space-2);">—</strong></article>
+            <article class="card card-muted"><span class="eyebrow">模型能力</span><strong id="overview-model" style="display:block;font-size:var(--text-xl);margin-top:var(--space-2);">—</strong></article>
+            <article class="card card-muted"><span class="eyebrow">可信数据</span><strong id="overview-data" style="display:block;font-size:var(--text-xl);margin-top:var(--space-2);">—</strong></article>
+            <article class="card card-muted"><span class="eyebrow">真实交易</span><strong style="display:block;font-size:var(--text-xl);margin-top:var(--space-2);color:var(--color-positive);">保持关闭</strong></article>
+          </div>
+          <p id="overview-detail" class="field-hint" style="margin-top:var(--space-3);">正在读取本地状态…</p>
+        </section>
+
+        <section class="card" id="gates-card" aria-labelledby="gates-title">
+          <div class="card-header">
+            <div><span class="eyebrow">就绪清单</span><h2 id="gates-title" class="card-title">进入用户模拟盘前仍需</h2></div>
+            <span id="gate-count" class="pill pill-neutral">—</span>
+          </div>
+          <ul id="gate-list" aria-live="polite"><li>等待后端返回就绪检查。</li></ul>
+        </section>
+
+        <section class="onboarding-banner" id="onboarding-banner" aria-labelledby="onboarding-title">
+          <div class="banner-icon" aria-hidden="true">🚀</div>
+          <div style="flex:1;">
+            <div class="banner-title" id="onboarding-title">欢迎来到 QuantVista 模拟交易实验室</div>
+            <div class="banner-body">安全模拟环境，不动用真实资金。空仓账户初始化后，可配置启动自动研究与模拟买卖；资源未就绪时界面会明确说明原因。</div>
+            <div class="banner-actions">
+              <a href="/simulation.html" class="btn btn-primary">账户与模拟运行</a>
+              <a href="/research.html" class="btn btn-primary">查看研究</a>
+              <a href="/data.html" class="btn">导入数据</a>
+            </div>
+          </div>
+          <button data-dismiss type="button" aria-label="关闭引导">×</button>
+        </section>
+
+        <section aria-labelledby="quick-start-title">
+          <div class="card-header" style="padding:0;margin-bottom:var(--space-3);">
+            <div><span class="eyebrow">快速开始</span><h2 id="quick-start-title" class="card-title">零基础，3 步上手</h2></div>
+          </div>
+          <div class="stepper" id="quick-stepper" role="list">
+            <div class="stepper-step active" role="listitem"><div class="stepper-label">初始化账户</div><div class="stepper-hint">空仓本金一次写入</div></div>
+            <div class="stepper-step" role="listitem"><div class="stepper-label">配置启动</div><div class="stepper-hint">策略/调度/模型绑定</div></div>
+            <div class="stepper-step" role="listitem"><div class="stepper-label">自动模拟</div><div class="stepper-hint">研究与 Paper 账本</div></div>
+          </div>
+          <div class="quick-start" style="margin-top:var(--space-4);">
+            <a class="quick-start-card" href="/data.html"><div class="q-icon" aria-hidden="true">📁</div><div class="q-title">数据与证据</div><div class="q-desc">导入不可变快照，查看来源、截止时间与完整性。</div></a>
+            <a class="quick-start-card" href="/research.html"><div class="q-icon" aria-hidden="true">🔬</div><div class="q-title">研究判断</div><div class="q-desc">进入多 Agent 聊天室，查看职责、本轮依据、反证与策略版本。</div></a>
+            <a class="quick-start-card" href="/simulation.html"><div class="q-icon" aria-hidden="true">📊</div><div class="q-title">模拟交易</div><div class="q-desc">账户初始化、配置装配、运行控制与订单账本。</div></a>
+            <a class="quick-start-card" href="/history.html"><div class="q-icon" aria-hidden="true">📚</div><div class="q-title">历史复盘</div><div class="q-desc">读取权威研究结果与订单事件，不混用账户版本。</div></a>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="portfolio-title">
+          <div class="card-header">
+            <div><span class="eyebrow">模拟账户</span><h2 id="portfolio-title" class="card-title">持仓概览</h2>
+              <p class="card-subtitle">仅显示后端权威账本。无法读取时不会填 0。</p></div>
+            <span id="portfolio-badge" class="pill pill-neutral">未读取</span>
+          </div>
+          <div class="grid-4" id="portfolio-grid">
+            <article class="card card-muted metric-card"><span class="metric-label">总资产</span><strong id="metric-cash" class="metric-value tabular-nums">未读取</strong><span id="metric-account" class="metric-change">现金：—</span></article>
+            <article class="card card-muted metric-card"><span class="metric-label">持仓数量</span><strong id="metric-lots" class="metric-value tabular-nums">未读取</strong><span class="metric-change">已知空仓才显示 0</span></article>
+            <article class="card card-muted metric-card"><span class="metric-label">总盈亏</span><strong id="metric-pnl" class="metric-value tabular-nums">未读取</strong><span id="metric-version" class="metric-change">已实现 / 未实现：—</span></article>
+            <article class="card card-muted metric-card"><span class="metric-label">账户来源</span><strong id="metric-origin" class="metric-value">未读取</strong><span class="metric-change">Paper only</span></article>
+          </div>
+        </section>
+
+        <section class="card market-terminal-card" aria-labelledby="market-terminal-title">
+          <div class="card-header">
+            <div>
+              <span class="eyebrow">交易驾驶舱</span>
+              <h2 id="market-terminal-title" class="card-title">行情、K 线与交易状态</h2>
+              <p class="card-subtitle">行情来自后端受限数据适配器；悬停可查看每根 K 线的 OHLCV。显示数据不等于可成交证据。</p>
+            </div>
+            <span id="market-data-status" class="market-data-status" data-state="loading">读取行情…</span>
+          </div>
+          <div class="market-terminal-toolbar">
+            <div class="market-symbol-control">
+              <label class="sr-only" for="market-symbol">证券代码</label>
+              <input id="market-symbol" class="input" value="600519.SH" placeholder="600519.SH" autocomplete="off" spellcheck="false">
+              <div class="theme-toggle" role="group" aria-label="K线周期">
+                <button type="button" data-market-interval="1d" aria-pressed="true">日线</button>
+                <button type="button" data-market-interval="1w" aria-pressed="false">周线</button>
+                <button type="button" data-market-interval="1mo" aria-pressed="false">月线</button>
+                <button type="button" data-market-interval="5m" aria-pressed="false">5 分钟</button>
+              </div>
+              <button id="load-market" class="btn btn-sm" type="button">刷新行情</button>
+            </div>
+            <span id="market-source" class="field-hint">来源待读取</span>
+          </div>
+          <div class="market-quote-grid" aria-live="polite">
+            <article class="market-quote"><span class="market-quote-label">最新价</span><strong id="quote-last" class="market-quote-value">—</strong></article>
+            <article class="market-quote"><span class="market-quote-label">涨跌 / 涨跌幅</span><strong id="quote-change" class="market-quote-value">—</strong></article>
+            <article class="market-quote"><span class="market-quote-label">区间最高</span><strong id="quote-high" class="market-quote-value">—</strong></article>
+            <article class="market-quote"><span class="market-quote-label">区间最低</span><strong id="quote-low" class="market-quote-value">—</strong></article>
+            <article class="market-quote"><span class="market-quote-label">区间成交量</span><strong id="quote-volume" class="market-quote-value">—</strong></article>
+            <article class="market-quote"><span class="market-quote-label">最后数据时间</span><strong id="quote-as-of" class="market-quote-value">—</strong></article>
+          </div>
+          <div class="market-terminal-grid">
+            <div class="market-chart-panel">
+              <div class="market-chart-wrap" id="market-chart-wrap">
+                <svg id="market-chart" role="img" aria-label="真实行情 K 线图" preserveAspectRatio="none"></svg>
+                <div id="market-chart-empty" class="chart-empty">正在读取后端行情…</div>
+                <div id="market-chart-tooltip" class="market-chart-tooltip" role="tooltip"></div>
+              </div>
+              <div class="market-chart-legend">
+                <span class="legend-up">■ 上涨</span><span class="legend-down">■ 下跌</span><span>成交量柱为对应 K 线成交量</span><span id="market-chart-count">—</span>
+              </div>
+            </div>
+            <aside class="market-order-ticket" aria-labelledby="quick-order-title">
+              <div>
+                <span class="eyebrow">Paper 快捷下单</span>
+                <h3 id="quick-order-title" class="card-title">买入 / 卖出</h3>
+              </div>
+              <div class="market-order-side" role="group" aria-label="交易方向">
+                <button type="button" data-market-side="BUY" aria-pressed="true">买入</button>
+                <button type="button" data-market-side="SELL" aria-pressed="false">卖出</button>
+              </div>
+              <div class="field"><label for="market-order-quantity">数量</label><input id="market-order-quantity" class="input" type="number" min="100" step="100" value="100"></div>
+              <div class="field"><label for="market-order-limit">限价（选填）</label><input id="market-order-limit" class="input" inputmode="decimal" placeholder="留空由后台自动取价" autocomplete="off"></div>
+              <button id="market-order-submit" class="btn btn-primary" type="button" disabled>提交 Paper 订单</button>
+              <p id="market-order-help" class="market-order-note">当前仅行情展示接口可用；Paper 运行未 READY 时不会提交任何订单。</p>
+            </aside>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="positions-detail-title">
+          <div class="card-header">
+            <div><span class="eyebrow">权威账本</span><h2 id="positions-detail-title" class="card-title">持仓与盈亏明细</h2></div>
+            <a class="btn btn-sm" href="/simulation.html">打开完整模拟交易</a>
+          </div>
+          <div class="portfolio-table-wrap">
+            <table class="portfolio-table"><caption class="sr-only">持仓与未实现盈亏</caption><thead><tr><th>标的</th><th>数量</th><th>成本</th><th>最新价</th><th>市值</th><th>未实现盈亏</th><th>盈亏率</th></tr></thead><tbody id="positions-table"><tr><td colspan="7">正在读取权威账本…</td></tr></tbody></table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="orders-detail-title">
+          <div class="card-header">
+            <div><span class="eyebrow">权威订单</span><h2 id="orders-detail-title" class="card-title">买卖订单与成交状态</h2></div>
+            <span class="field-hint">成交价、费用和状态均以账本记录为准</span>
+          </div>
+          <div class="orders-table-wrap">
+            <table class="orders-table"><caption class="sr-only">买卖订单与成交状态</caption><thead><tr><th>时间</th><th>订单</th><th>方向</th><th>标的</th><th>数量</th><th>限价</th><th>状态</th><th>成交价 / 费用</th></tr></thead><tbody id="orders-table"><tr><td colspan="8">正在读取权威订单…</td></tr></tbody></table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="latest-title">
+          <div class="card-header"><div><span class="eyebrow">最新活动</span><h3 id="latest-title" class="card-title">研究与订单</h3></div>
+            <a class="btn btn-sm" href="/history.html">打开历史</a></div>
+          <div id="latest-activity" class="empty" role="status"><div class="empty-icon" aria-hidden="true">✦</div><p>正在读取权威状态…</p></div>
+        </section>
+
+        <section class="card" id="notification-center" aria-labelledby="notification-center-title">
+          <div class="card-header">
+            <div>
+              <span class="eyebrow">应用内提醒</span>
+              <h2 id="notification-center-title" class="card-title">通知中心</h2>
+              <p class="card-subtitle">风险、故障和待批准事项单独突出；普通交易摘要按账户配置周期。更早历史按同一游标继续查询，热窗统计不代表全历史。此列表不代表 Windows 系统通知已送达。</p>
+            </div>
+            <span id="notifications-status" class="pill pill-neutral" role="status" aria-live="polite">等待账户</span>
+          </div>
+          <div class="card-header" style="padding-top:0;">
+            <span id="notifications-count" class="field-hint">尚未读取通知</span>
+            <div class="card-header" style="padding:0;">
+              <button id="notifications-mark-page-read" class="btn btn-sm" type="button" disabled>本页未读全部标为已读</button>
+              <button id="notifications-refresh" class="btn btn-sm" type="button" disabled>刷新通知</button>
+            </div>
+          </div>
+          <section class="card card-muted" aria-labelledby="notifications-health-title">
+            <div class="card-header" style="padding:0;">
+              <div>
+                <h3 id="notifications-health-title" class="card-title">来源健康与历史边界</h3>
+                <p class="card-subtitle">只读宿主状态；不会启动研究、审批或恢复动作。</p>
+              </div>
+              <span id="notifications-health-status" class="pill pill-neutral" role="status" aria-live="polite">宿主状态未读取</span>
+            </div>
+            <p id="notifications-history-summary" class="field-hint" role="status" aria-live="polite">热窗、归档数量和历史缺口尚未读取；未知值不会显示为 0。</p>
+            <div id="notifications-source-list" class="stack-2" aria-live="polite"></div>
+          </section>
+          <div id="notifications-new-items" class="card card-muted" role="status" aria-live="polite" hidden>
+            <div class="card-header" style="padding:0;margin:0;">
+              <span id="notifications-new-items-text">发现新通知。</span>
+              <button id="notifications-view-latest" class="btn btn-sm" type="button" disabled>查看最新通知</button>
+            </div>
+          </div>
+          <div id="notifications-list" class="stack-2" aria-live="polite">
+            <p class="empty">选择账户后读取该账户通知。</p>
+          </div>
+          <nav class="card-header" aria-label="通知分页" style="padding-bottom:0;">
+            <button id="notifications-prev" class="btn btn-sm" type="button" disabled>上一页</button>
+            <span id="notifications-page" class="field-hint">—</span>
+            <button id="notifications-next" class="btn btn-sm" type="button" disabled>更早通知</button>
+          </nav>
+          <details class="advanced-config" style="margin-top:var(--space-4);">
+            <summary>普通交易摘要设置</summary>
+            <form id="notifications-config-form" class="stack-2" style="margin-top:var(--space-3);">
+              <label class="field" for="notifications-summary-interval">
+                <span>汇总周期（分钟）</span>
+                <input id="notifications-summary-interval" class="input" type="number" min="1" max="1440" step="1" inputmode="numeric" required disabled>
+              </label>
+              <p id="notifications-config-status" class="field-hint" role="status" aria-live="polite">正在读取后端配置；不会使用本地默认值。</p>
+              <button id="notifications-config-save" class="btn btn-sm" type="submit" disabled>保存汇总周期</button>
+            </form>
+          </details>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="global-notice" class="notice" role="status" aria-live="polite"><div class="notice-title"></div><div class="notice-body"></div></div>
+  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/notifications.js"></script>
+  <script type="module" src="/js/pages/home.js"></script>
+</body>
+</html>

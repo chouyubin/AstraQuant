@@ -1,0 +1,94 @@
+/* Engineering diagnostics use the same product shell and design tokens. */
+.engineering-workbench .engineering-nav {
+  margin-block-end: var(--space-4);
+  gap: var(--space-3);
+}
+.engineering-workbench :is(main > section, .research-result, .validation-banner) {
+  min-inline-size: 0;
+  padding: var(--space-5);
+  margin-block-end: var(--space-4);
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-lg);
+}
+.engineering-workbench :is(.section-title, .actions) {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.engineering-workbench .section-title {
+  justify-content: space-between;
+  margin-block-end: var(--space-3);
+}
+.engineering-workbench :is(.hint, .section-title span, footer) {
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+}
+.engineering-workbench :is(.metrics, .scheduler-summary, .ledger-summary) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: var(--space-3);
+}
+.engineering-workbench :is(article, .scheduler-receipt, .gate-panel) {
+  min-inline-size: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-elevated);
+  overflow-wrap: anywhere;
+}
+.engineering-workbench article strong { display: block; font-size: var(--text-lg); }
+.engineering-workbench :is(.gate-panel, .scheduler-task) { margin-block: var(--space-3); }
+.engineering-workbench :is(.tag, .unknown) { color: var(--color-warning); }
+.engineering-workbench form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+}
+.engineering-workbench form > :is(label, fieldset) {
+  flex: 1 1 13rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.engineering-workbench label { display: grid; gap: var(--space-1); }
+.engineering-workbench label > :is(input, select):not([type="checkbox"]) { width: 100%; }
+.engineering-workbench :is(input, select):not([type="checkbox"]) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+.engineering-workbench button:not(.btn, [data-nav], .pillnav button) {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-primary);
+  cursor: pointer;
+}
+.engineering-workbench button:not(.btn):disabled { opacity: .55; cursor: not-allowed; }
+.engineering-workbench .symbols { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.engineering-workbench .symbols label { display: flex; align-items: center; }
+.engineering-workbench :is(.results, .scheduler-receipts) { display: grid; gap: var(--space-2); }
+.engineering-workbench :is(pre, .detail-list, .snapshot, .intent) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.engineering-workbench .orders { overflow: auto; }
+.engineering-workbench .order {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(6.5rem, 1fr));
+  gap: var(--space-2);
+  min-inline-size: max-content;
+  margin-block: var(--space-2);
+}
+.engineering-workbench .order-cell { display: grid; min-inline-size: 0; }
+.engineering-workbench #notice {
+  display: none;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-primary-soft);
+  white-space: pre-wrap;
+}

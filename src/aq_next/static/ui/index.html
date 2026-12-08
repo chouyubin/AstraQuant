@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QuantVista · 首页</title>
+  <link rel="stylesheet" href="/design-system/tokens.css">
+  <link rel="stylesheet" href="/design-system/light.css">
+  <link rel="stylesheet" href="/design-system/dark.css">
+  <link rel="stylesheet" href="/design-system/base.css">
+  <link rel="stylesheet" href="/design-system/components.css">
+</head>
+<body data-page="home">
+  <div class="shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand"><span class="brand-mark">Q</span><div>星利兴科技 · QuantVista<small>PAPER</small></div></div>
+      <p class="product-note">AI 投研与模拟交易</p>
+      <nav aria-label="主菜单">
+        <a href="/ui/">首页</a>
+        <a href="/ui/data.html">数据</a>
+        <a href="/ui/research.html">研究</a>
+        <a href="/ui/simulation.html">模拟</a>
+        <a href="/ui/history.html">历史</a>
+        <a href="/ui/settings.html">设置</a>
+        <a href="/">工作台</a>
+      </nav>
+      <div class="sidebar-bottom"><b>安全模拟环境</b><small>Paper · Broker/Live 锁定</small></div>
+    </aside>
+    <main id="main-content" class="main stack-4">
+      <header class="topbar"><div><small>QUANTVISTA</small><h1>首页</h1></div><button class="btn btn-sm" type="button" id="refresh">刷新状态</button></header>
+      <section class="card">
+        <p id="stage" aria-live="polite">正在读取后端状态…</p>
+        <p id="gaps" class="field-hint"></p>
+        <p id="account" class="field-hint"></p>
+        <p class="field-hint">本页只显示权威后端状态；未就绪时不会伪造行情、持仓或研究。</p>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import test from 'node:test';
+import { getState, sandboxUiState, withSandboxApi } from './sandbox_ui_test_harness.mjs';
+
+const homeChangeListeners = [];
+globalThis.window ??= { location: { href: 'http://127.0.0.1/app/?mode=paper', search: '?mode=paper', hash: '#/home' }, addEventListener: () => {} };
+globalThis.document ??= {
+  getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  addEventListener: (event, handler) => { if (event === 'change') homeChangeListeners.push(handler); },
+};
+globalThis.crypto ??= webcrypto;
+
+const {
+  homeConversationActions, renderHomeConversationPanel, getCurrentSandboxChatModel, __resetHomeRuntimeForTest,
+  renderHome, selectHomeSymbol, selectHomeInterval,
+} = await import('../src/aq_next/static/js/views/home.js');
+
+test('sandbox restores the exact saved model on cold open and falls back if it is unavailable', async () => {
+  const model = 'same-name';
+  const state = sandboxUiState({ multi_agent: {
+    default_chat_model: { service_id: 'named', model },
+  } });
+  const models = [{ service_id: 'default', model }, { service_id: 'named', model, remote: true, connection_id: 'remote-connection' }];
+  __resetHomeRuntimeForTest();
+  try {
+    await withSandboxApi(state, () => ({ models }), async writes => {
+      await homeConversationActions['load-personal-models'](null);
+      assert.match(renderHomeConversationPanel(getState()), /<option value="\[&quot;named&quot;,&quot;same-name&quot;\]" selected>✓ /);
+      const route = getCurrentSandboxChatModel();
+      assert.equal(route.serviceId, 'named');
+      assert.equal(route.model, model);
+      assert.equal(route.allowRemote, undefined);
+      assert.deepEqual(writes.map(row => row.path), ['/api/workbench/home_personal_chat_options']);
+
+      __resetHomeRuntimeForTest();
+      models.pop();
+      await homeConversationActions['load-personal-models'](null);
+      assert.equal(getCurrentSandboxChatModel().serviceId, 'default');
+      assert.doesNotMatch(renderHomeConversationPanel(getState()), /<option value="\[&quot;named&quot;/);
+    });
+  } finally {
+    __resetHomeRuntimeForTest();
+  }
+});
+
+test('sandbox model save coalesces changes, waits for the previous write, and preserves conversation on failure', async () => {
+  const configPath = '/api/workbench/local_sandbox_team_config';
+  const models = ['first', 'second', 'third'].map(model => ({ service_id: 'default', model }));
+  const state = sandboxUiState();
+  const change = (model) => {
+    for (const handler of homeChangeListeners) handler({
+      target: { value: model ? JSON.stringify(['default', model]) : '', matches: selector => selector === '[data-home-personal-model]', closest: () => null },
+    });
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const debounce = () => new Promise(resolve => setTimeout(resolve, 230));
+  let release;
+  const firstWrite = new Promise(resolve => { release = resolve; });
+  __resetHomeRuntimeForTest();
+  try {
+    await withSandboxApi(state, async (path, body) => {
+      if (path !== configPath) return { models };
+      if (body.default_chat_model?.model === 'second') await firstWrite;
+      if (body.default_chat_model?.model === 'third') return { status: 'ERROR' };
+      state.local_sandbox.multi_agent.default_chat_model = body.default_chat_model;
+      return { status: 'SAVED', model_notice: '请在微信联动中显式保存云端授权。' };
+    }, async writes => {
+      const configs = () => writes.filter(row => row.path === configPath).map(row => row.body.default_chat_model?.model ?? null);
+      await homeConversationActions['load-personal-models'](null);
+      change('first');
+      await settle();
+      change('second');
+      await settle();
+      change('second');
+      await debounce();
+      assert.deepEqual(configs(), ['second']);
+      change('third');
+      await debounce();
+      assert.deepEqual(configs(), ['second']);
+      assert.equal(getCurrentSandboxChatModel().model, 'third');
+      release();
+      await settle();
+      assert.deepEqual(configs(), ['second', 'third']);
+      assert.match(renderHomeConversationPanel(getState()), /模型选择未保存，当前对话可继续/);
+      assert.equal(getCurrentSandboxChatModel().model, 'third');
+      change('');
+      await debounce();
+      assert.deepEqual(configs(), ['second', 'third', null]);
+      assert.match(renderHomeConversationPanel(getState()), /请在微信联动中显式保存云端授权/);
+      assert.equal(state.local_sandbox.multi_agent.default_chat_model, null);
+    });
+  } finally {
+    release();
+    __resetHomeRuntimeForTest();
+  }
+});
+
+test('sandbox Home unlocks 1m minute chart and renders Ping An priority daily + minute realtime strip', async () => {
+  const state = sandboxUiState({
+    multi_agent: { watchlist_items: [{ symbol: '600519.SH', name: '贵州茅台', auto_trade_enabled: false }] },
+  });
+  state.broker_enabled = false;
+  state.live_enabled = false;
+  state.validation = null;
+  state.application = { mode: 'PAPER', status: 'NOT_READY', broker_capability: false, live_capability: false };
+  state.data_sources = [
+    {
+      provider_id: 'AKSHARE',
+      adapter_provider_id: 'akshare-tencent-sina@1.18.95',
+      provider_contract_id: 'akshare-tencent-sina@1.18.95',
+      adapter_status: 'RESEARCH_ADAPTER_READY',
+      display: true,
+      connection_mode: 'sdk',
+      auth_mode: 'none',
+    },
+    {
+      provider_id: 'PINGAN_SKILL',
+      adapter_provider_id: 'PINGAN_SKILL',
+      provider_contract_id: 'PINGAN-SKILL-RESEARCH/1',
+      adapter_status: 'RESEARCH_ADAPTER_READY',
+      display: true,
+      connection_mode: 'http',
+      auth_mode: 'api_key_header',
+      credential_configured: { api_key: true },
+      verified: true,
+    },
+  ];
+  const requests = [];
+  const marketFetch = async (url, options) => {
+    const parsed = new URL(String(url), 'http://127.0.0.1');
+    if (parsed.pathname !== '/api/market-data') return innerFetch(url, options);
+    requests.push(parsed.pathname + parsed.search);
+    const interval = parsed.searchParams.get('interval');
+    if (interval === '1m') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          symbol: '600519.SH',
+          instrument_id: 'CN.SH.600519',
+          interval: '1m',
+          bars: [
+            {
+              time: '2026-12-07T14:59:00+08:00', open: '1531.00', high: '1532.00', low: '1530.50', close: '1531.50', volume: 500,
+              provider_id: 'akshare-tencent-sina@1.18.95', provider_contract_id: 'akshare-stock-zh-a-minute-sina@1.18.95', upstream: 'SINA',
+            },
+            {
+              time: '2026-12-07T15:00:00+08:00', open: '1531.50', high: '1533.00', low: '1531.00', close: '1532.88', volume: 600,
+              provider_id: 'akshare-tencent-sina@1.18.95', provider_contract_id: 'akshare-stock-zh-a-minute-sina@1.18.95', upstream: 'SINA',
+            },
+          ],
+          quote: { last: '1532.88', as_of: '2026-12-07T15:00:00+08:00' },
+          data: {
+            origin: 'OBSERVED_FREE', provider: 'akshare-tencent-sina@1.18.95',
+            provider_id: 'akshare-tencent-sina@1.18.95', source_key: 'AKSHARE',
+            provider_contract_id: 'akshare-stock-zh-a-minute-sina@1.18.95', upstream: 'SINA',
+            display: true, display_only: true, execution_evidence: false, paper_data_eligible: false,
+          },
+          pingan_realtime: {
+            provider_id: 'PINGAN_SKILL', price: '1532.88', change_pct: 0.85,
+            main_net_inflow: 128000000, turnover_pct: 0.42, pe_ttm: 20.1, pb: 7.3,
+            as_of: '2026-12-07T15:00:00+08:00', minute_kline_supported: false,
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        symbol: '600519.SH',
+        instrument_id: 'CN.SH.600519',
+        interval: '1d',
+        bars: [
+          {
+            time: '2026-12-04', open: '1510.00', high: '1525.00', low: '1505.00', close: '1520.00', volume: 10000,
+            provider_id: 'PINGAN_SKILL', provider_contract_id: 'PINGAN-SKILL-RESEARCH/1', upstream: 'PINGAN_OFFICIAL_AI_SKILL',
+          },
+          {
+            time: '2026-12-07', open: '1522.00', high: '1538.00', low: '1519.00', close: '1532.88', volume: 12000,
+            provider_id: 'PINGAN_SKILL', provider_contract_id: 'PINGAN-SKILL-RESEARCH/1', upstream: 'PINGAN_OFFICIAL_AI_SKILL',
+          },
+        ],
+        quote: { last: '1532.88', as_of: '2026-12-07' },
+        data: {
+          origin: 'OBSERVED_PINGAN_SKILL', provider: 'PINGAN_SKILL', provider_id: 'PINGAN_SKILL',
+          source_key: 'PINGAN_SKILL', provider_contract_id: 'PINGAN-SKILL-RESEARCH/1',
+          upstream: 'PINGAN_OFFICIAL_AI_SKILL', display: true, display_only: true,
+          execution_evidence: false, paper_data_eligible: false,
+        },
+        pingan_realtime: {
+          provider_id: 'PINGAN_SKILL', price: '1532.88', change_pct: 0.85,
+          main_net_inflow: 128000000, turnover_pct: 0.42, pe_ttm: 20.1, pb: 7.3,
+          as_of: '2026-12-07T15:00:00+08:00', minute_kline_supported: false,
+        },
+      }),
+    };
+  };
+  let innerFetch;
+  __resetHomeRuntimeForTest();
+  try {
+    await withSandboxApi(state, () => ({ models: [] }), async () => {
+      innerFetch = globalThis.fetch;
+      globalThis.fetch = marketFetch;
+      const liveState = getState();
+      selectHomeSymbol('600519.SH');
+      selectHomeInterval('1d');
+      await renderHome(liveState);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      const dailyHtml = await renderHome(liveState);
+      assert.match(dailyHtml, /data-pingan-realtime-strip/);
+      assert.match(dailyHtml, /平安证券 AI Skill/);
+      assert.match(dailyHtml, /\+1\.28亿/);
+      assert.doesNotMatch(dailyHtml, /data-market-interval="1m"[^>]*disabled/);
+
+      selectHomeInterval('1m');
+      await renderHome(liveState);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      const minuteHtml = await renderHome(liveState);
+      assert.ok(requests.some(url => url.includes('/api/market-data?') && url.includes('interval=1m')));
+      assert.match(minuteHtml, /data-pingan-realtime-strip/);
+      assert.match(minuteHtml, /分钟 K 线：公开分钟源（新浪）/);
+      assert.match(minuteHtml, /AKShare 新浪分钟 \+ 平安实时/);
+    });
+  } finally {
+    __resetHomeRuntimeForTest();
+  }
+});
