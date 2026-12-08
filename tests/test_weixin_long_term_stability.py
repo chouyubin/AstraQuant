@@ -1,0 +1,115 @@
+"""Product-facing acceptance, using isolated local accounts and explicit source fixtures."""
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+from aq_next.research.short_term_screener import hard_screen
+from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+from aq_next.weixin_context_assembler import assemble_weixin_context, prompt_size, render
+from aq_next.weixin_memory_store import active_memory, handle_memory_command, recall_research_refs
+from aq_next.weixin_watchdog import SourceCircuit, due_daily_canary
+from test_personal_weixin import http_sandbox, post
+
+
+def test_preference_replaces_and_keeps_receipt_and_forget_is_scoped(tmp_path):
+    alpha = SandboxMultiAgentStore(tmp_path, "a")
+    beta = SandboxMultiAgentStore(tmp_path, "b")
+    assert "M0001" in handle_memory_command(alpha, "记住：简洁回答")
+    assert "M0002" in handle_memory_command(alpha, "记住：详细回答")
+    assert "没" in handle_memory_command(beta, "/memory")
+    assert active_memory(alpha) == ["回答偏好：详细"]
+    with alpha._lock:
+        assert alpha._load_unlocked()["weixin_memory"][0]["status"] == "SUPERSEDED"
+    assert "未保存" in handle_memory_command(alpha, "记住：海特高新持仓 500 股")
+    assert "未保存" in handle_memory_command(alpha, "记住：实时股价 10.01 元")
+    assert "M0002" in handle_memory_command(alpha, "忘掉 M0002")
+    assert active_memory(alpha) == []
+
+
+def test_100_rounds_budget_and_old_fact_immunity_with_real_saved_exclusion(tmp_path):
+    team = SandboxMultiAgentStore(tmp_path, "qa")
+    history, size_at = [], {}
+    now = datetime(2026, 12, 8, 7, tzinfo=timezone.utc)
+    for turn in range(1, 101):
+        if turn == 3:
+            assert "M0001" in handle_memory_command(team, "记住：避开科创板")
+        if turn == 5:
+            history.append({"content": "目前持仓 500 股，股价 17.20 元。"})
+        history.append({"content": "跟踪公告。历史工具返回 bars: [" + "RAW_OHLCV" * 1000 + "]"})
+        positions = [{"symbol": "002023.SZ", "quantity": 500}] if turn < 25 else []
+        layers = assemble_weixin_context({"messages": history, "discipline": [
+            {"value": row} for row in active_memory(team)
+        ]}, {"positions": positions}, goal="研究 002023.SZ")
+        payload = render(layers)
+        size_at[turn] = prompt_size([{"role": "user", "content": payload}])
+        assert size_at[turn] < 8000 and "RAW_OHLCV" not in payload
+        if turn == 30:
+            assert layers["ledger_current_only"]["positions"] == [] and "500" not in payload
+        if turn == 98:
+            market = [{"symbol": "688001.SH", "name": "样本一", "price": "10.12", "amount": "250000000",
+                       "as_of": now.isoformat(), "low": "9.99", "high": "10.50", "volume": "500000"}]
+            rows, reasons = hard_screen(market, permitted={"688001.SH"}, cash="100000", now=now,
+                                        disciplines=active_memory(team))
+            assert rows == [] and reasons == {"DISCIPLINE_OR_SPECIAL_TREATMENT": 1}
+    assert size_at[100] <= size_at[15] + 120
+
+
+def test_scoped_recall_only_recent_three_no_raw_money_or_other_binding():
+    base = {"status": "COMPLETED", "summary": "可用资金 99999。", "verified_symbols": ["002023.SZ"]}
+    rows = [{**base, "day": f"2026-12-0{i}", "run_id": f"{i:016X}"} for i in range(1, 6)]
+    rows.append({**base, "day": "2026-12-08", "run_id": "AAAAAAAAAAAAAAAA", "weixin_delivery_thread": "other"})
+    refs = recall_research_refs(rows, "002023.SZ", thread="mine")
+    assert len(refs) == 3 and not any("99999" in row["text"] or "AAAAAAAAAAAAAAAA" in row["text"] for row in refs)
+    assert "2026-12-05" in refs[0]["text"]
+    assert recall_research_refs(rows, "600519.SH") == []
+
+
+def test_source_circuit_and_daily_canary_are_bounded():
+    tick = [123.0]
+    circuit = SourceCircuit(lambda: tick[0])
+    for i in range(5):
+        circuit.record("quotes", False)
+        tick[0] += 1
+        assert circuit.open("quotes") == (i >= 2)
+    assert not circuit.open("news")
+    assert not circuit.open("other-account")
+    tick[0] += 301
+    assert not circuit.open("quotes")
+    now = datetime(2026, 12, 8, 1, 0, tzinfo=timezone.utc)
+    assert due_daily_canary({}, (now - timedelta(seconds=1)).timestamp()) is None
+    assert due_daily_canary({}, now.timestamp()) == "2026-12-08"
+    assert due_daily_canary({"last_daily_canary": {"day": "2026-12-08"}}, now.timestamp()) is None
+
+
+def test_memory_governance_on_authenticated_http_is_zero_model_and_survives_new_thread(tmp_path, monkeypatch):
+    from aq_next import sandbox_session_dispatcher
+
+    def forbidden(*_, **__):
+        raise AssertionError("Unexpected model dispatch for memory command")
+
+    monkeypatch.setattr(sandbox_session_dispatcher, "predict_dispatch", forbidden)
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        wb.execute("local_sandbox_enable", {"initial_cash": "100000", "start_automatic": False})
+        prefix = "/api/personal-weixin/"
+        enabled = post(url, prefix + "enable", {"notifications_enabled": True}, **{"X-AQN-CSRF": csrf})[1]
+        bearer = {"Authorization": "Bearer " + json.loads(Path(enabled["connection_file"]).read_text())["token"]}
+        def send(mid, text):
+            rc, body = post(url, prefix + "bridge/message", {
+                "account_id": "wx-test", "sender_id": "owner", "message_id": mid, "text": text,
+            }, **bearer)
+            assert rc == 200, body
+            return body["text"]
+        send("bind", "绑定 " + enabled["pairing_code"])
+        assert "未保存" in send("no-hold", "请记住：海特高新目前持仓 500 股")
+        assert "M0001" in send("memo", "记住：避开科创板")
+        send("new", "/new")
+        assert "避开" not in send("list", "/memory")
+        assert "科创板" in send("list2", "/memory")
+        assert "已忘掉" in send("forget", "忘掉 M0001")
+        assert "还没有" in send("empty", "/memory")
+        rc, _ = post(url, prefix + "bridge/poll", **bearer)
+        assert rc == 200
+        assert wb.personal_weixin._read().get("last_daily_canary", {}).get("ledger") == "READABLE" or (
+            datetime.now(timezone.utc) + timedelta(hours=8)).hour < 9
+        assert not wb._local_sandbox_store().status()["orders"]
+        wb.close()

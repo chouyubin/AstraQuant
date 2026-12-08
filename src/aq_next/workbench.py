@@ -1048,12 +1048,35 @@ class Workbench:
             report_lookup=lambda run_id, thread: self._personal_weixin_report(store, run_id, thread),
             enqueue=lambda *a, **kw: self._enqueue_personal_weixin_research(store, *a, **kw),
             finish_thread=lambda thread: self._finish_personal_weixin_context(store, thread),
+            canary=lambda: self._personal_weixin_canary(store),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
             open_thread=lambda: self._personal_weixin_thread(store),
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
+
+    def _personal_weixin_canary(self, store):
+        from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_watchdog import SOURCE_CIRCUIT
+
+        ledger = "UNVERIFIED"
+        try:
+            with chat_projection():
+                ledger = "READABLE" if store.status()["enabled"] else "DISABLED"
+        except (OSError, LocalSandboxError):
+            ledger = "UNAVAILABLE"
+        team = SandboxMultiAgentStore(self.root, store.account_id)
+        runs = team.status()["scheduled_task_runs"]
+        def last_model_path(fallback):
+            return next(("LAST_CALL_FAILED" if attempt.get("error_code") else "LAST_CALL_SUCCEEDED"
+                         for run in reversed(runs) for attempt in reversed(run.get("model_attempts") or ())
+                         if attempt.get("fallback_used") is fallback and attempt.get("phase") == "DISPATCH"),
+                        "UNVERIFIED")
+        return {"ledger": ledger, "primary": last_model_path(False), "backup_model": last_model_path(True),
+                "quotes": ("CIRCUIT_OPEN" if SOURCE_CIRCUIT.open((str(self.root), store.account_id, "quote"))
+                           else "UNVERIFIED"), "backup_freshness": "UNVERIFIED"}
 
     def _finish_personal_weixin_context(self, store, thread):
         from aq_next.weixin_context_compactor import compact_thread_memory
@@ -2249,10 +2272,15 @@ class Workbench:
 
             _check_cancelled(cancel_event)
             preference_intent = self._sandbox_preference_intent(message)
-            result = (
-                execute_knowledge(preference_intent, message) if preference_intent is not None
-                else knowledge_command(self.root, account, message)
-            )
+            result = None
+            if weixin_pending is not None:
+                from aq_next.weixin_memory_store import handle_memory_command
+
+                if (memory_reply := handle_memory_command(team_store, message)) is not None:
+                    result = {"kind": "STATUS", "summary": memory_reply, "zero_model": True}
+            if result is None:
+                result = (execute_knowledge(preference_intent, message) if preference_intent is not None
+                          else knowledge_command(self.root, account, message))
             if weixin_pending is not None and result is None:
                 from aq_next.weixin_session_state import SLOT_TTL, listed_symbols, resolve_reference
 

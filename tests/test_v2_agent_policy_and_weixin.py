@@ -229,16 +229,16 @@ def order_ticket(**overrides):
     return ticket
 
 
-def test_single_open_item_binds_a_bare_confirmation():
+def test_single_open_hard_item_requires_a_four_digit_code():
     from aq_next.personal_weixin import PersonalWeixin
 
     service = object.__new__(PersonalWeixin)
     orders = {"123456": order_ticket()}
-    assert service._resolve_bare_answer({}, "确认", orders, time.time()) == "确认 123456"
-    assert service._resolve_bare_answer({}, "确定", orders, time.time()) == "确认 123456"
+    assert service._resolve_bare_answer({}, "确认", orders, time.time()) == "NEED_EXACT_CODE"
+    assert service._resolve_bare_answer({}, "确定", orders, time.time()) == "NEED_EXACT_CODE"
 
 
-def test_two_open_items_ask_for_a_number_instead_of_guessing():
+def test_two_open_hard_items_reject_bare_and_index_confirmation():
     from aq_next.personal_weixin import PersonalWeixin
 
     service = object.__new__(PersonalWeixin)
@@ -246,10 +246,10 @@ def test_two_open_items_ask_for_a_number_instead_of_guessing():
               "222222": order_ticket(payload={"symbol": "002023.SZ", "side": "SELL",
                                               "quantity": 200, "limit_price": "8.50"})}
     state = {}
-    assert service._resolve_bare_answer(state, "确认", orders, time.time()) is None
-    assert len(state["_bare_choice_hint"]) == 2
-    assert service._resolve_bare_answer({}, "确认 1", orders, time.time()) == "确认 111111"
-    assert service._resolve_bare_answer({}, "确认 2", orders, time.time()) == "确认 222222"
+    assert service._resolve_bare_answer(state, "确认", orders, time.time()) == "NEED_EXACT_CODE"
+    assert "_bare_choice_hint" not in state
+    assert service._resolve_bare_answer({}, "确认 1", orders, time.time()) == "NEED_EXACT_CODE"
+    assert service._resolve_bare_answer({}, "确认 2", orders, time.time()) == "NEED_EXACT_CODE"
 
 
 def test_bare_confirmation_ignores_expired_executed_and_invalidated_items():
@@ -266,7 +266,7 @@ def test_bare_cancel_targets_the_cancellable_item():
     service = object.__new__(PersonalWeixin)
     orders = {"777777": {"action": "cancel_orders", "order_ids": ["ORD-SA-0001"],
                          "expires_at": time.time() + 600}}
-    assert service._resolve_bare_answer({}, "取消", orders, time.time()) == "撤单确认 777777"
+    assert service._resolve_bare_answer({}, "取消", orders, time.time()) == "取消 777777"
 
 
 def test_bare_words_stay_narrow_and_legacy_codes_still_parse():

@@ -269,6 +269,8 @@ def _default_state(account_id: str) -> dict[str, Any]:
         # v2 M1: long-term discipline memory and the cross-channel context that
         # lets a Weixin reply refer to the list the desktop chat just produced.
         "trading_disciplines": [],
+        "weixin_memory": [],
+        "weixin_memory_seq": 0,
         "shared_context": {},
         # v2 M2: cooldown-pending unattended orders, intraday alert rules and the
         # wake/reconnect brief marker all live in this same state file.
@@ -647,8 +649,10 @@ class SandboxMultiAgentStore:
         value = str(text or "").strip()
         if not 1 <= len(value) <= 600:
             raise LocalSandboxError("SANDBOX_DISCIPLINE_INVALID", "请提供 1 至 600 字的交易纪律。")
-        if contains_sensitive_home_text(value):
-            raise LocalSandboxError("SANDBOX_DISCIPLINE_SENSITIVE", "请移除纪律中的凭据与账户标识。")
+        from aq_next.weixin_memory_store import reject_durable_fact
+
+        if contains_sensitive_home_text(value) or reject_durable_fact(value):
+            raise LocalSandboxError("SANDBOX_DISCIPLINE_SENSITIVE", "请移除纪律中的动态行情、账本事实、凭据与账户标识。")
         with self._lock:
             state = self._load_unlocked()
             rows = [] if replace_all else list(state.get("trading_disciplines") or [])

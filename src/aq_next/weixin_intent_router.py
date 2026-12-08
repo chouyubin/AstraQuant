@@ -17,7 +17,7 @@ LIGHT_TIMEOUT_SECONDS = 15
 
 def route_weixin(text):
     text = text.strip()
-    if _L0.fullmatch(text) or _QUOTE.fullmatch(text) or text in {"账户详情", "/last", "下一页"} or re.fullmatch(
+    if _L0.fullmatch(text) or _QUOTE.fullmatch(text) or text in {"账户详情", "/last", "/memory", "/new", "下一页"} or re.fullmatch(
             r"(?:详情\s*#?[A-Fa-f0-9]{16}|/trace(?:\s+#?[A-Fa-f0-9]{16})?)", text):
         return "L0"
     return "L2" if _L2.search(text) else "L1"

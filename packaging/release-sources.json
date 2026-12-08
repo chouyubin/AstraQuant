@@ -474,6 +474,7 @@
     "src/aq_next/weixin_durable_queue.py",
     "src/aq_next/weixin_formatter.py",
     "src/aq_next/weixin_intent_router.py",
+    "src/aq_next/weixin_memory_store.py",
     "src/aq_next/weixin_session_state.py",
     "src/aq_next/weixin_watchdog.py",
     "src/aq_next/workbench.py",

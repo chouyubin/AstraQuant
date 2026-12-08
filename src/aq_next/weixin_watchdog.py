@@ -18,3 +18,68 @@ def bridge_heartbeat(state, now):
     if last is None:
         return "UNOBSERVED"
     return "RECENT" if 0 <= now - last <= HEARTBEAT_STALE_SECONDS else "STALE"
+
+
+class SourceCircuit:
+    """Local rolling breaker; isolated by profile, account and source name."""
+    def __init__(self, clock=None):
+        from collections import OrderedDict
+        from threading import Lock
+        from time import monotonic
+
+        self._clock = clock or monotonic
+        self._lock = Lock()
+        self._state = OrderedDict()
+
+    def open(self, key):
+        with self._lock:
+            row = self._state.get(key)
+            return bool(row and row[1] > self._clock())
+
+    def record(self, key, ok):
+        with self._lock:
+            if ok:
+                self._state.pop(key, None)
+                return
+            now = self._clock()
+            failures, until = self._state.pop(key, ((), 0))
+            failures = [stamp for stamp in failures if now - stamp <= 120] + [now]
+            self._state[key] = (([] if len(failures) >= 3 else failures),
+                                max(until, now + 300) if len(failures) >= 3 else until)
+            if len(self._state) > 256:
+                self._state.popitem(last=False)
+
+
+SOURCE_CIRCUIT = SourceCircuit()
+
+
+class SourceTemporarilyOpen(RuntimeError):
+    code = "SOURCE_CIRCUIT_OPEN"
+
+
+def watch_source(key, runner):
+    if SOURCE_CIRCUIT.open(key):
+        raise SourceTemporarilyOpen()
+    try:
+        result = runner()
+    except Exception as exc:
+        # Business errors, policy refusals and cancellations aren't upstream health.
+        code = getattr(exc, "code", "")
+        if isinstance(exc, (TimeoutError, ConnectionError)) or code in {
+            "TIMEOUT", "TOOL_TIMEOUT", "UPSTREAM_5XX", "NETWORK_ERROR",
+        }:
+            SOURCE_CIRCUIT.record(key, False)
+        raise
+    SOURCE_CIRCUIT.record(key, True)
+    return result
+
+
+def due_daily_canary(state, now):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    local = datetime.fromtimestamp(now, ZoneInfo("Asia/Shanghai"))
+    day = local.date().isoformat()
+    if local.hour >= 9 and (state.get("last_daily_canary") or {}).get("day") != day:
+        return day
+    return None

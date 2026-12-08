@@ -1745,6 +1745,14 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
     with team_store._lock:
         disciplines.extend({"value": row["text"]}
                            for row in team_store._load_unlocked().get("trading_disciplines") or ())
+    if channel == "weixin":
+        from aq_next.weixin_memory_store import active_memory, recall_research_refs, reject_durable_fact
+
+        disciplines = [row for row in disciplines if not reject_durable_fact(row["value"])]
+        disciplines = [{"value": rule} for rule in active_memory(team_store)] + disciplines
+        context["knowledge"] = recall_research_refs(
+            team_context.get("scheduled_task_runs", []), message, thread=context.get("verified_weixin_thread"),
+        ) + list(context.get("knowledge") or ())
     context["discipline"] = disciplines
     document_account = context.get("document_account")
     if profile_root is not None and document_account:
@@ -1752,7 +1760,9 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
         if library is not None:
             snippets = library.search_relevant(message[:160], limit=4, notes_only=True)
             if snippets:
-                context["knowledge"] = [{"text": snippet.snippet} for snippet in snippets]
+                context["knowledge"] = list(context.get("knowledge") or ()) + [
+                    {"text": snippet.snippet} for snippet in snippets
+                ]
     from aq_next.weixin_intent_router import route_weixin
 
     from aq_next.research.short_term_screener import configured_watchlist_screen, screening_size
@@ -1786,6 +1796,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                 return None
 
         from aq_next.local_sandbox_paper import chat_projection
+        from aq_next.weixin_watchdog import watch_source
 
         with chat_projection():
             cash = sandbox_store.status().get("available_cash")
@@ -1794,6 +1805,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
             cash=cash, disciplines=[row["value"] for row in disciplines], provider=pingan,
             now=datetime.now(timezone.utc), invoke=rank,
             load_quotes=lambda call: _bounded(call, min(deadline, monotonic() + 8), cancel_event), timeout=3,
+            source_watch=lambda name, call: watch_source((str(profile_root), sandbox_store.account_id, name), call),
         )
         _check_cancelled(cancel_event)
         result.update(model_metadata)

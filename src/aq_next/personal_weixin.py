@@ -18,7 +18,7 @@ from aq_next.weixin_formatter import mobile_text as _mobile_text, report_page
 from aq_next.weixin_durable_queue import (
     can_send, expire_claims, fail_delivery, prune_transport_state, requires_claim,
 )
-from aq_next.weixin_watchdog import bridge_heartbeat, record_bridge_poll
+from aq_next.weixin_watchdog import bridge_heartbeat, due_daily_canary, record_bridge_poll
 from aq_next.weixin_confirmation_gate import (
     HARD_ACTIONS, begin_hard_confirmation, hard_ticket, new_code as _new_code,
 )
@@ -305,6 +305,7 @@ class PersonalWeixin:
             "connection_file": str(self.connection_file) if enabled else None,
             "notifications_enabled": state.get("notifications_enabled", False) and enabled,
             "last_delivery": state.get("last_delivery"),
+            "daily_canary": state.get("last_daily_canary") if matches_account else None,
             "bridge_heartbeat": bridge_heartbeat(state, time.time()) if matches_account else "UNOBSERVED",
             "account_changed": enabled and not matches_account,
             "pairing_expires_at": expires if expires and expires > time.time() and not bound else None,
@@ -577,7 +578,7 @@ class PersonalWeixin:
             return None
 
     def bridge(self, action, payload, authorization, *, sandbox_account, events, chat, submit, open_thread, record_reply,
-               events_since=None, decide=None, report_lookup=None, enqueue=None, finish_thread=None):
+               events_since=None, decide=None, report_lookup=None, enqueue=None, finish_thread=None, canary=None):
         with self._lease.operation(), self._lock:
             state = self._read()
             token = authorization.removeprefix("Bearer ")
@@ -591,7 +592,7 @@ class PersonalWeixin:
                     raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
                 return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup, enqueue, finish_thread)
             if action == "poll" and not payload:
-                return self._poll(state, events, events_since)
+                return self._poll(state, events, events_since, canary)
             if action == "claim":
                 return self._claim_delivery(state, payload)
             if action == "ack":
@@ -1078,7 +1079,7 @@ class PersonalWeixin:
                 state["messages"][command]["reply"] = reply_text
             self._save(state)
 
-    def _poll(self, state, events, events_since=None):
+    def _poll(self, state, events, events_since=None, canary=None):
         binding = state.get("binding")
         if not binding or not state["notifications_enabled"]:
             return {"deliveries": []}
@@ -1106,6 +1107,10 @@ class PersonalWeixin:
                 state["seen_events"] = [key for key in current if not key.startswith("SBX-F-")]
                 if latest_fill:
                     state["seen_events"].append(latest_fill)
+        if canary is not None and (day := due_daily_canary(state, now)):
+            state["last_daily_canary"] = {"day": day, "observed_at": int(now),
+                                          "bridge": bridge_heartbeat(state, now), **canary()}
+            housekeeping = True
         if fresh or housekeeping:
             self._save(state)
         ready = [

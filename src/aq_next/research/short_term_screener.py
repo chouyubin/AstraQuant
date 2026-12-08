@@ -214,17 +214,20 @@ def run_short_term_research(*, goal, quotes, permitted, cash, now, disciplines=(
             "screening_scope": coverage, "execution_authority": False}
 
 
-def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, now, invoke, load_quotes, timeout):
+def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, now, invoke, load_quotes, timeout, source_watch=None):
     """Live source adapter uses the configured research entitlement, never a full-market scrape."""
     from concurrent.futures import ThreadPoolExecutor, wait
     from contextvars import copy_context
 
     symbols = tuple(dict.fromkeys(sym for value in symbols if (sym := canonical_research_symbol(value))))[:20]
     quotes = []
+    first_error = None
     if symbols and provider and callable(getattr(provider, "query_quotes", None)):
         try:
-            response = load_quotes(lambda: provider.query_quotes(symbols=list(symbols)))
-        except Exception:
+            load = lambda: load_quotes(lambda: provider.query_quotes(symbols=list(symbols)))
+            response = source_watch("quote", load) if source_watch else load()
+        except Exception as exc:
+            first_error = getattr(exc, "code", None)
             response = {}
         if isinstance(response, Mapping):
             quotes = [{**row, "source": "平安投研参考行情"} for row in response.get("items") or () if isinstance(row, Mapping)]
@@ -241,7 +244,10 @@ def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, n
                     ("news", "search_news", {"query": sym, "top_k": 3}),
                 ):
                     if callable(method := getattr(provider, name, None)):
-                        jobs[pool.submit(copy_context().run, method, **kwargs)] = (sym, key)
+                        observe = (lambda method=method, kwargs=kwargs, key=key:
+                                   source_watch(key, lambda: method(**kwargs))) if source_watch else (
+                                   lambda method=method, kwargs=kwargs: method(**kwargs))
+                        jobs[pool.submit(copy_context().run, observe)] = (sym, key)
             done, _ = wait(jobs, timeout=timeout)
             for job in done:
                 try:
@@ -260,7 +266,8 @@ def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, n
                                      disciplines=disciplines, get_evidence=evidence.get, invoke=invoke,
                                      coverage="WATCHLIST", checkpoint=stages.update)
     if not quotes:
-        gap = "账户自选为空" if not symbols else "已配置投研行情未返回带资金量和时点的自选报价"
+        gap = ("账户自选为空" if not symbols else "行情源暂时熔断（SOURCE_CIRCUIT_OPEN）"
+               if first_error == "SOURCE_CIRCUIT_OPEN" else "已配置投研行情未返回带资金量和时点的自选报价")
         result["reply"] += "\n首个缺口：" + gap + "。"
     result["screening_checkpoint"] = stages
     return result
