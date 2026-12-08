@@ -577,7 +577,7 @@ class PersonalWeixin:
             return None
 
     def bridge(self, action, payload, authorization, *, sandbox_account, events, chat, submit, open_thread, record_reply,
-               events_since=None, decide=None, report_lookup=None, enqueue=None):
+               events_since=None, decide=None, report_lookup=None, enqueue=None, finish_thread=None):
         with self._lease.operation(), self._lock:
             state = self._read()
             token = authorization.removeprefix("Bearer ")
@@ -589,7 +589,7 @@ class PersonalWeixin:
             if action == "message":
                 if isinstance(payload.get("text"), str) and token in payload["text"]:
                     raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
-                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup, enqueue)
+                return self._message(state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup, enqueue, finish_thread)
             if action == "poll" and not payload:
                 return self._poll(state, events, events_since)
             if action == "claim":
@@ -598,7 +598,7 @@ class PersonalWeixin:
                 return self._ack(state, payload)
             raise PersonalWeixinError("PERSONAL_WEIXIN_REQUEST_INVALID")
 
-    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None, enqueue=None):
+    def _message(self, state, payload, events, chat, submit, open_thread, record_reply, decide, report_lookup=None, enqueue=None, finish_thread=None):
         if (set(payload) != {"account_id", "sender_id", "message_id", "text"}
                 or not all(_identifier(payload[k]) for k in ("account_id", "sender_id", "message_id"))
                 or not isinstance(payload["text"], str) or not 0 < len(payload["text"].strip()) <= 2000):
@@ -645,7 +645,17 @@ class PersonalWeixin:
                 if text and not text.startswith("绑定") and not state.get("thread"):
                     state["thread"] = open_thread()
                     self._save(state)
-                if report_lookup is not None and (text == "下一页" and state.get("report_cursor")
+                if text == "/new" and finish_thread is not None:
+                    old = state["thread"]
+                    finish_thread(old)
+                    state["thread"] = open_thread()
+                    state.pop("report_cursor", None)
+                    state.pop("latest_research_delivery", None)
+                    for ticket in state["orders"].values():
+                        if ticket.get("action", "order") in HARD_ACTIONS and "receipt" not in ticket:
+                            ticket["invalidated"] = True
+                    result = "已开始新对话。保留模拟账本、计划任务和长期偏好；旧草稿未执行。"
+                elif report_lookup is not None and (text == "下一页" and state.get("report_cursor")
                                                      or re.match(r"详情(?:\s|#|$)", text)):
                     result = self._report_reply(state, text, report_lookup)
                 elif text in {"待审提案", "查看待审提案"}:

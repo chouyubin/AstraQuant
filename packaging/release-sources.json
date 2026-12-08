@@ -468,6 +468,8 @@
     "src/aq_next/windows_plugin_isolation.py",
     "src/aq_next/windows_webview2.py",
     "src/aq_next/weixin_confirmation_gate.py",
+    "src/aq_next/weixin_context_assembler.py",
+    "src/aq_next/weixin_context_compactor.py",
     "src/aq_next/weixin_delivery.py",
     "src/aq_next/weixin_durable_queue.py",
     "src/aq_next/weixin_formatter.py",

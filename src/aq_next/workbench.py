@@ -1047,12 +1047,21 @@ class Workbench:
             events_since=lambda cursor: self._personal_weixin_events(store, fills=store.fills_since(cursor)),
             report_lookup=lambda run_id, thread: self._personal_weixin_report(store, run_id, thread),
             enqueue=lambda *a, **kw: self._enqueue_personal_weixin_research(store, *a, **kw),
+            finish_thread=lambda thread: self._finish_personal_weixin_context(store, thread),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
             open_thread=lambda: self._personal_weixin_thread(store),
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
+
+    def _finish_personal_weixin_context(self, store, thread):
+        from aq_next.weixin_context_compactor import compact_thread_memory
+
+        account = self._sandbox_thread_account(store)
+        memory = self.strategy_store.read_home_thread_memory(account_id=account, thread_id=thread, limit=32)
+        compact_thread_memory(self.strategy_store, account=account, thread=thread, memory=memory,
+                              command=None, now=datetime.now(timezone.utc), reset=True)
 
     def _enqueue_personal_weixin_research(self, store, thread, request_id, text, *, existing_only=False):
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
@@ -1559,7 +1568,7 @@ class Workbench:
 
                 result = post_close_brief(store, team_store)
                 return {"status": "SUCCESS", "reply": result["summary"]}
-        route = team_store.bind_cloud_context(settings, {}, weixin=True)
+        route = team_store.bind_cloud_context(settings, {"channel": "weixin"}, weixin=True)
         terminal = getattr(self, "_scheduled_market_terminal", None)
         if terminal is None:
             terminal = MarketTerminal()
@@ -2374,7 +2383,14 @@ class Workbench:
                             result = {"kind": "STATUS", "summary": "后续委托草稿已撤销。"}
                         else:
                             bound_body["continuation"] = _chat_continuation(pending_steps)
-                memory = conversation.read_home_thread_memory(account_id=account, thread_id=thread, limit=9)
+                memory = conversation.read_home_thread_memory(
+                    account_id=account, thread_id=thread, limit=32 if weixin_pending is not None else 9,
+                )
+                if weixin_pending is not None:
+                    from aq_next.weixin_context_compactor import compact_thread_memory
+
+                    memory = compact_thread_memory(conversation, account=account, thread=thread,
+                                                   memory=memory, command=command, now=datetime.now(timezone.utc))
                 context = {
                     "preferences": conversation.list_account_preferences(account_id=account),
                     "knowledge": list_knowledge(self.root, account, limit=8),
