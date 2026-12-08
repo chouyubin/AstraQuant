@@ -1213,10 +1213,6 @@ def _attempt(run_agent, task):
         return {"ok": False, "error_code": str(code) if code else "SANDBOX_TASK_RUN_FAILED"}
 
 
-def _transient(code):
-    return bool(re.search(r"(?<!\d)429(?!\d)|RATE_LIMIT|TOO_MANY_REQUESTS|TIMEOUT|TIMED_OUT", code or "", re.I))
-
-
 def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=None,
               origin_channel="background", claimed=None):
     if stop and stop():
@@ -1228,14 +1224,10 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
     task, run = claimed
     original_read_only = tier_of_task(task) == "research_only"
     started = clock.monotonic()
-    for attempt in range(3):
-        if stop and stop():
-            return None
-        answer = _attempt(run_agent, task)
-        code = _safe_text(str(answer.get("error_code") or answer.get("code") or ""), 96)
-        if run.get("weixin_delivery_thread") or attempt == 2 or not _transient(code or str(answer.get("status", ""))):
-            break
-        clock.sleep(2**attempt)
+    # A claimed slot executes one turn. Within that turn, the model dispatcher
+    # owns fallback; replay here would resend any completed reads and model calls.
+    answer = _attempt(run_agent, task)
+    code = _safe_text(str(answer.get("error_code") or answer.get("code") or ""), 96)
     if stop and stop():
         return None
     if not code and answer.get("status") in {"FAILED", "ERROR", "TIMEOUT", "BLOCKED"}:

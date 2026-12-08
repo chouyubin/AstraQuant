@@ -136,6 +136,57 @@ def test_scheduled_deterministic_prefetch_prevents_model_no_tool_failure_with_pi
     assert any("确定性预取" in m["content"] for m in seen_messages[0])
 
 
+@pytest.mark.parametrize("protocol", ["native", "react"])
+def test_scheduled_opening_accepts_strict_alternating_gateways(protocol):
+    wires = []
+
+    def gateway(messages):
+        wires.append(messages)
+        if [row["role"] for row in messages] != ["system", "user"]:
+            from aq_next.providers.budgeted import BudgetedProviderError
+
+            raise BudgetedProviderError("REQUEST_INVALID", "messages must alternate")
+        body = messages[1]["content"]
+        assert "历史偏好保留" in body and "确定性预取" in body and "核对海特高新" in body
+        if protocol == "native":
+            return {"content": "海特高新 002023.SZ，样本参考价 10.20 元。"}
+        return {"action": "final", "reply": "海特高新 002023.SZ，样本参考价 10.20 元。"}
+
+    result = agent.run_sandbox_agent_turn(
+        "核对海特高新", read_only=True, task_mode="scheduled", weixin_context=True,
+        memory="历史偏好保留", pingan_client=_FakePingAn(),
+        tools={"get_account_overview": lambda: {"watchlist": [], "positions": []}},
+        native_invoker=(lambda messages, schemas, remaining: gateway(messages)) if protocol == "native" else None,
+        llm_invoker=gateway if protocol == "react" else lambda _: pytest.fail("native request should pass"),
+    )
+    assert result["status"] == "SUCCESS", result
+    assert len(wires) == 1 and result["verified_prices"]["002023.SZ"] == "10.20"
+
+
+def test_react_final_keeps_observation_without_a_trailing_system_role(monkeypatch):
+    elapsed = [0]
+    wires = []
+
+    def gateway(messages):
+        wires.append(messages)
+        assert [row["role"] for row in messages] == ["system", "user"]
+        if len(wires) == 1:
+            return {"action": "tool", "tool": "get_account_overview", "arguments": {}}
+        assert "停止调用工具" in messages[0]["content"] and '{"action":"final"' in messages[0]["content"]
+        assert "12345.67" in messages[1]["content"] and "盘点账户" in messages[1]["content"]
+        return {"action": "final", "reply": "快照可用资金 12345.67 元。"}
+
+    def event(row):
+        if row["type"] == "tool_end":
+            elapsed[0] = agent._INTERACTIVE_TIMEOUT - 7
+
+    monkeypatch.setattr(agent, "monotonic", lambda: elapsed[0])
+    result = agent.run_sandbox_agent_turn("盘点账户", llm_invoker=gateway, on_event=event,
+                                         tools={"get_account_overview": lambda: {"available_cash": "12345.67"}})
+    assert result["status"] == "SUCCESS", result
+    assert len(wires) == 2 and "12345.67" in result["reply"]
+
+
 def test_scheduled_prefetch_falls_back_to_public_watchlist_quotes_when_pingan_missing(tmp_path):
     from aq_next.sandbox_chat_actions import change_watchlist
 

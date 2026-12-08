@@ -84,8 +84,19 @@ def classify_model_exception(exc):
         code = ModelErrorCode.SSL_CERT_ERROR
     elif isinstance(detail, TimeoutError) or isinstance(exc, TimeoutError):
         code = ModelErrorCode.NETWORK_TIMEOUT
-    fallback = code in {ModelErrorCode.RATE_LIMITED, ModelErrorCode.UPSTREAM_5XX, ModelErrorCode.NETWORK_TIMEOUT}
+    fallback = code in {ModelErrorCode.RATE_LIMITED, ModelErrorCode.UPSTREAM_5XX}
     return ModelFailureDiagnostic(code, status, fallback, _SUMMARIES[code])
+
+
+def coalesce_opening_user_messages(messages):
+    """Only merge the synthetic opening context; native tool fields stay intact."""
+    end = 1  # The runtime starts every request with a single system message.
+    while end < len(messages) and messages[end]["role"] == "user":
+        end += 1
+    if end <= 2:
+        return messages
+    user = {"role": "user", "content": "\n\n".join(row["content"] for row in messages[1:end])}
+    return [messages[0], user, *messages[end:]]
 
 
 def final_synthesis_messages(system, final_instruction, task, context, observations, prefetch_failures):
@@ -121,9 +132,7 @@ class ReadOnlyModelFailover:
             diagnostic = classify_model_exception(exc)
             # A transport timeout may have reached the provider. Do not resend an
             # indeterminate dispatch or guess whether it incurred usage.
-            if (self.trace is not None or diagnostic.error_code not in {
-                    ModelErrorCode.RATE_LIMITED, ModelErrorCode.UPSTREAM_5XX,
-            } or expires - self._clock() < 1):
+            if self.trace is not None or not diagnostic.fallback_eligible or expires - self._clock() < 1:
                 raise
             backup = self._find_backup()
             remaining = expires - self._clock()

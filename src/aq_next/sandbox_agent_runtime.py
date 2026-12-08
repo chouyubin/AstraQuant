@@ -968,6 +968,19 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     native_history = [{"role": "system", "content": system_prompt}, *context, user]
     react_history = [{"role": "system", "content": system_prompt + _REACT + "\n工具契约：" +
                       json.dumps(schemas, ensure_ascii=False)}, *context, user]
+    from aq_next.providers.invocation_diagnostics import coalesce_opening_user_messages, final_synthesis_messages
+
+    def synthesis_payload(prompt):
+        gaps = [row for row in trace if row.get("prefetched") and not row["ok"]]
+        def project(rows):
+            return final_synthesis_messages(prompt, _FINAL_ONLY, message, rows, synthesis_observations, gaps)
+        history = project(context)
+        if not weixin_context:
+            return history
+        return bounded_messages(history) or bounded_messages(project(
+            [row for row in context if not row["content"].startswith("以下脱敏历史仅供参考")],
+        ))
+
     draft_card = None
     model_turns = 0
     synthesis = False
@@ -982,30 +995,17 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                 len(trace) >= max_total_trace or deadline - monotonic() < 8):
             emit("synthesis_start")
             synthesis = True
-            react_history.append({"role": "system", "content": _FINAL_ONLY})
         stage = "FINAL_SYNTHESIS" if synthesis else "TOOL_EXCHANGE"
         requested_choice = "required" if (force_tool_next and not synthesis and schemas) else None
         force_tool_next = False
         if native_invoker is not None:
-            request_history = native_history
             if synthesis:
-                from aq_next.providers.invocation_diagnostics import final_synthesis_messages
-
-                request_history = final_synthesis_messages(
-                    system_prompt, _FINAL_ONLY, message, context, synthesis_observations,
-                    [row for row in trace if row.get("prefetched") and not row["ok"]],
-                )
-            if weixin_context:
-                wire_schemas = None if synthesis else schemas
-                request_history = bounded_messages(request_history, wire_schemas)
-                if request_history is None and synthesis:
-                    request_history = bounded_messages(final_synthesis_messages(
-                        system_prompt, _FINAL_ONLY, message,
-                        [row for row in context if not row["content"].startswith("以下脱敏历史仅供参考")],
-                        synthesis_observations, [row for row in trace if row.get("prefetched") and not row["ok"]],
-                    ))
-                if request_history is None:
-                    return fail("AGENT_CONTEXT_BUDGET")
+                request_history = synthesis_payload(system_prompt)
+            else:
+                request_history = bounded_messages(native_history, schemas) if weixin_context else native_history
+            if request_history is None:
+                return fail("AGENT_CONTEXT_BUDGET")
+            request_history = coalesce_opening_user_messages(request_history)
             try:
                 if native_supports_choice and requested_choice is not None:
                     raw = _bounded(
@@ -1045,9 +1045,15 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                 native_invoker = None
                 continue
         else:
-            react_request = bounded_messages(react_history) if weixin_context else react_history
+            if synthesis:
+                react_request = synthesis_payload(
+                    system_prompt + '\n只返回 JSON：{"action":"final","reply":"结论、数据来源和风险提示"}。',
+                )
+            else:
+                react_request = bounded_messages(react_history) if weixin_context else react_history
             if react_request is None:
                 return fail("AGENT_CONTEXT_BUDGET")
+            react_request = coalesce_opening_user_messages(react_request)
             try:
                 raw = _bounded(lambda: llm_invoker(react_request, deadline - monotonic()) if accepts_remaining
                                else llm_invoker(react_request), deadline, cancel_event)

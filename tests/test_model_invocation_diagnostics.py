@@ -13,7 +13,7 @@ from aq_next.providers.invocation_diagnostics import classify_model_exception
     (HTTPError("https://example.invalid/private", 429, "private-secret", {}, None), "RATE_LIMITED", 429, True),
     (HTTPError("https://example.invalid/private", 503, "private-secret", {}, None), "UPSTREAM_5XX", 503, True),
     (URLError(ssl.SSLCertVerificationError("private-secret")), "SSL_CERT_ERROR", None, False),
-    (URLError(TimeoutError("private-secret")), "NETWORK_TIMEOUT", None, True),
+    (URLError(TimeoutError("private-secret")), "NETWORK_TIMEOUT", None, False),
     (BudgetedProviderError("INPUT_BYTES_LIMIT", "private-secret"), "CONTEXT_OVERFLOW", None, False),
     (BudgetedProviderError("BUDGET_EXHAUSTED", "private-secret"), "LOCAL_BUDGET_CAP", None, False),
     (BudgetedProviderError("REQUEST_INVALID", "private-secret"), "REQUEST_INVALID", None, False),
@@ -163,3 +163,40 @@ def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, m
         assert result["reply"] == "备用结论"
     else:
         assert result["status"] == "FAILED" and "fallback_trace" not in result
+
+
+@pytest.mark.parametrize("entry", ["desktop", "scheduled"])
+@pytest.mark.parametrize("code", ["SANDBOX_TASK_TIMEOUT", "DISPATCH_MODEL_RATE_LIMITED"])
+def test_scheduled_slot_never_replays_a_failed_model_turn(tmp_path, entry, code):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from aq_next import sandbox_scheduled_tasks as scheduler
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+    team = SandboxMultiAgentStore(tmp_path, "qa")
+    now = datetime(2026, 12, 8, 9, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    task = scheduler.manage_scheduled_tasks(team, {
+        "action": "create", "goal": "只读研究", "schedule_kind": "daily",
+        "calendar": "calendar_day", "run_time": "09:50",
+    }, now=now)["task"]
+    calls = []
+
+    def provider_boundary(scheduled_task):
+        calls.append(scheduled_task["task_id"])
+        if len(calls) > 1:
+            return {"status": "SUCCESS", "reply": "重复调用不应掩盖首个失败"}
+        if code == "SANDBOX_TASK_TIMEOUT":
+            raise TimeoutError()
+        return {"status": "FAILED", "error_code": code, "reply": "已达到本轮模型调用上限。"}
+
+    if entry == "desktop":
+        result = scheduler.manage_scheduled_tasks(team, {"action": "run_now", "task_id": task["task_id"]},
+                                                  run_agent=provider_boundary, now=now)["run"]
+    else:
+        [result] = scheduler.run_due_scheduled_tasks(team, run_agent=provider_boundary, now=now)
+    assert calls == [task["task_id"]]
+    assert result["status"] == "FAILED" and result["error_code"] == code
+    [reopened] = SandboxMultiAgentStore(tmp_path, "qa").status()["scheduled_task_runs"]
+    assert reopened["run_id"] == result["run_id"] and reopened["error_code"] == code
+    assert scheduler.run_due_scheduled_tasks(team, run_agent=provider_boundary, now=now) == []

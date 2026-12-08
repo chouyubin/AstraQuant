@@ -65,6 +65,10 @@ Codex / DOT 在执行任意工作包（`WP-01` ~ `WP-09`）前，必须严格遵
 
 **P0 交付阻断（Windows 全新用户）**：候选 `8ccc4eb` 的冷安装在 `VALIDATE_PATHS / INSTALL_PATH_REJECTED` 退出；全新标准账户缺少默认 QA 安装路径的父目录 `%LOCALAPPDATA%\Programs`。Setup 核对包身份后仅补建此单层固定目录，保留目录/重解析检查及原生发布。验收用新标准用户，不手工预建目录；旧候选的构建和 66 项 Windows 微信专项通过不替代新包安装回执。修复候选 `cc22f63` 的隔离实测：未预建父目录，Setup 退出 0，安装回执和 EXE 与冻结构建一致，真实窗口、健康端点、页面及静态资源、两次安全退出和不同进程的冷重开均通过。次级 Windows 登录下托盘走显式降级，未验标准交互登录的托盘、外部微信。
 
+**P0 修复（同一运行号重复出网）**：在桌面「立即运行」和后台到点入口，各复现超时、限流后调度层重跑整轮，第二次结果覆盖首个失败。当轮只执行一次，模型层仍可在明确 429/5xx 时按既有授权切一次备模；超时结果不明时不重发，保留首次终态。下一独立计划槽仍正常执行。
+
+**P0 修复（严格消息角色）**：原生与 ReAct 的开场请求都曾把历史、预取证据与用户任务拆成连续三条 `user`；统一折叠为一条，不把历史或数据提升为系统指令。ReAct 最终合成也用两条消息保留当轮证据，不在尾部追加第二条 `system`。严格角色夹具及调度／桥接／研究定向套件合计 119 项通过；不把夹具等同于具体线上供应商的现场验收。
+
 #### P0 必修：工具调用后最终合成不能被文本入口拒绝
 
 - 已在归档基线的合成复现中确认：达到工具步数上限（或剩余时间触发提前合成）后，运行时禁用工具却继续传送原生工具历史。文本入口在出网前拒绝 `role: tool` 或没有文本的助手工具调用，返回 `REQUEST_INVALID`，随后被折叠为 `DISPATCH_PROVIDER_FAILED`。这不等同于原始微信请求的服务端故障已取证；双推根因仍待用同一 `run_id` 单独归因。
@@ -117,7 +121,7 @@ class ModelFailureDiagnostic:
 1. 审计 `sandbox_scheduled_tasks.py` 读取模型配置与密钥的路径，统一收口至与主聊天一致的 `resolve_effective_model_config()`；若读不到 Key，直接抛出 `AUTH_INVALID` 而不向远端发空 Key。
 2. 在 `invocation_diagnostics.py` 实现 `classify_model_exception(exc, provider_id, model_id) -> ModelFailureDiagnostic`，精确识别 HTTP 状态码、超时、SSL、本地预算超限、本地推理服务未启动，并对 `safe_debug_detail` 执行正则脱敏。
 3. 在 `configured_model.py` 与 `sandbox_scheduled_tasks.py` 透传 `ModelFailureDiagnostic`，禁止中间层覆盖为笼统中文报错。
-4. 当 `fallback_eligible=True`（`RATE_LIMITED`、`UPSTREAM_5XX`、`NETWORK_TIMEOUT`）时，调用 `model_fallback_discovery.py` 自动切换备选模型（最多切 **1 次**）并记录 `fallback_trace`。
+4. 当 `fallback_eligible=True`（`RATE_LIMITED`、`UPSTREAM_5XX`；超时不重发）时，调用 `model_fallback_discovery.py` 自动切换备选模型（最多切 **1 次**）并记录 `fallback_trace`。
 5. 将定时研究每次模型尝试的 `trace_id`、`provider_id`、`model_id`、`latency_ms`、`error_code`、`fallback_used` 按运行编号留在已有定时任务回执；调用标识与预算模块的请求标识一致。只记录允许字段，区分请求准备与调用阶段，未经发送的准备失败不当成网络请求。已有 `research/tool_records.py` 继续只记工具调用，不另外复制模型日志。
 
 #### 5. 验收标准
