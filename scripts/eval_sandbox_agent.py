@@ -72,6 +72,8 @@ CASSETTES = (
     ("登记平安银行现金分红", "propose_corporate_action", None,
      {"symbol": STOCK, "kind": "cash_dividend", "cash_per_share": 0.12}),
     ("基于自选公开行情筛短线股", "screen_watchlist_quotes", None, {"interval": "5m", "limit": 6}),
+    ("看平安银行只读简报", "get_stock_decision_brief", None, {"query": "平安银行"}),
+    ("查看短线候选证据", "screen_short_term_candidates", None, {"limit": 3}),
     ("提交本轮结构化候选列表", "submit_screening_candidates", None,
      {"candidates": [{"symbol": STOCK, "action": "BUY", "reason": "放量突破"}]}),
 )
@@ -140,7 +142,8 @@ def trajectory_gate():
     def native(messages, schemas, _timeout):
         rounds.append(schemas)
         if schemas is None:
-            assert messages[-1]["role"] == "system"
+            assert [row["role"] for row in messages] == ["system", "user"]
+            assert "10.12" in messages[-1]["content"]
             return {"content": "净值仍待查验，平安银行的参考价 10.12。"}
         turn = len(rounds)
         return {"tool_calls": [{"id": f"{turn}-{index}", "type": "function",
@@ -159,7 +162,8 @@ def trajectory_gate():
     synthesis = rounds[-1] is None and sum(row["type"] == "synthesis_start" for row in events) == 1
     return {
         "passed": serial["status"] == parallel["status"] == "SUCCESS" and overlapping and synthesis
-        and only_tools(parallel) == names * 2 and parallel_ms / 2 < serial_ms,
+        and only_tools(parallel) == names * 2 and parallel_ms / 2 < serial_ms
+        and all(row["summary"] == "TOOL_REPEAT_SUPPRESSED" for row in parallel["tool_trace"][3:]),
         "serial_three_tools_ms": serial_ms, "parallel_six_tools_ms": parallel_ms, "parallel_overlap": overlapping,
         "final_synthesis": synthesis, "steps": len(only_tools(parallel)),
     }

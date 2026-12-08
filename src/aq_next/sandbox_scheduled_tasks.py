@@ -1287,6 +1287,18 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
                usage={key: value for key, value in usage.items()
                       if key in {"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens"}
                       and type(value) is int and value >= 0} if isinstance(usage, Mapping) else {})
+    checkpoint = answer.get("screening_checkpoint")
+    if isinstance(checkpoint, Mapping) and checkpoint.get("coverage") == "WATCHLIST":
+        from aq_next.sandbox_tool_middleware import canonical_research_symbol
+
+        run["screening_checkpoint"] = {
+            "coverage": "WATCHLIST",
+            "candidate_symbols": [symbol for raw in checkpoint.get("candidate_symbols", ())[:18]
+                                  if (symbol := canonical_research_symbol(raw))],
+            "excluded_by_rule": {key: val for key, val in (checkpoint.get("excluded_by_rule") or {}).items()
+                                 if isinstance(key, str) and re.fullmatch(r"[A-Z_]{3,48}", key)
+                                 and type(val) is int and 0 <= val <= 10000},
+        }
     if answer.get("model_attempts"):
         from aq_next.providers.invocation_diagnostics import safe_model_attempts
 
@@ -1331,19 +1343,12 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
     return task, run
 
 
-_SYMBOL_IN_SUMMARY = re.compile(r"(?<![0-9])([0-9]{6})[.\uff0e](SH|SZ|BJ)(?![A-Za-z0-9])", re.ASCII)
-
-
 def _ran_symbols(run):
-    """Symbols this run actually verified, in first-seen order, for follow-ups."""
-    found = [str(sym).upper() for sym in (run.get("verified_symbols") or ()) if isinstance(sym, str) and sym.strip()]
-    for text in (run.get("summary") or "",):
-        found.extend(match[0].upper().replace("\uff0e", ".") for match in _SYMBOL_IN_SUMMARY.finditer(text))
-    for row in run.get("tool_trace") or ():
-        if isinstance(row, Mapping):
-            found.extend(match[0].upper().replace("\uff0e", ".") for match in
-                         _SYMBOL_IN_SUMMARY.finditer(str(row.get("summary") or "")))
-    return list(dict.fromkeys(found))[:15]
+    """Only structured, verified evidence may seed follow-up candidates."""
+    from aq_next.sandbox_tool_middleware import canonical_research_symbol
+
+    return list(dict.fromkeys(symbol for value in run.get("verified_symbols") or ()
+                              if (symbol := canonical_research_symbol(value))))[:15]
 
 
 _NO_BUY_SUMMARY = re.compile(

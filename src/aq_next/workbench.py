@@ -1543,6 +1543,7 @@ class Workbench:
             runtime={
                 "profile_root": self.root, "profile_lease": self._profile_lease,
                 "settings_store": settings, "thread_context": route,
+                "code_first_screening": task.get("execution_tier", "research_only") == "research_only",
                 "resolver": AshareSymbolResolver(self.root, allow_network=True),
                 "market_terminal": terminal,
                 "quote_fetcher": partial(read_profile_execution_quote, self.root),

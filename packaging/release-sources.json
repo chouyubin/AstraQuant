@@ -299,6 +299,7 @@
     "src/aq_next/research/openai_responses_input_tokens.py",
     "src/aq_next/research/replay_provider.py",
     "src/aq_next/research/replay_team.py",
+    "src/aq_next/research/short_term_screener.py",
     "src/aq_next/research/strategy_source_attribution.py",
     "src/aq_next/research/strategy_summary.py",
     "src/aq_next/research/strategy_summary_explainer.py",
