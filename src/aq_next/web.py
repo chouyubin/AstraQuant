@@ -359,6 +359,12 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
 
+    def _personal_weixin_backup_schedule_status(self):
+        owner = getattr(self, "_aqn_host_exit_owner", None)
+        host_service = getattr(owner, "host_preferences_service", None)
+        reader = getattr(host_service, "backup_schedule_status", None)
+        return reader() if callable(reader) else None
+
     def _personal_weixin_post(self, action, authorization):
         if (not getattr(self, "_aqn_weixin_available", False)
                 or action in _WEIXIN_QR_ACTIONS and not getattr(self.server, "_aqn_desktop", False)):
@@ -367,6 +373,7 @@ class Handler(BaseHTTPRequestHandler):
             result = self._personal_weixin_workbench().personal_weixin_request(
                 action, self._payload, f"http://127.0.0.1:{self.server.server_address[1]}",
                 authorization=authorization, bridge_service=getattr(self, "_aqn_personal_weixin", None),
+                backup_schedule_status=self._personal_weixin_backup_schedule_status if action == "poll" else None,
             )
         except PersonalWeixinError as exc:
             return self._send(exc.status, {"error": exc.code, "code": exc.code})

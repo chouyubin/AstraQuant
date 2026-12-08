@@ -1029,7 +1029,9 @@ class Workbench:
             "local_sandbox": self._local_sandbox_status(),
         }
 
-    def personal_weixin_request(self, action, payload, base_url, *, authorization=None, bridge_service=None):
+    def personal_weixin_request(
+        self, action, payload, base_url, *, authorization=None, bridge_service=None, backup_schedule_status=None,
+    ):
         from aq_next.personal_weixin import PersonalWeixinError
 
         if self.validation_session is not None:
@@ -1048,7 +1050,7 @@ class Workbench:
             report_lookup=lambda run_id, thread: self._personal_weixin_report(store, run_id, thread),
             enqueue=lambda *a, **kw: self._enqueue_personal_weixin_research(store, *a, **kw),
             finish_thread=lambda thread: self._finish_personal_weixin_context(store, thread),
-            canary=lambda: self._personal_weixin_canary(store),
+            canary=lambda: self._personal_weixin_canary(store, backup_schedule_status),
             chat=lambda *args, **kwargs: self._personal_weixin_chat(store, *args, **kwargs),
             submit=lambda *args: self._personal_weixin_submit(store, *args),
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
@@ -1056,10 +1058,10 @@ class Workbench:
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
         )
 
-    def _personal_weixin_canary(self, store):
+    def _personal_weixin_canary(self, store, backup_schedule_status=None):
         from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
-        from aq_next.weixin_watchdog import SOURCE_CIRCUIT
+        from aq_next.weixin_watchdog import SOURCE_CIRCUIT, backup_receipt_freshness
 
         ledger = "UNVERIFIED"
         try:
@@ -1076,7 +1078,8 @@ class Workbench:
                         "UNVERIFIED")
         return {"ledger": ledger, "primary": last_model_path(False), "backup_model": last_model_path(True),
                 "quotes": ("CIRCUIT_OPEN" if SOURCE_CIRCUIT.open((str(self.root), store.account_id, "quote"))
-                           else "UNVERIFIED"), "backup_freshness": "UNVERIFIED"}
+                           else "UNVERIFIED"),
+                "backup_freshness": backup_receipt_freshness(backup_schedule_status, datetime.now(timezone.utc))}
 
     def _finish_personal_weixin_context(self, store, thread):
         from aq_next.weixin_context_compactor import compact_thread_memory

@@ -74,6 +74,29 @@ def watch_source(key, runner):
     return result
 
 
+def backup_receipt_freshness(read_status, now):
+    """Project age of the owning host's last scheduled backup receipt, not restore health."""
+    from datetime import datetime, timedelta
+
+    if not callable(read_status):
+        return "UNVERIFIED"
+    try:
+        status = read_status()
+        if (not isinstance(status, dict) or status.get("schema") != "AQN-PROFILE-BACKUP-SCHEDULE/1"
+                or status.get("error_code") == "PROFILE_BACKUP_SCHEDULE_STATE_INVALID"):
+            return "UNVERIFIED"
+        reported = status.get("last_success_at")
+        if reported is None:
+            return "NO_SUCCESS_RECEIPT"
+        captured = datetime.fromisoformat(reported)
+        age = now - captured
+    except (OSError, ValueError, TypeError, RuntimeError, OverflowError):
+        return "UNVERIFIED"
+    if age < timedelta():
+        return "UNVERIFIED"
+    return "FRESH" if age <= timedelta(hours=36) else "STALE"
+
+
 def due_daily_canary(state, now):
     from datetime import datetime
     from zoneinfo import ZoneInfo

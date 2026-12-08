@@ -7,7 +7,7 @@ from aq_next.research.short_term_screener import hard_screen
 from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
 from aq_next.weixin_context_assembler import assemble_weixin_context, prompt_size, render
 from aq_next.weixin_memory_store import active_memory, handle_memory_command, recall_research_refs
-from aq_next.weixin_watchdog import SourceCircuit, due_daily_canary
+from aq_next.weixin_watchdog import SourceCircuit, backup_receipt_freshness, due_daily_canary
 from test_personal_weixin import http_sandbox, post
 
 
@@ -79,6 +79,55 @@ def test_source_circuit_and_daily_canary_are_bounded():
     assert due_daily_canary({}, (now - timedelta(seconds=1)).timestamp()) is None
     assert due_daily_canary({}, now.timestamp()) == "2026-12-08"
     assert due_daily_canary({"last_daily_canary": {"day": "2026-12-08"}}, now.timestamp()) is None
+
+
+def test_backup_canary_uses_only_age_of_bound_success_receipt():
+    now = datetime(2026, 12, 8, 1, tzinfo=timezone.utc)
+    schema = "AQN-PROFILE-BACKUP-SCHEDULE/1"
+    for hours, expected in [(0, "FRESH"), (36, "FRESH"), (37, "STALE"), (-1, "UNVERIFIED")]:
+        receipt = {"schema": schema, "status": "failed", "error_code": "PROFILE_SNAPSHOT_BUSY",
+                   "last_success_at": (now - timedelta(hours=hours)).isoformat()}
+        assert backup_receipt_freshness(lambda: receipt, now) == expected
+    assert backup_receipt_freshness(lambda: {"schema": schema}, now) == "NO_SUCCESS_RECEIPT"
+    assert backup_receipt_freshness(lambda: {"schema": schema, "last_success_at": "bad"}, now) == "UNVERIFIED"
+    assert backup_receipt_freshness(lambda: None, now) == "UNVERIFIED"
+
+
+def test_authenticated_poll_projects_the_host_backup_receipt_once(tmp_path, monkeypatch):
+    from aq_next import personal_weixin, web
+
+    today = datetime(2026, 12, 8, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(personal_weixin.time, "time", lambda: today.timestamp())
+    calls = []
+
+    def read_backup_status():
+        calls.append(1)
+        return {"schema": "AQN-PROFILE-BACKUP-SCHEDULE/1", "last_success_at": today.isoformat(),
+                "last_success_bundle_ref": "private-backup-reference"}
+
+    # Supply only the backup reader for a loopback fixture; retain the same
+    # handler, bridge bearers and account path as the normal product.
+    monkeypatch.setattr(web.Handler, "_personal_weixin_backup_schedule_status", lambda self: read_backup_status())
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        wb.execute("local_sandbox_enable", {"initial_cash": "100000", "start_automatic": False})
+        prefix = "/api/personal-weixin/"
+        rc, enabled = post(url, prefix + "enable", {"notifications_enabled": True}, **{"X-AQN-CSRF": csrf})
+        assert rc == 200, enabled
+        bearer = {"Authorization": "Bearer " + json.loads(Path(enabled["connection_file"]).read_text())["token"]}
+        rc, body = post(url, prefix + "bridge/message", {
+            "account_id": "wx-test", "sender_id": "owner", "message_id": "bind-canary",
+            "text": "绑定 " + enabled["pairing_code"],
+        }, **bearer)
+        assert rc == 200, body
+        assert post(url, prefix + "bridge/poll")[0] == 401
+        assert calls == []
+        assert post(url, prefix + "bridge/poll", **bearer)[0] == 200
+        assert post(url, prefix + "bridge/poll", **bearer)[0] == 200
+        assert calls == [1]
+        snapshot = wb.personal_weixin._read()["last_daily_canary"]
+        assert snapshot["backup_freshness"] == "FRESH"
+        assert "private-backup-reference" not in json.dumps(snapshot)
+        wb.close()
 
 
 def test_memory_governance_on_authenticated_http_is_zero_model_and_survives_new_thread(tmp_path, monkeypatch):
