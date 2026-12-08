@@ -640,6 +640,14 @@ class PersonalWeixin:
             now = time.time()
             prune_transport_state(state, now)
             state["messages"][command] = {"fingerprint": fingerprint, "at": now}
+            # Keep the established prompt retry for fill/alert notices only.
+            # New messages never reset task-report backoff or ambiguous send claims.
+            for delivery_id, delivery in state["deliveries"].items():
+                if not requires_claim(delivery_id):
+                    delivery.pop("retry_at", None)
+            last_delivery = state.get("last_delivery")
+            if last_delivery and not requires_claim(last_delivery["id"]):
+                last_delivery["retry_at"] = None
             self._save(state)
             history_command, is_receipt = command, False
             try:
