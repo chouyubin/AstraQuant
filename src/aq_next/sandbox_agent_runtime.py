@@ -721,6 +721,7 @@ def _failure(detail, trace=()):
         "MODEL_CONFIGURATION_REQUIRED": "请前往「设置 → 模型与连接」配置模型。",
         "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED": "请前往「设置 → 模型与连接」勾选允许云端模型读取沙盒脱敏上下文并保存。桌面与微信联动共用此授权。",
         "DISPATCH_MODEL_TIMEOUT": "模型响应超时，请稍后重试或切换更快模型。",
+        "DISPATCH_FINAL_REQUEST_INVALID": "报告合成请求未通过校验（REQUEST_INVALID），未发送该请求。",
         "DISPATCH_PROVIDER_FAILED": "当前所选模型服务调用失败，请检查 API Key、额度或网络连通性。",
         "DISPATCH_MODEL_RATE_LIMITED": "当前模型请求受到限流，请稍后重试。",
         "AGENT_STEP_LIMIT": "已达到工具调用上限，本轮无法取得完整结论。",
@@ -889,7 +890,19 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     def fail(detail):
         return finish(_failure(detail, trace))
 
+    def fail_invocation(exc, *, stage, detail):
+        from aq_next.providers.invocation_diagnostics import classify_model_exception
+
+        outcome = fail(detail)
+        diagnostic = classify_model_exception(exc)
+        outcome["model_diagnostic"] = {"stage": stage, "error_code": diagnostic.error_code.value,
+                                       "http_status": diagnostic.http_status}
+        if detail in {"DISPATCH_PROVIDER_FAILED", "DISPATCH_MODEL_TIMEOUT", "DISPATCH_MODEL_RATE_LIMITED"}:
+            outcome["reply"] = diagnostic.user_summary
+        return outcome
+
     trace = []
+    synthesis_observations = []
     listed_symbols = []
     user_symbols = _symbols(message)
     prices = set()
@@ -932,23 +945,31 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                 len(trace) >= max_total_trace or deadline - monotonic() < 8):
             emit("synthesis_start")
             synthesis = True
-            native_history.append({"role": "system", "content": _FINAL_ONLY})
             react_history.append({"role": "system", "content": _FINAL_ONLY})
+        stage = "FINAL_SYNTHESIS" if synthesis else "TOOL_EXCHANGE"
         requested_choice = "required" if (force_tool_next and not synthesis and schemas) else None
         force_tool_next = False
         if native_invoker is not None:
+            request_history = native_history
+            if synthesis:
+                from aq_next.providers.invocation_diagnostics import final_synthesis_messages
+
+                request_history = final_synthesis_messages(
+                    system_prompt, _FINAL_ONLY, message, context, synthesis_observations,
+                    [row for row in trace if row.get("prefetched") and not row["ok"]],
+                )
             try:
                 if native_supports_choice and requested_choice is not None:
                     raw = _bounded(
                         lambda: native_invoker(
-                            native_history, None if synthesis else schemas, deadline - monotonic(),
+                            request_history, None if synthesis else schemas, deadline - monotonic(),
                             tool_choice=requested_choice,
                         ),
                         deadline, cancel_event,
                     )
                 else:
                     raw = _bounded(
-                        lambda: native_invoker(native_history, None if synthesis else schemas, deadline - monotonic()),
+                        lambda: native_invoker(request_history, None if synthesis else schemas, deadline - monotonic()),
                         deadline, cancel_event,
                     )
                 assistant = extract_chat_tool_message(unwrap(raw))
@@ -965,12 +986,14 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                     reply, calls = saved_first_reply, ()
                 else:
                     return fail(_model_failure("TOOL_FAILED"))
-            except TimeoutError:
-                return fail("DISPATCH_MODEL_TIMEOUT")
+            except TimeoutError as exc:
+                return fail_invocation(exc, stage=stage, detail="DISPATCH_MODEL_TIMEOUT")
             except Exception as exc:
                 code = _safe_error_code(exc)
+                if synthesis and code == "REQUEST_INVALID":
+                    return fail_invocation(exc, stage=stage, detail="DISPATCH_FINAL_REQUEST_INVALID")
                 if code not in _UNSUPPORTED:
-                    return fail(_model_failure(code))
+                    return fail_invocation(exc, stage=stage, detail=_model_failure(code))
                 native_invoker = None
                 continue
         else:
@@ -984,10 +1007,10 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                     reply, calls = saved_first_reply, ()
                 else:
                     return fail(_model_failure("TOOL_FAILED"))
-            except TimeoutError:
-                return fail("DISPATCH_MODEL_TIMEOUT")
+            except TimeoutError as exc:
+                return fail_invocation(exc, stage=stage, detail="DISPATCH_MODEL_TIMEOUT")
             except Exception as exc:
-                return fail(_model_failure(_safe_error_code(exc)))
+                return fail_invocation(exc, stage=stage, detail=_model_failure(_safe_error_code(exc)))
             else:
                 try:
                     reply, calls = _decode_react(unwrap(raw))
@@ -1103,6 +1126,7 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                 draft_card = draft
             trace.append(record)
             tool = record["tool"]
+            synthesis_observations.append(f"[{tool}] {result}")
             if call_id is not None:
                 native_history.append({"role": "tool", "tool_call_id": call_id, "content": result})
             react_history.extend((

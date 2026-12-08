@@ -238,3 +238,26 @@ def test_task_and_run_limits_keep_most_recent_receipts(tmp_path):
     assert len(history) == 10
     assert [run["summary"] for run in history] == [f"研究结论 {index}" for index in range(21, 31)]
 
+
+
+def test_run_persists_final_synthesis_failure_after_reopen(tmp_path):
+    team = SandboxMultiAgentStore(tmp_path)
+    task_id = _create(team)["task"]["task_id"]
+    calls = []
+
+    def fail(_):
+        calls.append(True)
+        return {
+            "status": "FAILED", "detail": "DISPATCH_FINAL_REQUEST_INVALID",
+            "reply": "最终合成请求未发出。",
+            "model_diagnostic": {"stage": "FINAL_SYNTHESIS", "error_code": "REQUEST_INVALID",
+                                 "http_status": None, "raw": "private-secret"},
+        }
+
+    manage_scheduled_tasks(team, {"action": "run_now", "task_id": task_id}, now=_FRIDAY, run_agent=fail)
+    assert calls == [True]
+    run = SandboxMultiAgentStore(tmp_path).status()["scheduled_task_runs"][-1]
+    assert run["error_code"] == "DISPATCH_FINAL_REQUEST_INVALID"
+    assert run["model_diagnostic"] == {
+        "stage": "FINAL_SYNTHESIS", "error_code": "REQUEST_INVALID", "http_status": None,
+    }

@@ -1213,6 +1213,8 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
         clock.sleep(2**attempt)
     if stop and stop():
         return None
+    if not code and answer.get("status") in {"FAILED", "ERROR", "TIMEOUT", "BLOCKED"}:
+        code = _safe_text(answer.get("detail"), 96)
     summary = _safe_text(str(answer.get("reply") or answer.get("summary") or "").strip(), 16000)
     succeeded = bool(summary) and not code and answer.get("ok", True) is not False and answer.get("status") not in {
         "FAILED", "ERROR", "CANCELLED", "TIMEOUT", "BLOCKED",
@@ -1261,6 +1263,19 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
                usage={key: value for key, value in usage.items()
                       if key in {"prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens"}
                       and type(value) is int and value >= 0} if isinstance(usage, Mapping) else {})
+    diagnostic = answer.get("model_diagnostic")
+    if isinstance(diagnostic, Mapping):
+        from aq_next.providers.invocation_diagnostics import ModelErrorCode
+
+        stage = diagnostic.get("stage")
+        reason = diagnostic.get("error_code")
+        http_status = diagnostic.get("http_status")
+        if stage in ("FINAL_SYNTHESIS", "TOOL_EXCHANGE") and reason in {e.value for e in ModelErrorCode}:
+            run["model_diagnostic"] = {
+                "stage": stage,
+                "error_code": reason,
+                "http_status": http_status if type(http_status) is int and 100 <= http_status <= 599 else None,
+            }
     with team_store._lock:
         state = team_store._load_unlocked()
         task = _find_task(state["scheduled_tasks"], task_id)

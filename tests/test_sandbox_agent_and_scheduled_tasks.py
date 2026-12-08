@@ -291,3 +291,53 @@ def test_budgeted_native_tool_transcript_uses_wire_digest_and_receipt(tmp_path, 
     followup = client.prepare_request(transcript, chat_tools=schemas)
     assert followup.body_digest != prepared.body_digest
     assert json.loads(followup.wire_bytes)["messages"][-1]["tool_call_id"] == "call_a"
+
+
+@pytest.mark.parametrize("trigger", ["step_limit", "low_time"])
+def test_native_final_synthesis_preserves_observations_without_tool_roles(trigger, monkeypatch):
+    from aq_next.providers.budgeted import BudgetedModelClient
+
+    calls = [
+        ("pingan_news", {"query": "平安银行"}),
+        ("pingan_quotes", {"symbols": ["000001.SZ"]}),
+    ]
+    if trigger == "step_limit":
+        calls = [("pingan_hot_stocks", {})] * (agent.MAX_AGENT_STEPS - len(calls)) + calls
+    elapsed = [0]
+    exchanges = iter(enumerate(calls))
+
+    class PingAn(_PingAn):
+        def search_news(self, query):
+            return []
+
+        def query_quotes(self, symbols):
+            return {"items": [{"code": "SZ000001", "price": 10.12, "observed_at": "2099-01-05T15:00:00+08:00"}]}
+
+    def native(messages, schemas, remaining):
+        if schemas is None:
+            normalized = BudgetedModelClient._messages(messages)
+            assert [row["role"] for row in normalized] == ["system", "user"]
+            evidence = normalized[1]["content"]
+            assert "2099-01-05T15:00:00+08:00" in evidence
+            assert "平安证券 AI Skill" in evidence and "NO_DATA" in evidence
+            assert "本轮工具观测" in evidence
+            return {"content": "平安银行 000001.SZ，参考价 10.12 元，公告证据缺失。"}
+        batch = [next(exchanges)] if trigger == "low_time" else list(exchanges)
+        return {"tool_calls": [
+            {"id": f"call_{i}", "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args),
+            }} for i, (name, args) in batch
+        ]}
+
+    def event(row):
+        if trigger == "low_time" and row["type"] == "tool_end" and row["tool"] == "pingan_quotes":
+            elapsed[0] = agent._INTERACTIVE_TIMEOUT - 7
+
+    monkeypatch.setattr(agent, "monotonic", lambda: elapsed[0])
+    result = agent.run_sandbox_agent_turn(
+        "核对平安银行现价和公告", native_invoker=native, pingan_client=PingAn(),
+        llm_invoker=lambda *_: pytest.fail("must not replay tools"), on_event=event,
+    )
+    assert result["status"] == "SUCCESS", result
+    assert "10.12" in result["reply"] and "数据缺口" in result["reply"]
+    assert len(result["tool_trace"]) == len(calls)

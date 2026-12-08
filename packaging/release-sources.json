@@ -255,6 +255,7 @@
     "src/aq_next/providers/budgeted.py",
     "src/aq_next/providers/chat_connection_snapshot.py",
     "src/aq_next/providers/configured_model.py",
+    "src/aq_next/providers/invocation_diagnostics.py",
     "src/aq_next/providers/data.py",
     "src/aq_next/providers/local_llama.py",
     "src/aq_next/providers/mcp_client.py",
