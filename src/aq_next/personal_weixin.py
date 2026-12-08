@@ -561,6 +561,14 @@ class PersonalWeixin:
                 return state.get("thread")
             return None
 
+    def latest_research_delivery(self, thread, sandbox_account):
+        with self._lease.operation():
+            state = self._read()
+            if (state.get("enabled") and state.get("binding") and state.get("thread") == thread
+                    and state.get("sandbox_account") == sandbox_account):
+                return state.get("latest_research_delivery")
+        return None
+
     def pending_for_thread(self, thread, sandbox_account):
         with self._lease.operation(), self._lock:
             state = self._read()
@@ -1188,6 +1196,8 @@ class PersonalWeixin:
         now = int(time.time())
         retry_at = None
         if payload["ok"]:
+            if match := re.fullmatch(r"TASKRUN-([A-F0-9]{16})", delivery_id):
+                state["latest_research_delivery"] = {"run_id": match[1], "at": time.time()}
             del state["deliveries"][delivery_id]
         else:
             retry_at = now + DELIVERY_RETRY_SECONDS

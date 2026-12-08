@@ -25,6 +25,7 @@ from aq_next.data.pingan_skill_contracts import (
 from aq_next.providers.openai_compatible import extract_chat_tool_message
 from aq_next.sandbox_action_policy import ActionTier, evaluate_action_policy, tier_of
 from aq_next.sandbox_agent_tools import build_business_tools, plan_tool_schemas
+from aq_next.sandbox_tool_middleware import TurnToolAttempts, normalize_market_arguments, select_schemas
 
 MAX_AGENT_STEPS = 6
 _TOOL_TIMEOUT = 10
@@ -91,6 +92,10 @@ _TOOLS = {
         "获取自选股与持仓的公开实时/分钟行情快照与短期涨跌幅，用于无平安热股榜时基于自选/持仓做短线筛选（仅供研究）",
         (), {"interval": _choice("5m", "15m", "30m", "60m"), "limit": {**_INTEGER, "maximum": 12}}, None,
     ),
+    "get_stock_decision_brief": ("汇总单股只读行情、近五日量价、持有状态与新闻；明确缺源",
+        ("query",), {"query": {**_TEXT, "maxLength": 24}, "include_news": _BOOLEAN}, None),
+    "screen_short_term_candidates": ("仅在已有自选与持仓中以明确量价筛出研究候选",
+        (), {"style": _choice("momentum"), "limit": {**_INTEGER, "maximum": 12}}, None),
     "submit_screening_candidates": (
         "提交本轮定时选股/研判的结构化候选列表（仅允许填入本轮工具已核验的证券代码）。"
         "action 须显式标明 BUY（建议买入）、WATCH（观察暂不买）或 AVOID（明确回避）；"
@@ -247,6 +252,8 @@ _EXTERNAL_PRIVATE_FIELD = re.compile(
     r"(?:account|order|phone|credential)[ _-]*(?:id|number)\b|\b(?:sk|pk)-[A-Za-z0-9_-]{12,}\b", re.I,
 )
 _GAP_LABELS = {
+    "TOOL_REPEAT_SUPPRESSED": "相同工具请求本轮已处理",
+    "TOOL_NOT_ADVERTISED": "工具不在本轮可用范围",
     "PINGAN_SKILL_NOT_CONFIGURED": "平安投研尚未配置可用的 API Key，或当前网络访问已关闭",
     "RATE_LIMIT_EXCEEDED": "平安接口限流，请稍后重试",
     "DAILY_QUOTA_EXCEEDED": "平安接口今日配额已用尽",
@@ -466,8 +473,12 @@ def _tool_call(name, arguments, callbacks, pingan_client, read_only):
             arguments = None
     if not isinstance(arguments, Mapping):
         return _invalid_argument(name, "JSON 对象")
-    if read_only and (name in _PROPOSALS or name == "manage_scheduled_tasks" and arguments.get("action") != "list"):
+    if read_only and (name in _PROPOSALS or name == "manage_scheduled_tasks" and arguments.get("action") != "list"
+                      or name in _BUSINESS_TOOLS and tier_of(name) is not ActionTier.READ_ONLY):
         return _error("READ_ONLY", "定时任务仅允许读取，禁止修改任务、自选及委托。")
+    if method and _private_arguments(_tool_json(dict(arguments))):
+        return _error("EXTERNAL_QUERY_PRIVATE", "请使用不含凭据、账户标识和账户数据的投研查询。")
+    arguments = normalize_market_arguments(name, arguments, callbacks.get("resolve_ashare_symbol"))
     for key in required:
         if key not in arguments:
             return _invalid_argument(name, key)
@@ -481,8 +492,6 @@ def _tool_call(name, arguments, callbacks, pingan_client, read_only):
         return _invalid_argument(name, issue)
     if method and pingan_client is None:
         return _error("PINGAN_SKILL_NOT_CONFIGURED", "平安投研未配置可用凭据或网络。")
-    if method and _private_arguments(_tool_json(dict(arguments))):
-        return _error("EXTERNAL_QUERY_PRIVATE", "请使用不含凭据、账户标识和账户数据的投研查询。")
     callback = getattr(pingan_client, method, None) if method else callbacks.get(name)
     if callback is None:
         return _error("TOOL_UNAVAILABLE", "当前入口未提供此工具。")
@@ -733,7 +742,7 @@ def _failure(detail, trace=()):
 def run_sandbox_agent_turn(message, *, llm_invoker, tools=None, pingan_client=None,
                            native_invoker=None, read_only=False, accepts_remaining=False,
                            on_event=None, cancel_event=None, memory=None, allow_proposals=None,
-                           emit_dispatch=True, emit_terminal=True, task_mode=None):
+                           emit_dispatch=True, emit_terminal=True, task_mode=None, compact_tools=False):
     """Run Chat Completions tools or Structured JSON ReAct within one turn budget."""
     def emit(kind, **payload):
         if on_event is not None:
@@ -748,7 +757,7 @@ def run_sandbox_agent_turn(message, *, llm_invoker, tools=None, pingan_client=No
             message, llm_invoker=llm_invoker, tools=tools, pingan_client=pingan_client,
             native_invoker=native_invoker, read_only=read_only, accepts_remaining=accepts_remaining,
             emit=emit, cancel_event=cancel_event, memory=memory, allow_proposals=allow_proposals,
-            task_mode=task_mode,
+            task_mode=task_mode, compact_tools=compact_tools,
         )
     except AgentCancelled:
         result = {"status": "CANCELLED", "detail": "REQUEST_CANCELLED",
@@ -768,7 +777,7 @@ def _accepts_tool_choice(invoker):
     )
 
 
-def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, cancel_event, emit):
+def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, cancel_event, emit, attempts):
     """Deterministically hydrate baseline read-only evidence before Turn 1 of a scheduled task.
 
     Follows the Workflow + Agent hybrid pattern: never gamble on a stochastic model
@@ -787,7 +796,7 @@ def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, 
         step = len(prefetched_records) + 1
         for _, _, _, observation, record in _execute_calls(
             [(None, tool_name, arguments)], callbacks, pingan_client, read_only,
-            deadline, cancel_event, emit, step - 1, False,
+            deadline, cancel_event, emit, step - 1, False, attempts,
         ):
             result_text, _, obs_syms, obs_prices, obs_sym_prices = observation
             record["prefetched"] = True
@@ -822,11 +831,15 @@ def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, 
 
 
 def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, read_only,
-              accepts_remaining, emit, cancel_event, memory, allow_proposals, task_mode=None):
+              accepts_remaining, emit, cancel_event, memory, allow_proposals, task_mode=None, compact_tools=False):
     callbacks = dict(tools or {})
     if not allow_proposals:
         callbacks = {name: callback for name, callback in callbacks.items() if name not in _PROPOSALS}
     pingan_ready = pingan_client is not None
+    if compact_tools:
+        from aq_next.sandbox_composite_tools import build_research_composites
+
+        callbacks.update(build_research_composites(callbacks, pingan_client))
     submitted_candidates = None
     symbols = set()
 
@@ -866,6 +879,11 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
         callbacks["submit_screening_candidates"] = _submit_candidates
 
     schemas = _schemas(callbacks, read_only, pingan_ready=pingan_ready, task_mode=task_mode, goal=message)
+    advertised = None
+    if compact_tools:
+        schemas = select_schemas(schemas, message, scheduled=task_mode == "scheduled")
+        advertised = frozenset(schema["function"]["name"] for schema in schemas)
+    attempts = TurnToolAttempts()
     native_supports_choice = _accepts_tool_choice(native_invoker) if native_invoker is not None else False
     turn_started = monotonic()
     deadline = turn_started + (_SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT)
@@ -910,7 +928,7 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     prefetch_block = None
     if task_mode == "scheduled":
         pf_records, pf_lines, pf_syms, pf_listed, pf_prices, pf_sym_prices = _prefetch_scheduled_evidence(
-            callbacks, pingan_client, read_only, deadline, cancel_event, emit,
+            callbacks, pingan_client, read_only, deadline, cancel_event, emit, attempts,
         )
         trace.extend(pf_records)
         symbols.update(pf_syms)
@@ -1114,7 +1132,7 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
             return fail("AGENT_STEP_LIMIT")
         for call_id, name, arguments, observation, record in _execute_calls(
                 calls[:max_total_trace - len(trace)], callbacks, pingan_client, read_only,
-                deadline, cancel_event, emit, len(trace), allow_proposals):
+                deadline, cancel_event, emit, len(trace), allow_proposals, attempts, advertised):
             result, draft, observed_symbols, observed_prices, observed_symbol_prices = observation
             symbols.update(observed_symbols)
             listed_symbols.extend(symbol for symbol in _ordered_symbols(result)
@@ -1136,7 +1154,10 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     return fail("AGENT_STEP_LIMIT")
 
 
-def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, offset, allow_proposals):
+def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, offset, allow_proposals,
+                   attempts, advertised=None):
+    claimed = tuple(attempts.claim(call[1], call[2], _loads) for call in calls)
+
     def execute(call, step):
         _, name, arguments = call
         _check_cancelled(signal)
@@ -1151,6 +1172,12 @@ def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, 
             tool_deadline = max(tool_deadline, deadline - 8)
 
         def observe():
+            if not claimed[step - offset - 1]:
+                denied = _error("TOOL_REPEAT_SUPPRESSED", "相同参数本轮已处理，请使用已有回执，不要再调用。")
+                return denied, _tool_json(denied), None, set(), set(), {}
+            if advertised is not None and tool not in advertised:
+                denied = _error("TOOL_NOT_ADVERTISED", "该工具不在本轮可用范围。")
+                return denied, _tool_json(denied), None, set(), set(), {}
             if tool in _PROPOSALS and not allow_proposals:
                 denied = _error("SANDBOX_DRAFT_REQUEST_REQUIRED", "草稿需要用户明确提出。")
                 return denied, _tool_json(denied), None, set(), set(), {}
@@ -1180,7 +1207,8 @@ def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, 
 
     def is_writer(call):
         name = call[1]
-        return isinstance(name, str) and (name in _PROPOSALS or name == "manage_scheduled_tasks")
+        return isinstance(name, str) and (name in _PROPOSALS or name == "manage_scheduled_tasks"
+                                          or name in _BUSINESS_TOOLS and tier_of(name) is not ActionTier.READ_ONLY)
 
     start = 0
     while start < len(calls):
@@ -1697,7 +1725,7 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
         native_invoker=native, read_only=read_only, accepts_remaining=True,
         memory=_memory_prompt(context), on_event=on_event, cancel_event=cancel_event,
         allow_proposals=allow_proposals, emit_dispatch=on_event is None, emit_terminal=on_event is None,
-        task_mode=task_mode,
+        task_mode=task_mode, compact_tools=channel == "weixin" or task_mode == "scheduled",
     )
     if result.get("status") == "SUCCESS" and not read_only:
         listed = result.get("verified_symbols") or ()

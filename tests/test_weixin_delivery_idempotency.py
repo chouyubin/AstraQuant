@@ -66,7 +66,8 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
             assert release.wait(8)
             if succeeded:
                 return {"reply": "隔离研究报告\n|证券|行情|来源|时点|状态|\n|---|---|---|---|---|\n"
-                                     "|002023.SZ|10.01|样本|15:00|只读|\n" + "分段正文" * 390}
+                                     "|002023.SZ|10.01|样本|15:00|只读|\n" + "分段正文" * 390,
+                            "verified_symbols": ["002023.SZ"]}
             return {"status": "FAILED", "detail": "DISPATCH_FINAL_REQUEST_INVALID",
                     "reply": "最终合成请求未发出。"}
 
@@ -120,6 +121,9 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
                 assert "3/5" in send("page-3", "下一页")
             bridge("ack", {"id": delivery["id"], "ok": True})
             assert all(not bridge("poll")["deliveries"] for _ in range(3))
+            if succeeded:
+                assert "002023.SZ" in send("follow", "把第1只加入自选")
+                assert "002023.SZ" in {row["symbol"] for row in team.status()["watchlist_items"]}
             runs = team.status()["scheduled_task_runs"]
             assert len(runs) == len(attempts) == 1
             assert runs[0]["status"] == ("COMPLETED" if succeeded else "FAILED")

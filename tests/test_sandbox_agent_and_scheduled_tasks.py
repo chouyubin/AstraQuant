@@ -145,7 +145,9 @@ def test_agent_loop_cannot_exceed_six_calls():
         tools={"get_account_overview": lambda: observed.append(True) or {"sandbox_only": True}},
     )
     assert result["detail"] == "AGENT_STEP_LIMIT"
-    assert len(result["tool_trace"]) == len(observed) == agent.MAX_AGENT_STEPS == 6
+    assert len(result["tool_trace"]) == agent.MAX_AGENT_STEPS == 6
+    assert len(observed) == 1
+    assert all(row["summary"] == "TOOL_REPEAT_SUPPRESSED" for row in result["tool_trace"][1:])
 
 
 def test_agent_read_only_blocks_mutations_and_unknown_broker_tools():
@@ -302,11 +304,15 @@ def test_native_final_synthesis_preserves_observations_without_tool_roles(trigge
         ("pingan_quotes", {"symbols": ["000001.SZ"]}),
     ]
     if trigger == "step_limit":
-        calls = [("pingan_hot_stocks", {})] * (agent.MAX_AGENT_STEPS - len(calls)) + calls
+        calls = [("pingan_hot_stocks", {"size": i + 1})
+                 for i in range(agent.MAX_AGENT_STEPS - len(calls))] + calls
     elapsed = [0]
     exchanges = iter(enumerate(calls))
 
     class PingAn(_PingAn):
+        def query_hot_stocks(self, **kwargs):
+            return super().query_hot_stocks()
+
         def search_news(self, query):
             return []
 

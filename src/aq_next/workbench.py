@@ -2196,11 +2196,24 @@ class Workbench:
                 else knowledge_command(self.root, account, message)
             )
             if weixin_pending is not None and result is None:
-                from aq_next.weixin_session_state import SLOT_TTL, resolve_reference
+                from aq_next.weixin_session_state import SLOT_TTL, listed_symbols, resolve_reference
 
                 slots = dispatch_context.get("_weixin_slots") or {}
-                recent = 0 <= datetime.now(timezone.utc).timestamp() - slots.get("at", 0) <= SLOT_TTL
+                now = datetime.now(timezone.utc).timestamp()
+                recent = 0 <= now - slots.get("at", 0) <= SLOT_TTL
                 reference = resolve_reference(message, slots.get("symbols", []) if recent else [])
+                if reference is not None:
+                    delivered = self.personal_weixin.latest_research_delivery(thread, store.account_id) or {}
+                    ack_at = delivered.get("at", 0)
+                    if ack_at > slots.get("at", 0) and 0 <= now - ack_at <= SLOT_TTL:
+                        run = next((row for row in reversed(team_store.status()["scheduled_task_runs"])
+                                    if row.get("run_id") == delivered["run_id"] and row.get("status") == "COMPLETED"
+                                    and (row.get("tier_outcome") or {}).get("tier") == "research_only"
+                                    and row.get("weixin_delivery_thread") == thread), None)
+                        if run is not None:
+                            symbols = listed_symbols([{"symbol": symbol} for symbol in run.get("verified_symbols", ())])
+                            dispatch_context["_weixin_slots"] = {"at": ack_at, "symbols": symbols}
+                            reference = resolve_reference(message, symbols)
                 if reference is not None:
                     symbols, field = reference
                     if not symbols:
@@ -2383,6 +2396,10 @@ class Workbench:
                 from aq_next.weixin_session_state import is_position_query, listed_symbols
 
                 slot_items = listed
+                task_run = result.get("run")
+                if (isinstance(task_run, dict) and task_run.get("status") == "COMPLETED"
+                        and task_run.get("origin_channel") == "weixin" and task_run.get("origin_mode") == "run_now"):
+                    slot_items = [{"symbol": symbol} for symbol in task_run.get("verified_symbols", ())]
                 if result.get("kind") == "STATUS" and is_position_query(message):
                     positions = (result.get("account_views") or {}).get("positions")
                     if isinstance(positions, list):

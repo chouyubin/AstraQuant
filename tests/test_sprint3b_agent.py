@@ -137,7 +137,7 @@ def test_agent_output_floor_applies_to_local_usage_grant(tmp_path, isolated_prof
 
 
 @pytest.mark.parametrize("tool, arguments, field", [
-    ("pingan_quotes", {"symbols": ["000001"]}, "symbols"),
+    ("pingan_quotes", {"symbols": ["00000"]}, "symbols"),
     ("pingan_fundflow", {}, "symbols"),
     ("pingan_kline", {"symbol": "000001.SZ", "last_n": 181}, "last_n"),
     ("pingan_etf_filter", {"fields": "code", "wheres": [{"field": "code", "type": 9, "value": "000001.SZ"}]}, "wheres"),
