@@ -10,6 +10,8 @@ from aq_next.personal_weixin_login import _launch, _stop
 
 
 GATEWAY_STARTUP_TIMEOUT = 90
+GATEWAY_RECONNECT_TIMEOUT = 12
+GATEWAY_RESTART_COOLDOWN = 20
 
 
 def _is_ready(port):
@@ -28,19 +30,23 @@ def _is_ready(port):
 
 
 class WeixinGateway:
-    def __init__(self, *, prepare, startup_timeout=GATEWAY_STARTUP_TIMEOUT):
+    def __init__(self, *, prepare, startup_timeout=GATEWAY_STARTUP_TIMEOUT,
+                 reconnect_timeout=GATEWAY_RECONNECT_TIMEOUT, restart_cooldown=GATEWAY_RESTART_COOLDOWN):
         self._prepare = prepare
         self._startup_timeout = startup_timeout
+        self._reconnect_timeout = reconnect_timeout
+        self._restart_cooldown = restart_cooldown
+        self._restart_after = 0.0
         self._condition = threading.Condition()
         self._closed = threading.Event()
         self._worker = None
-        self._process = None
         self._state = "IDLE"
         self._error = None
 
     def ensure_running(self):
         with self._condition:
-            if self._closed.is_set() or (self._worker is not None and self._worker.is_alive()):
+            if (self._closed.is_set() or (self._worker is not None and self._worker.is_alive())
+                    or time.monotonic() < self._restart_after):
                 return
             self._set("STARTING")
             self._worker = threading.Thread(target=self._run, daemon=True)
@@ -55,14 +61,13 @@ class WeixinGateway:
 
     def wait_ready(self, timeout):
         with self._condition:
-            self._condition.wait_for(lambda: self._state != "STARTING", timeout)
+            self._condition.wait_for(lambda: self._state not in {"STARTING", "RECONNECTING"}, timeout)
             return self._state == "READY"
 
     def close(self, timeout=5) -> bool:
         with self._condition:
             self._closed.set()
             self._set("CLOSED")
-            self._stop_process()
             worker = self._worker
         if worker is None:
             return True
@@ -74,11 +79,6 @@ class WeixinGateway:
     def _set(self, state, error=None):
         self._state, self._error = state, error
         self._condition.notify_all()
-
-    def _stop_process(self):
-        if self._process is not None:
-            _stop(*self._process)
-            self._process = None
 
     def _run(self):
         process = None
@@ -93,37 +93,43 @@ class WeixinGateway:
                 if self._closed.is_set():
                     return
             process, job = _launch([*prefix, "gateway", "run", "--bind", "loopback"], env, capture=False)
-            with self._condition:
-                self._process = (process, job)
-                if self._closed.is_set():
-                    self._stop_process()
-                    return
             error = self._monitor(process, int(port))
         except (OSError, RuntimeError, ValueError):
             pass
         finally:
-            with self._condition:
-                self._stop_process()
+            # A retiring child is reaped by the sole worker, without holding
+            # the status lock or blocking the desktop caller of close().
             if process is not None:
-                process.wait()
+                try:
+                    _stop(process, job)
+                finally:
+                    process.wait()
             with self._condition:
                 if not self._closed.is_set():
+                    self._restart_after = time.monotonic() + self._restart_cooldown
                     self._set("FAILED", error)
 
     def _monitor(self, process, port):
-        deadline = time.monotonic() + self._startup_timeout
+        startup_deadline = time.monotonic() + self._startup_timeout
+        reconnect_deadline = None
         was_ready = False
         while not self._closed.is_set() and process.poll() is None:
             ready = _is_ready(port) and process.poll() is None
+            now = time.monotonic()
             with self._condition:
                 if self._closed.is_set():
                     break
                 if ready:
                     was_ready = True
+                    reconnect_deadline = None
                     self._set("READY")
                 elif was_ready:
-                    self._set("FAILED", "NOT_READY")
-                elif time.monotonic() >= deadline:
+                    if reconnect_deadline is None:
+                        reconnect_deadline = now + self._reconnect_timeout
+                        self._set("RECONNECTING")
+                    if now >= reconnect_deadline:
+                        return "RECONNECT_TIMEOUT"
+                elif now >= startup_deadline:
                     return "NOT_READY"
-            self._closed.wait(1 if was_ready else 0.2)
+            self._closed.wait(1 if ready else 0.1)
         return "EXITED"

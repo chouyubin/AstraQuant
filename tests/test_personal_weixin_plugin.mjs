@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 
-import plugin from "../src/aq_next/static/integrations/quantvista-weixin/index.js";
+import plugin, { notificationService } from "../src/aq_next/static/integrations/quantvista-weixin/index.js";
 
 const CHANNEL = "openclaw-weixin";
 const TOKEN = "X".repeat(43);
@@ -25,7 +25,8 @@ async function fixture(t, callbacks = {}) {
     const action = req.url.split("/").at(-1);
     const body = JSON.parse(data);
     requests.push({ action, path: req.url, method: req.method, auth: req.headers.authorization, body });
-    const result = callbacks[action]?.(body) ?? { body: { text: "已绑定个人微信" } };
+    const result = await callbacks[action]?.(body) ?? { body: { text: "已绑定个人微信" } };
+    if (result.disconnect) return res.destroy();
     res.writeHead(result.status ?? 200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result.body));
   });
@@ -39,7 +40,8 @@ async function fixture(t, callbacks = {}) {
   let hook;
   let service;
   const config = {};
-  plugin.register({
+  const warnings = [];
+  const api = {
     pluginConfig: { connectionFile },
     on(name, run) {
       assert.equal(name, "before_dispatch");
@@ -52,14 +54,16 @@ async function fixture(t, callbacks = {}) {
         outbound: {
           async loadAdapter(id) {
             assert.equal(id, CHANNEL);
-            return { sendText: callbacks.send };
+            return callbacks.load ? callbacks.load() : { sendText: callbacks.send };
           },
         },
       },
     },
-    logger: { warn() {} },
-  });
-  return { request: hook, service, requests, connectionFile, connection, config };
+    logger: { warn(message) { warnings.push(message); } },
+  };
+  plugin.register(api);
+  if (callbacks.timing) service = notificationService(api, connectionFile, callbacks.timing);
+  return { request: hook, service, requests, connectionFile, connection, config, warnings };
 }
 
 test("uses channel-authenticated direct peer and the provider message id", async (t) => {
@@ -225,4 +229,72 @@ test("routes supported slash commands and claims terminal delivery before sendin
   }
   assert.deepEqual(requests.map(({ action }) => action), ["message", "poll", "claim", "ack"]);
   assert.deepEqual(requests.at(-1).body, { id, ok: true });
+});
+
+
+test("ambiguous send or claim records one unknown outcome and never replays the task", async (t) => {
+  const id = "TASKRUN-DEADBEEFDEADBEEF";
+  for (const boundary of ["send", "claim"]) {
+    await t.test(boundary, async (sub) => {
+      let sends = 0, stored = false, acknowledgements = 0;
+      const delivery = { id, text: "隔离研究", account_id: CONTEXT.accountId, sender_id: CONTEXT.conversationId };
+      const { request, service, requests, warnings } = await fixture(sub, {
+        timing: { pollMs: 15, bridgeMs: 150, reconnectMs: 60, sendMs: 35 },
+        poll: () => ({ body: { deliveries: stored ? [] : [delivery] } }),
+        claim: () => boundary === "claim" ? { disconnect: true } : { body: { claimed: true } },
+        send: () => { sends += 1; return new Promise(() => {}); },
+        message: () => ({ body: { text: "持仓：隔离样本" } }),
+        ack: ({ error }) => {
+          assert.equal(error, "WEIXIN_DELIVERY_UNKNOWN");
+          acknowledgements += 1;
+          if (acknowledgements === 1) return { disconnect: true };
+          stored = true;
+          return { body: { ok: true } };
+        },
+      });
+      try {
+        service.start();
+        assert.match((await request({ ...EVENT, content: "查询持仓" }, CONTEXT)).text, /持仓/);
+        const deadline = Date.now() + 1500;
+        while ((!stored || requests.filter(row => row.action === "poll").length < 3) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(stored, true);
+        assert.equal(acknowledgements, 2);
+        assert.equal(requests.filter(row => row.action === "claim").length, 1);
+        assert.equal(sends, boundary === "send" ? 1 : 0);
+        assert.deepEqual(service.status(), { hosting: "RUNNING", bridge_poll: "RECENT",
+          login: "UNVERIFIED", terminal: "AVAILABLE", delivery: "UNKNOWN" });
+        if (boundary === "send") assert.ok(warnings.some(msg => msg.includes("WEIXIN_SEND_TIMEOUT")));
+      } finally {
+        await service.stop();
+      }
+      assert.equal(service.status().hosting, "STOPPED");
+    });
+  }
+});
+
+
+test("reconnect timeout is a bounded pre-claim failure rather than a send", async (t) => {
+  const delivery = { id: "TASKRUN-AABBCCDDEEFF1122", text: "隔离研究", account_id: CONTEXT.accountId,
+    sender_id: CONTEXT.conversationId };
+  let ack;
+  const { service, requests, warnings } = await fixture(t, {
+    timing: { pollMs: 200, bridgeMs: 150, reconnectMs: 25, sendMs: 500 },
+    poll: () => ({ body: { deliveries: [delivery] } }),
+    load: () => new Promise(() => {}),
+    ack: body => { ack = body; return { body: { ok: true } }; },
+  });
+  try {
+    service.start();
+    const deadline = Date.now() + 1000;
+    while (!ack && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(ack, { id: delivery.id, ok: false, error: "WEIXIN_DELIVERY_FAILED" });
+    assert.ok(!requests.some(row => row.action === "claim"));
+    assert.ok(warnings.some(msg => msg.includes("WEIXIN_RECONNECT_TIMEOUT")));
+  } finally {
+    await service.stop();
+  }
 });

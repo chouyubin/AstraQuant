@@ -8,6 +8,8 @@ const SYNTHETIC_MESSAGE_ID = /^openclaw-weixin:\d+-[a-f0-9]{8}$/;
 const POLL_INTERVAL_MS = 5_000;
 const BRIDGE_TIMEOUT_MS = 5_000;
 const MESSAGE_TIMEOUT_MS = 60_000;
+const OUTBOUND_RECONNECT_MS = 4_000;
+const OUTBOUND_SEND_MS = 12_000;
 
 const bridgeErrors = {
   PERSONAL_WEIXIN_PAIRING_REJECTED: "绑定码无效或已过期。请在 QuantVista 设置中生成新的绑定码。",
@@ -101,69 +103,115 @@ function messageHandler(path) {
   };
 }
 
-function notificationService(api, path) {
+function boundedOutbound(operation, timeMs, signal, code) {
+  return new Promise((resolve, reject) => {
+    let timer;
+    const finish = (settle, value) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancelled);
+      settle(value);
+    };
+    const cancelled = () => finish(reject, new Error("WEIXIN_OUTBOUND_STOPPED"));
+    if (signal.aborted) return cancelled();
+    signal.addEventListener("abort", cancelled, { once: true });
+    timer = setTimeout(() => finish(reject, new Error(code)), timeMs);
+    Promise.resolve().then(() => {
+      if (signal.aborted) throw new Error("WEIXIN_OUTBOUND_STOPPED");
+      return operation();
+    }).then(value => finish(resolve, value), error => finish(reject, error));
+  });
+}
+
+export function notificationService(api, path, {
+  pollMs = POLL_INTERVAL_MS, bridgeMs = BRIDGE_TIMEOUT_MS,
+  reconnectMs = OUTBOUND_RECONNECT_MS, sendMs = OUTBOUND_SEND_MS,
+} = {}) {
   let controller;
   let timer;
   let running;
-  const sentAwaitingAck = new Map();
+  const pendingAck = new Map();
+  const health = {
+    hosting: "IDLE", bridge_poll: "UNOBSERVED", login: "UNVERIFIED",
+    terminal: "UNOBSERVED", delivery: "UNOBSERVED",
+  };
+
+  async function acknowledge(connection, ack, signal) {
+    const result = await post(connection, "ack", ack, bridgeMs, signal);
+    if (result?.ok !== true) throw new Error("WEIXIN_ACK_INVALID");
+    pendingAck.delete(ack.id);
+    health.delivery = ack.ok ? "ACKNOWLEDGED"
+      : ack.error === "WEIXIN_DELIVERY_UNKNOWN" ? "UNKNOWN" : "FAILED";
+  }
 
   async function poll(signal) {
-    const connection = await readConnection(path);
-    if (!connection) return;
-    for (const [id, saved] of sentAwaitingAck) {
+    let connection, deliveries;
+    try {
+      connection = await readConnection(path);
+      if (!connection) {
+        health.bridge_poll = "NOT_CONFIGURED";
+        return;
+      }
+      ({ deliveries } = await post(connection, "poll", {}, bridgeMs, signal));
+      if (!Array.isArray(deliveries)) throw new Error("WEIXIN_DELIVERIES_INVALID");
+      health.bridge_poll = "RECENT";
+    } catch (error) {
+      if (!signal.aborted) health.bridge_poll = "UNAVAILABLE";
+      throw error;
+    }
+    // A late or lost ACK retries only the receipt, never the outbound call.
+    const previousIds = new Set();
+    for (const [id, saved] of pendingAck) {
       if (saved.accountScope !== connection.token) {
-        sentAwaitingAck.delete(id);
+        pendingAck.delete(id);
         continue;
       }
-      if ((await post(connection, "ack", { id, ok: true }, BRIDGE_TIMEOUT_MS, signal))?.ok === true) {
-        sentAwaitingAck.delete(id);
-      }
+      previousIds.add(id);
+      await acknowledge(connection, saved.ack, signal);
     }
-    const { deliveries } = await post(connection, "poll", {}, BRIDGE_TIMEOUT_MS, signal);
-    if (!Array.isArray(deliveries)) throw new Error("WEIXIN_DELIVERIES_INVALID");
     for (const delivery of deliveries) {
       if (signal.aborted) break;
       const { id, account_id: accountId, sender_id: to, text } = delivery;
       if (!identifier(id)) throw new Error("WEIXIN_DELIVERY_ID_INVALID");
+      if (previousIds.has(id)) continue; // This poll predates its ACK.
+      previousIds.add(id);
       let ack = { id, ok: false, error: "WEIXIN_DELIVERY_FAILED" };
+      const claimedRoute = /^TASKRUN-[A-F0-9]{16}$/u.test(id);
+      if (claimedRoute) health.terminal = "AVAILABLE";
       if (identifier(accountId) && identifier(to) && DIRECT_PEER.test(to) &&
           typeof text === "string" && text.trim()) {
-        // Retain a successful send until the bridge acknowledges it.
-        const envelope = JSON.stringify([accountId, to, text]);
-        if (sentAwaitingAck.get(id)?.envelope !== envelope) {
-          const claimedRoute = /^TASKRUN-[A-F0-9]{16}$/u.test(id);
-          let sendStarted = false;
-          let claimRequested = false;
-          try {
-            const outbound = await api.runtime.channel.outbound.loadAdapter(CHANNEL);
-            if (typeof outbound?.sendText !== "function") throw new Error("WEIXIN_ADAPTER_UNAVAILABLE");
-            if (claimedRoute) {
-              claimRequested = true;
-              if ((await post(connection, "claim", { id }, BRIDGE_TIMEOUT_MS, signal))?.claimed !== true) continue;
-            }
-            sendStarted = true;
-            const result = await outbound.sendText({
-              cfg: api.runtime.config.current(),
-              accountId,
-              to,
-              text,
-            });
-            if (result?.channel === CHANNEL && identifier(result.messageId) &&
-                result.ok !== false && (!result.outcome || result.outcome === "sent")) {
-              sentAwaitingAck.set(id, { envelope, accountScope: connection.token });
-            } else if (claimedRoute) {
-              ack.error = "WEIXIN_DELIVERY_UNKNOWN";
-            }
-          } catch {
-            if (claimRequested && !sendStarted) continue;
-            if (claimedRoute && sendStarted) ack.error = "WEIXIN_DELIVERY_UNKNOWN";
+        let claimRequested = false;
+        try {
+          const outbound = await boundedOutbound(() => api.runtime.channel.outbound.loadAdapter(CHANNEL),
+            reconnectMs, signal, "WEIXIN_RECONNECT_TIMEOUT");
+          if (typeof outbound?.sendText !== "function") throw new Error("WEIXIN_ADAPTER_UNAVAILABLE");
+          if (claimedRoute) {
+            claimRequested = true;
+            const claim = await post(connection, "claim", { id }, bridgeMs, signal);
+            if (claim?.claimed === false) continue;
+            if (claim?.claimed !== true) throw new Error("WEIXIN_CLAIM_UNCONFIRMED");
+          }
+          const result = await boundedOutbound(() => outbound.sendText({
+            cfg: api.runtime.config.current(), accountId, to, text,
+          }), sendMs, signal, "WEIXIN_SEND_TIMEOUT");
+          if (result?.channel === CHANNEL && identifier(result.messageId) &&
+              result.ok !== false && (!result.outcome || result.outcome === "sent")) {
+            ack = { id, ok: true };
+          } else if (claimedRoute) {
+            ack.error = "WEIXIN_DELIVERY_UNKNOWN";
+          }
+        } catch (error) {
+          if (claimRequested) ack.error = "WEIXIN_DELIVERY_UNKNOWN";
+          if (!signal.aborted && ["WEIXIN_RECONNECT_TIMEOUT", "WEIXIN_SEND_TIMEOUT"].includes(error.message)) {
+            api.logger.warn(`[${PLUGIN}] ${error.message}`);
           }
         }
-        if (sentAwaitingAck.get(id)?.envelope === envelope) ack = { id, ok: true };
       }
-      const result = await post(connection, "ack", ack, BRIDGE_TIMEOUT_MS, signal);
-      if (result?.ok !== true) throw new Error("WEIXIN_ACK_INVALID");
-      sentAwaitingAck.delete(id);
+      if (ack.ok || ack.error === "WEIXIN_DELIVERY_UNKNOWN") {
+        pendingAck.set(id, { ack, accountScope: connection.token });
+        health.delivery = ack.ok ? "ACK_PENDING" : "UNKNOWN";
+      }
+      if (signal.aborted) break;
+      await acknowledge(connection, ack, signal);
     }
   }
 
@@ -177,7 +225,7 @@ function notificationService(api, path) {
       }
     }).finally(() => {
       if (!signal.aborted) {
-        timer = setTimeout(() => tick(signal), POLL_INTERVAL_MS);
+        timer = setTimeout(() => tick(signal), pollMs);
         timer.unref();
       }
     });
@@ -188,13 +236,21 @@ function notificationService(api, path) {
     start() {
       if (controller) return;
       controller = new AbortController();
+      health.hosting = "RUNNING";
       tick(controller.signal);
     },
+    status() {
+      return { ...health }; // A successful bridge poll is not a Weixin login or a delivery receipt.
+    },
     async stop() {
-      controller?.abort();
+      const active = controller;
+      active?.abort();
       clearTimeout(timer);
       await running;
-      controller = undefined;
+      if (controller === active) {
+        controller = undefined;
+        health.hosting = "STOPPED";
+      }
     },
   };
 }

@@ -28,6 +28,10 @@ def expire_claims(state, now):
 
 
 def fail_delivery(row, now, *, ambiguous):
+    # A late failure or duplicate ACK must never change a terminal receipt
+    # back into retryable state.
+    if row.get("delivery_state") in {"UNKNOWN", "EXHAUSTED"}:
+        return None, "WEIXIN_DELIVERY_" + row["delivery_state"]
     if ambiguous:
         row["delivery_state"] = "UNKNOWN"
         return None, "WEIXIN_DELIVERY_UNKNOWN"
