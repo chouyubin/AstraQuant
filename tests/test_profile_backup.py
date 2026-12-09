@@ -6,12 +6,14 @@ import json
 import pytest
 
 from aq_next.paper_bootstrap import bootstrap_workbench_for, create_bootstrap_application
+from aq_next.paper_profile import FILE_NAME, profile_binding
 from aq_next.persistence import profile_backup
 from aq_next.persistence.profile_lease import ProfileLease
 from aq_next.providers.mcp_config import McpServerConfig, McpServerConfigStore
 from aq_next.providers.secret_store import ProtectedSecretStore
 from aq_next.providers.settings import DEFAULT_LLM_SETTINGS
 from aq_next.providers.team_model_config import default_team_model_config
+from test_paper_profile import _body as _paper_profile_body
 
 
 @pytest.fixture
@@ -26,9 +28,18 @@ def _capture(tmp_path, lease):
     app = create_bootstrap_application(root, lease)
     try:
         workbench = bootstrap_workbench_for(app)
-        workbench.execute("initialize_account", {"command_key": "fixture-init", "initial_cash": "100000"})
+        initialized = workbench.execute(
+            "initialize_account", {"command_key": "fixture-init", "initial_cash": "100000.00"},
+        )
     finally:
         app.close()
+    # The rejection cases need an actual profile object in the captured bundle,
+    # not an initialized ledger alone. Use the parser fixture with real local bindings.
+    body = _paper_profile_body()
+    body.update(profile_binding=profile_binding(root), account_id=initialized["account_id"],
+                initial_cash=initialized["initial_cash"])
+    with lease.commit_operation(), lease.assert_store_path(root / FILE_NAME).open("x", encoding="utf-8") as out:
+        json.dump(body, out, sort_keys=True, separators=(",", ":"))
     parent = tmp_path / "bundles"
     parent.mkdir()
     return root, lease, profile_backup.capture_profile_backup(profile_lease=lease, destination_parent=parent)
