@@ -1,17 +1,24 @@
 """Bounded, fail-closed candidate research for the simulated Weixin workflow."""
 from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 import json
 import re
 from zoneinfo import ZoneInfo
 
+from aq_next.execution.ashare_market_rules import MarketPhase, regular_auction_phase_at
+from aq_next.execution.lot_rules import quantity_rule_for
 from aq_next.home_conversation import contains_sensitive_home_text
+from aq_next.persistence.ledger import LedgerError
+from aq_next.sandbox_calendar import trading_day
 from aq_next.sandbox_tool_middleware import canonical_research_symbol
 
 _CN = ZoneInfo("Asia/Shanghai")
 _MIN_AMOUNT = Decimal("200000000")
+_MAX_QUOTE_AGE = timedelta(minutes=5)
+_PRICE_PHASES = {MarketPhase.CONTINUOUS, MarketPhase.CLOSE_AUCTION}
+_DATA_GAPS = {"INSUFFICIENT_QUOTE_EVIDENCE", "STALE_OR_OUT_OF_SESSION_QUOTE", "BOARD_RULE_UNAVAILABLE"}
 _TOP = 18
 _MAX_ITEMS = 5
 _PICK = re.compile(r"(?:找|选|筛|挑|推荐).{0,10}(?:\d+|[一二两三四五])\s*(?:只|支).{0,12}(?:股|票|标的)")
@@ -48,10 +55,24 @@ def _date(value):
         return None
 
 
-def _active_time(value, now):
+def _quote_time_issue(value, now):
     point = _date(value)
-    return bool(point and point.tzinfo and point.astimezone(_CN).date() == now.astimezone(_CN).date()
-                and point <= now + timedelta(seconds=5))
+    if not point or point.utcoffset() is None or now.utcoffset() is None or point > now:
+        return "INSUFFICIENT_QUOTE_EVIDENCE"
+    local, observation = now.astimezone(_CN), point.astimezone(_CN)
+    if observation.date() != local.date():
+        return "INSUFFICIENT_QUOTE_EVIDENCE"
+    if trading_day(local.date()) is not True:
+        return "STALE_OR_OUT_OF_SESSION_QUOTE"
+    close = datetime.combine(local.date(), time(15), _CN)
+    if local >= close:
+        # After-hours research may use the closing window, not a morning tick.
+        usable = close - _MAX_QUOTE_AGE <= observation <= close
+    else:
+        usable = (regular_auction_phase_at(local) in _PRICE_PHASES
+                  and regular_auction_phase_at(observation) in _PRICE_PHASES
+                  and local - observation <= _MAX_QUOTE_AGE)
+    return None if usable else "STALE_OR_OUT_OF_SESSION_QUOTE"
 
 
 def explicit_exclusions(disciplines):
@@ -68,17 +89,7 @@ def explicit_exclusions(disciplines):
     return excluded, boards
 
 
-def _board(symbol):
-    if symbol.endswith(".BJ"):
-        return "BSE"
-    if symbol.startswith("68"):
-        return "STAR"
-    if symbol.startswith("30"):
-        return "CHINEXT"
-    return "MAIN"
-
-
-def hard_screen(quotes, *, permitted, cash, now, disciplines=()):
+def hard_screen(quotes, *, permitted, cash, now, disciplines=(), covered_symbols=None):
     excluded, boards = explicit_exclusions(disciplines)
     accepted, skips = {}, Counter()
     cash = _number(cash)
@@ -94,7 +105,20 @@ def hard_screen(quotes, *, permitted, cash, now, disciplines=()):
         price = _number(row.get("price"))
         amount = _number(row.get("amount"))
         low, high, volume = (_number(row.get(field)) for field in ("low", "high", "volume"))
-        if not name or re.search(r"ST|退市|退$", name, re.I) or symbol in excluded or _board(symbol) in boards:
+        quote_issue = _quote_time_issue(row.get("as_of"), now)
+        if any(item is None for item in (price, amount, high, low, volume)):
+            quote_issue = "INSUFFICIENT_QUOTE_EVIDENCE"
+        if quote_issue:
+            skips[quote_issue] += 1
+            continue
+        if covered_symbols is not None:
+            covered_symbols.add(symbol)
+        try:
+            rule = quantity_rule_for(symbol, now.astimezone(_CN).date().isoformat(), allow_history=True)
+        except LedgerError:
+            skips["BOARD_RULE_UNAVAILABLE"] += 1
+            continue
+        if not name or re.search(r"ST|退市|退$", name, re.I) or symbol in excluded or rule.board in boards:
             skips["DISCIPLINE_OR_SPECIAL_TREATMENT"] += 1
             continue
         if row.get("suspended") is True or row.get("delisted") is True or (volume is not None and volume <= 0):
@@ -103,16 +127,13 @@ def hard_screen(quotes, *, permitted, cash, now, disciplines=()):
         if listed_at and (now.astimezone(_CN).date() - listed_at.date()).days < 60:
             skips["NEW_LISTING"] += 1
             continue
-        if not _active_time(row.get("as_of"), now) or any(item is None for item in (price, amount, high, low, volume)):
-            skips["INSUFFICIENT_QUOTE_EVIDENCE"] += 1
-            continue
         if price <= 0 or low <= 0 or not low <= price <= high or low == high:
             skips["FLAT_OR_INVALID_RANGE"] += 1
             continue
         if amount < _MIN_AMOUNT:
             skips["LOW_TURNOVER"] += 1
             continue
-        if cash is None or price * 100 > cash:
+        if cash is None or price * rule.buy_minimum > cash:
             skips["CANNOT_AFFORD_LOT"] += 1
             continue
         change, turn, ratio = [_number(row.get(key)) or Decimal(0)
@@ -120,7 +141,8 @@ def hard_screen(quotes, *, permitted, cash, now, disciplines=()):
         score = max(Decimal(-20), min(change, Decimal(20))) + min(max(turn, 0), 30) / 10 + min(max(ratio, 0), 15)
         accepted[symbol] = {"symbol": symbol, "name": name, "price": str(price), "amount": str(amount),
                             "as_of": row["as_of"], "source": _safe_label(row.get("source")) or "已配置投研行情",
-                            "score": str(score), "listing_proven": bool(listed_at)}
+                            "score": str(score), "listing_proven": bool(listed_at),
+                            "minimum_buy_shares": rule.buy_minimum}
     return sorted(accepted.values(), key=lambda row: (-Decimal(row["score"]), row["symbol"]))[:_TOP], dict(skips)
 
 
@@ -137,36 +159,35 @@ def _history(rows, now):
 
 
 def _model_pick_order(answer, candidates, size):
-    codes = {row["symbol"]: row for row in candidates}
-    accepted = []
+    """Only explicit valid picks count; reserves or hard-screen order cannot fill missing picks."""
+    allowed = {row["symbol"] for row in candidates}
     if not isinstance(answer, Mapping) or not isinstance(answer.get("picks"), list):
-        return [], False
-    reserved = answer.get("reserve_symbols")
-    out = list(answer["picks"][:_MAX_ITEMS])
-    if isinstance(reserved, list):
-        out.extend({"symbol": symbol} for symbol in reserved[:_TOP])
-    for row in out:
-        if not isinstance(row, Mapping):
-            continue
-        symbol = canonical_research_symbol(row.get("symbol"))
-        if symbol in codes and symbol not in accepted:
-            accepted.append(symbol)
-    # An explicitly empty picks list is a valid abstention, not a trigger to fill slots.
+        return [], "FAILED"
     if not answer["picks"]:
-        return [], True
-    return list(dict.fromkeys(accepted + list(codes)))[:size], bool(accepted)
+        return [], "ABSTAIN"
+    picks, rejected = [], False
+    for row in answer["picks"][:_MAX_ITEMS]:
+        symbol = canonical_research_symbol(row.get("symbol")) if isinstance(row, Mapping) else None
+        if symbol not in allowed:
+            rejected = True
+        elif symbol not in picks:
+            picks.append(symbol)
+    if not picks:
+        return [], "FAILED"
+    return picks[:size], "PARTIAL" if rejected or len(picks) < size else "COMPLETE"
 
 
 def run_short_term_research(*, goal, quotes, permitted, cash, now, disciplines=(), get_evidence, invoke,
                             coverage="WATCHLIST", checkpoint=None):
+    # A caller label cannot grant a wider dataset than the supplied account watchlist.
     size = screening_size(goal) or 3
-    candidates, skipped = hard_screen(quotes, permitted=permitted, cash=cash, now=now, disciplines=disciplines)
+    covered = set()
+    candidates, skipped = hard_screen(quotes, permitted=permitted, cash=cash, now=now, disciplines=disciplines,
+                                     covered_symbols=covered)
     if checkpoint:
         checkpoint({"candidate_symbols": [row["symbol"] for row in candidates], "excluded_by_rule": skipped,
-                    "coverage": coverage})
+                    "coverage": "WATCHLIST"})
     warnings = Counter()
-    if coverage != "AUTHORIZED_COMPLETE":
-        warnings["未获全市场覆盖证明，本轮仅研究账户自选"] += 1
     qualified = []
     for row in candidates:
         data = get_evidence(row["symbol"]) or {}
@@ -181,7 +202,10 @@ def run_short_term_research(*, goal, quotes, permitted, cash, now, disciplines=(
         moves = (Decimal(bars[-1]["close"]) / Decimal(bars[-5]["close"]) - 1) * 100
         qualified.append({**row, "five_day_move_pct": f"{moves:.2f}",
                           "five_days": bars[-5:], "untrusted_news_titles": [title for title in news if title]})
-    selected, model_ok = [], False
+    selected = []
+    research_status = ("NO_DATA" if not covered or (not qualified and
+                       (candidates or len(covered) < len(permitted) or _DATA_GAPS.intersection(skipped)))
+                       else "ABSTAIN")
     if qualified:
         # UTF-8 byte bound, independent of provider tokenization and Chinese text length.
         bounded = []
@@ -192,26 +216,44 @@ def run_short_term_research(*, goal, quotes, permitted, cash, now, disciplines=(
             bounded.append(compressed)
         if bounded:
             candidate_payload = json.dumps(bounded, ensure_ascii=False, separators=(",", ":"))
-            answer = invoke(candidate_payload, size)
-            selected, model_ok = _model_pick_order(answer, bounded, size)
-            if not model_ok:
+            research_status = "FAILED"
+            try:
+                answer = invoke(candidate_payload, size)
+            except TimeoutError:
+                answer = None
+            selected, research_status = _model_pick_order(answer, bounded, size)
+            if research_status == "FAILED":
                 warnings["模型未返回可核验排序，本轮不给出候选结论"] += 1
-                selected = []
+            elif research_status == "COMPLETE" and (warnings or len(bounded) < len(qualified)
+                                                    or len(covered) < len(permitted) or _DATA_GAPS.intersection(skipped)):
+                research_status = "PARTIAL"
+        else:
+            research_status = "NO_DATA"
     rows = {row["symbol"]: row for row in qualified}
-    report = ["短线筛选（仅供研究，不下单）"]
+    report = [f"短线筛选（仅供研究，不下单）· {research_status}",
+              f"未获全市场覆盖证明，本轮仅筛授权自选：有效行情覆盖 {len(covered)}/{len(permitted)} 只；"
+              f"证据达标 {len(qualified)} 只，选出 {len(selected)}/{size} 只。"]
     report.extend(f"{i}. {rows[sym]['name']}（{sym}）· 参考价 {rows[sym]['price']} 元 · "
                   f"量价时点 {rows[sym]['as_of']} · {rows[sym]['source']}"
                   for i, sym in enumerate(selected, 1))
     if not selected:
-        report.append("没有满足证据条件的候选，不凑足指定数量。")
+        report.append({
+            "FAILED": "模型排序失败，未形成可用候选。",
+            "ABSTAIN": "本轮不推荐候选，不凑足指定数量。",
+            "NO_DATA": "未获得满足时效和证据要求的数据，不凑足指定数量。",
+        }[research_status])
     if skipped:
         report.append("初筛排除：" + "、".join(f"{key} {count} 项" for key, count in sorted(skipped.items())) + "。")
     if warnings:
         report.append("数据与模型缺口：" + "；".join(warnings) + "。")
-    return {"status": "SUCCESS", "reply": "\n".join(report), "verified_symbols": selected,
+    return {"status": "FAILED" if research_status == "FAILED" else "SUCCESS",
+            **({"error_code": "SCREENING_MODEL_INVALID"} if research_status == "FAILED" else {}),
+            "research_status": research_status, "reply": "\n".join(report), "verified_symbols": selected,
+            "screening_coverage": {"authorized": len(permitted), "covered": len(covered), "qualified": len(qualified),
+                                   "requested": size, "selected": len(selected)},
             "verified_prices": {sym: rows[sym]["price"] for sym in selected},
             "screening_candidates": [{"symbol": sym, "action": "WATCH", "reason": "通过只读硬筛"} for sym in selected],
-            "screening_scope": coverage, "execution_authority": False}
+            "screening_scope": "WATCHLIST", "execution_authority": False}
 
 
 def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, now, invoke, load_quotes, timeout, source_watch=None):
@@ -227,7 +269,8 @@ def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, n
             load = lambda: load_quotes(lambda: provider.query_quotes(symbols=list(symbols)))
             response = source_watch("quote", load) if source_watch else load()
         except Exception as exc:
-            first_error = getattr(exc, "code", None)
+            first_error = ("SOURCE_CIRCUIT_OPEN" if getattr(exc, "code", None) == "SOURCE_CIRCUIT_OPEN"
+                           else "SCREENING_QUOTE_FAILED")
             response = {}
         if isinstance(response, Mapping):
             quotes = [{**row, "source": "平安投研参考行情"} for row in response.get("items") or () if isinstance(row, Mapping)]
@@ -269,5 +312,8 @@ def configured_watchlist_screen(*, goal, symbols, cash, disciplines, provider, n
         gap = ("账户自选为空" if not symbols else "行情源暂时熔断（SOURCE_CIRCUIT_OPEN）"
                if first_error == "SOURCE_CIRCUIT_OPEN" else "已配置投研行情未返回带资金量和时点的自选报价")
         result["reply"] += "\n首个缺口：" + gap + "。"
+        if first_error == "SCREENING_QUOTE_FAILED":
+            result.update(status="FAILED", research_status="FAILED", error_code=first_error)
+            result["reply"] = result["reply"].replace("· NO_DATA", "· FAILED", 1)
     result["screening_checkpoint"] = stages
     return result

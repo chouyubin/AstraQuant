@@ -46,7 +46,7 @@ def test_screen_deterministic_exclusions(patch, key, cash, disciplines):
     ({"picks": [{"symbol": SYMBOL}, {"symbol": SYMBOL}]}, [SYMBOL]),
     ({"picks": [{"symbol": "009999.SZ"}, {"symbol": SYMBOL}]}, [SYMBOL]),
     ({"picks": [{"symbol": "009999.SZ"}]}, []),
-    ({"picks": [{"symbol": "009999.SZ"}], "reserve_symbols": ["SZ002023"]}, [SYMBOL]),
+    ({"picks": [{"symbol": "009999.SZ"}], "reserve_symbols": ["SZ002023"]}, []),
     ({"picks": [], "reserve_symbols": [SYMBOL]}, []),
     (None, []),
     ({"picks": "malformed"}, []),
@@ -83,13 +83,17 @@ def test_history_and_listing_are_required_before_model(count, listing, eligible)
     assert bool(calls) == eligible == bool(report["verified_symbols"])
 
 
-def test_configured_scheduler_calls_one_model_and_persists_structured_only(tmp_path):
+def test_configured_scheduler_calls_one_model_and_persists_structured_only(tmp_path, monkeypatch):
     from aq_next.local_sandbox_paper import LocalSandboxStore
     from aq_next.sandbox_agent_runtime import run_configured_sandbox_agent_turn
     from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
     from aq_next.sandbox_scheduled_tasks import manage_scheduled_tasks
 
-    now = datetime.now(timezone.utc)
+    from aq_next.research import short_term_screener as screener
+
+    now = NOW
+    screen = screener.configured_watchlist_screen
+    monkeypatch.setattr(screener, "configured_watchlist_screen", lambda **kw: screen(**{**kw, "now": now}))
     store = LocalSandboxStore(tmp_path)
     store.enable(initial_cash="100000.00")
     team = SandboxMultiAgentStore(tmp_path, store.account_id)
@@ -113,7 +117,7 @@ def test_configured_scheduler_calls_one_model_and_persists_structured_only(tmp_p
         return json.dumps({"picks": [{"symbol": SYMBOL}, {"symbol": "601899.SH"}]})
 
     task = manage_scheduled_tasks(team, {"action": "create", "goal": GOAL, "schedule_kind": "daily",
-                                        "run_time": "15:00"})["task"]
+                                        "run_time": "15:00"}, now=now)["task"]
 
     def run(task):
         return run_configured_sandbox_agent_turn(
@@ -122,8 +126,66 @@ def test_configured_scheduler_calls_one_model_and_persists_structured_only(tmp_p
                      "code_first_screening": True}, payload={"channel": "weixin"},
         )
 
-    result = manage_scheduled_tasks(team, {"action": "run_now", "task_id": task["task_id"]}, run_agent=run)
+    original_ledger = store.path.read_bytes()
+    result = manage_scheduled_tasks(team, {"action": "run_now", "task_id": task["task_id"]}, run_agent=run, now=now)
+    assert store.path.read_bytes() == original_ledger
+    assert "PARTIAL" in result["summary"] and "覆盖 1/1" in result["summary"]
     assert len(granted) == 1 and "601899.SH" not in result["summary"]
     assert result["run"]["screening_checkpoint"]["candidate_symbols"] == [SYMBOL]
     assert result["run"]["verified_symbols"] == [SYMBOL]
     assert store.status()["orders"] == []
+
+
+
+@pytest.mark.parametrize("now, observed, expected", [
+    ("14:30", "09:31", False), ("14:30", "14:25", True), ("14:30", "14:24", False),
+    ("14:30", "14:31", False), ("13:01", "11:29", False), ("12:00", "11:29", False),
+    ("16:00", "15:00", True), ("16:00", "09:31", False), ("16:00", "15:01", False),
+])
+def test_quote_freshness_uses_auction_window(now, observed, expected):
+    report, _ = hard_screen([quote(as_of=f"2026-12-08T{observed}:00+08:00")], permitted={SYMBOL},
+                            cash=3000, now=datetime.fromisoformat(f"2026-12-08T{now}:00+08:00"))
+    assert bool(report) is expected
+
+
+@pytest.mark.parametrize("symbol,cash,minimum,expected", [
+    ("688001.SH", "2023.99", 200, False), ("688001.SH", "2024.00", 200, True),
+    ("002023.SZ", "1012", 100, True), ("920001.BJ", "1012", 100, True),
+])
+def test_affordability_uses_dated_board_minimum(symbol, cash, minimum, expected):
+    rows, skipped = hard_screen([quote(code=symbol)], permitted={symbol}, cash=cash, now=NOW)
+    if expected:
+        assert rows[0]["minimum_buy_shares"] == minimum
+    else:
+        assert rows == [] and skipped == {"CANNOT_AFFORD_LOT": 1}
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("missing", "NO_DATA"), ("filtered", "ABSTAIN"), ("explicit_empty", "ABSTAIN"),
+    ("invalid", "FAILED"), ("one", "PARTIAL"), ("three", "COMPLETE"),
+])
+def test_screening_status_and_coverage_are_reported_without_filling_or_buying(case, expected):
+    permitted = {SYMBOL, "601899.SH", "603992.SH"}
+    quotes = [quote(code=code) for code in sorted(permitted)]
+    if case == "missing":
+        quotes = []
+    if case == "filtered":
+        quotes = [{**row, "suspended": True} for row in quotes]
+    calls = []
+
+    def model(data, limit):
+        calls.append(1)
+        assert len(json.loads(data)) == limit == 3
+        picks = {"explicit_empty": [], "invalid": ["600519.SH"], "one": [SYMBOL], "three": sorted(permitted)}[case]
+        return {"picks": [{"symbol": symbol} for symbol in picks], "reserve_symbols": sorted(permitted)}
+
+    result = run_short_term_research(goal=GOAL, quotes=quotes, permitted=permitted, cash=100000, now=NOW,
+                                     get_evidence=lambda _: evidence(), invoke=model,
+                                     coverage="AUTHORIZED_COMPLETE")
+    assert result["research_status"] == expected and result["screening_scope"] == "WATCHLIST"
+    assert result["execution_authority"] is False
+    assert result["screening_coverage"]["authorized"] == 3 and "仅筛授权自选" in result["reply"]
+    assert len(calls) == (0 if case in {"filtered", "missing"} else 1)
+    assert len(result["screening_candidates"]) == {"one": 1, "three": 3}.get(case, 0)
+    assert all(row["action"] == "WATCH" for row in result["screening_candidates"])
+    assert (result["status"] == "FAILED") is (expected == "FAILED")

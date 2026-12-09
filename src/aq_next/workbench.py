@@ -1585,6 +1585,7 @@ class Workbench:
         from aq_next.market_terminal import MarketTerminal
         from aq_next.sandbox_agent_runtime import run_configured_sandbox_agent_turn
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
+        from aq_next.sandbox_scheduled_tasks import tier_of_task
 
         if task.get("ad_hoc_kind"):
             if task["weixin_delivery_thread"] != self.personal_weixin.notification_thread(store.account_id):
@@ -1612,7 +1613,7 @@ class Workbench:
             runtime={
                 "profile_root": self.root, "profile_lease": self._profile_lease,
                 "settings_store": settings, "thread_context": route,
-                "code_first_screening": task.get("execution_tier", "research_only") == "research_only",
+                "code_first_screening": tier_of_task(task) == "research_only",
                 "resolver": AshareSymbolResolver(self.root, allow_network=True),
                 "market_terminal": terminal,
                 "quote_fetcher": partial(read_profile_execution_quote, self.root),
