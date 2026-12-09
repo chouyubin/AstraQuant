@@ -6,6 +6,8 @@ from functools import partial
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import inspect
@@ -244,9 +246,22 @@ _PRICE_IN_TEXT = re.compile(
     r"|(?<![\d.])(?:[¥￥]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*元\s*(?:[/／每]股|(?:附近)?(?:买入|卖出|止损|止盈)))"
 )
 _RANGE_END = re.compile(r"\s*(?:至|到|[-—–~～])\s*(\d+(?:\.\d+)?)")
-_PRICE_FIELDS = {"price", "open", "high", "low", "close", "prev_close", "last_price", "avg_cost",
-                 "buy_price", "sell_price", "limit_price", "fill_price", "stop_loss_price", "take_profit_price",
-                 "nav", "unit_nav", "unitNav", "iopv", "pre_close", "cost_price"}
+_QUOTE_FIELDS = {
+    "last_price": "最新参考价", "price": "参考价", "last": "最新参考价",
+    "pingan_realtime_price": "最新参考价", "open": "开盘价", "close": "收盘价",
+    "high": "最高价", "low": "最低价", "prev_close": "昨收价", "pre_close": "昨收价",
+    "nav": "单位净值", "unit_nav": "单位净值", "unitNav": "单位净值", "iopv": "IOPV",
+}
+_QUOTE_TOOLS = frozenset({
+    "pingan_quotes", "pingan_kline", "pingan_hot_stocks", "pingan_stock_picker",
+    "screen_watchlist_quotes", "get_market_quote", "get_intraday_kline",
+    "get_stock_decision_brief", "screen_short_term_candidates",
+})
+_SCENARIO_PRICE = re.compile(r"目标价|止损(?:价|位)|止盈(?:价|位)|参考买区|买入价|卖出价|限价|条件价")
+_MARKET_PRICE = re.compile(r"参考价(?:格)?|现价|股价|报价|(?:收盘|开盘|最高|最低|昨收|成交)价|净值|IOPV", re.I)
+_CNY_AMOUNT = re.compile(r"(?<![A-Za-z0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
+_BARE_DECIMAL = re.compile(r"(?<![A-Za-z0-9.])\d+\.\d+(?![0-9.A-Za-z]|\s*[%％倍])")
+_REPORT_CLAUSE = re.compile(r"([，,。；;！？\n])")
 _EXTERNAL_PRIVATE_FIELD = re.compile(
     r"银行卡号|(?:账户|资金|股东|交易|客户|手机号|身份证)(?:编号|号码|标识|号)|委托编号|"
     r"(?:account|order|phone|credential)[ _-]*(?:id|number)\b|\b(?:sk|pk)-[A-Za-z0-9_-]{12,}\b", re.I,
@@ -620,12 +635,12 @@ def _tool_observation(name, arguments, callbacks, pingan_client, read_only):
     if contains_sensitive_home_text(text):
         result = _error("TOOL_DATA_REDACTED", "工具结果包含敏感字段，已隐去。")
         return result, _tool_json(result), None, set(), set(), {}
-    observed_symbols, observed_prices, observed_symbol_prices = set(), set(), {}
+    observed_symbols, quotes = set(), set()
     if result["ok"] and name not in {"pingan_news", "pingan_guyouquan", "pingan_research_reports", "search_research_documents"}:
         observed_symbols.update(_evidence_symbols(result.get("data")))
-        _collect_prices(result.get("data"), observed_prices)
-        _collect_symbol_prices(result.get("data"), observed_symbol_prices)
-    return result, _project_tool_result(result, text), draft, observed_symbols, observed_prices, observed_symbol_prices
+        if name in _QUOTE_TOOLS:
+            quotes.update(_quote_observations(result.get("data"), name))
+    return result, _project_tool_result(result, text), draft, observed_symbols, quotes, _observed_prices(quotes)
 
 
 def _ordered_symbols(text):
@@ -663,59 +678,104 @@ def _evidence_symbols(data):
             yield from _evidence_symbols(item)
 
 
-def _collect_prices(data, prices):
-    if isinstance(data, Mapping):
-        for key, value in data.items():
-            if key in _PRICE_FIELDS and type(value) in (int, float, Decimal, str):
+@dataclass(frozen=True)
+class _QuoteObservation:
+    symbol: str
+    quote_field: str
+    observed_at: str | None
+    source_id: str
+    value: Decimal
+
+
+def _quote_observations(data, tool):
+    if isinstance(data, list):
+        for row in data:
+            yield from _quote_observations(row, tool)
+    if not isinstance(data, Mapping):
+        return
+    symbol = next((f"{raw[2:]}.{raw[:2]}" for raw in _evidence_symbols({
+        k: data[k] for k in ("symbol", "code", "stock_code", "stockCode", "ts_code", "secCode") if k in data
+    })), None)
+    if symbol:
+        timestamp = data.get("observed_at") or data.get("as_of") or data.get("time") or data.get("timestamp")
+        try:
+            observed = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) and len(timestamp) > 10 else None
+        except ValueError:
+            observed = None
+        if observed is not None and observed.tzinfo is None:
+            observed = observed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        source = data.get("source_id") or data.get("quote_source") or data.get("minute_source")
+        source_id = source if isinstance(source, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", source) else tool
+        for field in _QUOTE_FIELDS.keys() & data.keys():
+            value = data[field]
+            if type(value) in (int, float, Decimal, str):
                 try:
                     price = Decimal(str(value))
                 except InvalidOperation:
                     continue
                 if price.is_finite() and Decimal("0.00000001") <= price <= Decimal("1000000000"):
-                    prices.add(price)
-            elif isinstance(value, (Mapping, list)):
-                _collect_prices(value, prices)
-    elif isinstance(data, list):
-        for item in data:
-            _collect_prices(item, prices)
+                    yield _QuoteObservation(symbol, field, observed.isoformat() if observed else None, source_id, price)
+    for child in data.values():
+        if isinstance(child, (Mapping, list)):
+            yield from _quote_observations(child, tool)
 
 
-def _collect_symbol_prices(data, symbol_prices):
-    """Map canonical symbol (000001.SZ) -> verified numeric price string from tool payloads."""
-    if isinstance(data, Mapping):
-        found_symbol = None
-        for key in ("symbol", "code", "stock_code", "stockCode", "ts_code", "secCode"):
-            value = data.get(key)
-            if isinstance(value, str) and _SYMBOL_IN_TEXT.fullmatch(value):
-                ordered = _ordered_symbols(value)
-                if ordered:
-                    code = ordered[0]
-                    found_symbol = f"{code[2:]}.{code[:2]}"
-                    break
-        if found_symbol and found_symbol not in symbol_prices:
-            for pkey in ("last_price", "price", "close", "last", "pingan_realtime_price", "prev_close", "nav"):
-                pval = data.get(pkey)
-                if type(pval) in (int, float, Decimal, str):
-                    try:
-                        dec = Decimal(str(pval))
-                    except InvalidOperation:
-                        continue
-                    if dec.is_finite() and Decimal("0.01") <= dec <= Decimal("1000000"):
-                        symbol_prices[found_symbol] = format(dec.quantize(Decimal("0.01")), "f")
-                        break
-        for value in data.values():
-            if isinstance(value, (Mapping, list)):
-                _collect_symbol_prices(value, symbol_prices)
-    elif isinstance(data, list):
-        for item in data:
-            _collect_symbol_prices(item, symbol_prices)
+def _observed_prices(quotes):
+    # Prefer the latest timestamp for the existing compact per-symbol consumers.
+    compact = {}
+    for row in sorted(quotes, key=lambda row: (
+        datetime.fromisoformat(row.observed_at).timestamp() if row.observed_at else float("-inf"),
+        row.source_id, row.quote_field, row.value,
+    ), reverse=True):
+        if row.observed_at and row.quote_field in {"last_price", "price", "last", "close", "pingan_realtime_price"}:
+            compact.setdefault(row.symbol, format(row.value.quantize(Decimal("0.01")), "f"))
+    return compact
 
 
-def _matches_price(claim, prices):
-    return any(
-        abs(claim - price) <= max(Decimal("0.01"), Decimal(5).scaleb(claim.as_tuple().exponent - 1))
-        for price in prices
-    )
+def _quote_report(reply, message, quotes):
+    """Only structured evidence may render an observed price, never model prose."""
+    pieces = _REPORT_CLAUSE.split(reply)
+    kept = []
+    valid = True
+    for index in range(0, len(pieces), 2):
+        clause = pieces[index]
+        delimiter = pieces[index + 1] if index + 1 < len(pieces) else ""
+        codes = {f"{s[2:]}.{s[:2]}" for s in _ordered_symbols(clause)}
+        claims = set(_price_claims(clause)) | {Decimal(v) for v in _CNY_AMOUNT.findall(clause)}
+        if _SCENARIO_PRICE.search(clause) and not _MARKET_PRICE.search(clause):
+            original_prices = set(_price_claims(message)) | {Decimal(v) for v in _CNY_AMOUNT.findall(message)}
+            label = "用户条件（非行情）" if claims and claims <= original_prices else "假设价位（非行情）"
+            kept.append(f"{label}：{clause.strip()}{delimiter}")
+        elif claims or _MARKET_PRICE.search(clause) or (codes and _BARE_DECIMAL.search(clause)):
+            applicable = {row.value for row in quotes if len(codes) != 1 or row.symbol in codes}
+            if claims - applicable:
+                valid = False
+            # Ambiguous and price-bearing prose is omitted even if numbers happen to match.
+        else:
+            kept.append(clause + delimiter)
+    return valid, "".join(kept).strip(" ，,。；;\n")
+
+
+def _render_quote_evidence(quotes, symbols):
+    visible = [row for row in quotes if row.symbol in symbols]
+    # Latest source/field observation, with the originating tuple kept intact.
+    latest = {}
+    for row in sorted(visible, key=lambda row: (
+        row.observed_at or "", row.symbol, row.quote_field, row.source_id, row.value,
+    )):
+        latest[row.symbol, row.quote_field, row.source_id] = row
+    verified, lines, unknown = [], [], set()
+    for row in sorted(latest.values(), key=lambda row: (row.symbol, row.quote_field, row.source_id)):
+        if row.observed_at is None:
+            unknown.add(row.symbol)
+            continue
+        value = format(row.value, "f")
+        verified.append({"symbol": row.symbol, "quote_field": row.quote_field, "observed_at": row.observed_at,
+                         "source_id": row.source_id, "value": value})
+        lines.append(f"{row.symbol} {_QUOTE_FIELDS[row.quote_field]} {value} 元（{row.source_id}，{row.observed_at}）")
+    if unknown:
+        lines.append("报价时点未核实，不作为当前观察价：" + "、".join(sorted(unknown)))
+    return verified, lines
 
 
 @dataclass(frozen=True)
@@ -1096,6 +1156,8 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                                          for row in trace if not row["ok"]))
             detail = None
             claimed_symbols = _symbols(reply)
+            verified_reply_symbols = _ordered_symbols(reply)
+            quote_ok, projected_reply = _quote_report(reply, message, prices)
             bare_claims = {first or second for first, second in _BARE_IN_REPLY.findall(reply)}
             resolver = callbacks.get("resolve_ashare_symbol")
             if sources and resolver:
@@ -1123,12 +1185,18 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                 detail = "AGENT_EVIDENCE_UNAVAILABLE"
             elif (claimed_symbols - symbols
                   or bare_claims - {symbol[2:] for symbol in symbols}
-                  or any(not _matches_price(price, prices) for price in _price_claims(reply))):
+                  or not quote_ok):
                 reply = "模型回复含有工具数据无法核验的证券代码或价格，本轮暂无法给出查证结论。"
                 detail = "AGENT_EVIDENCE_MISMATCH"
                 if gaps:
                     reply += f"数据缺口：{gaps}。"
             else:
+                reported = [f"{symbol[2:]}.{symbol[:2]}" for symbol in verified_reply_symbols or listed_symbols
+                            if symbol in symbols]
+                evidence, lines = _render_quote_evidence(prices, reported)
+                reply = projected_reply or ("仅展示可核验的行情证据。" if evidence else "本轮无可核验的价格结论。")
+                if lines:
+                    reply += "\n行情证据：\n" + "\n".join(lines)
                 reply += "\n数据来源：" + "、".join(sources)
                 if gaps:
                     reply += f"\n数据缺口：{gaps}。"
@@ -1150,13 +1218,16 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
                     ordered_submitted = []
                 verified = list(dict.fromkeys([
                     *ordered_submitted,
-                    *[f"{symbol[2:]}.{symbol[:2]}" for symbol in _ordered_symbols(reply) if symbol in symbols],
+                    *[f"{symbol[2:]}.{symbol[:2]}" for symbol in verified_reply_symbols if symbol in symbols],
                 ])) or [f"{symbol[2:]}.{symbol[:2]}" for symbol in listed_symbols[:12]]
                 turn["verified_symbols"] = verified
+                symbol_prices = _observed_prices(prices)
                 if symbol_prices:
                     turn["verified_prices"] = {
                         sym: symbol_prices[sym] for sym in verified if sym in symbol_prices
                     }
+                if evidence:
+                    turn["quote_evidence"] = evidence
                 if draft_card is not None:
                     turn["draft_card"] = draft_card
             return finish(turn)

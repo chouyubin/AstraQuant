@@ -33,7 +33,7 @@ class _PingAn:
 
     def query_quotes(self, symbols):
         assert symbols == ["000001.SZ"]
-        return {"items": [{"code": "SZ000001", "price": 10.12}]}
+        return {"items": [{"code": "SZ000001", "price": 10.12, "observed_at": "2026-12-08T14:30:00+08:00"}]}
 
     def search_news(self, query):
         assert query == "平安银行"
@@ -417,3 +417,52 @@ def test_scheduled_model_preference_survives_chat_switch_and_grant_reordering(tm
         assert dispatches == [b["model"]]
         assert recovered["model_route"] == {**options[b["model"]], "rationale": "EXPLICIT_RESEARCH_BACKUP"}
         assert recovered["model_route_issue"] == rejected["error_code"]
+
+
+@pytest.mark.parametrize("case", ["correct", "swapped", "missing_time", "scenario"])
+def test_quote_evidence_is_rendered_per_security_and_never_writes_ledger(tmp_path, case):
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+
+    ledger = LocalSandboxStore(tmp_path)
+    ledger.enable(initial_cash="100000.00")
+    original = ledger.path.read_bytes()
+    stamp = "2026-12-08T14:30:00+08:00"
+
+    class Quotes:
+        def query_quotes(self, symbols):
+            assert symbols == ["000001.SZ", "601899.SH"]
+            return {"items": [
+                {"symbol": "000001.SZ", "last_price": "10.12", "observed_at": stamp, "source_id": "fixture-A"},
+                {"symbol": "601899.SH", "last_price": "21.56", "source_id": "fixture-B",
+                 **({} if case == "missing_time" else {"observed_at": stamp})},
+            ]}
+
+    goal = "查询两股；用户条件止损价 9 元"
+    reply = {
+        "correct": "000001.SZ 现价 10.12 元；601899.SH 参考价 21.56 元。",
+        "swapped": "000001.SZ 现价 21.56 元；601899.SH 参考价 10.12 元。",
+        "missing_time": "000001.SZ 参考价 10.12 元；601899.SH 参考价 21.56 元。",
+        "scenario": "000001.SZ 目标价 21.56 元；用户条件止损价 9 元；601899.SH 参考价 21.56 元。",
+    }[case]
+    turn = agent.run_sandbox_agent_turn(
+        goal, llm_invoker=_sequence(_call("pingan_quotes", symbols=["000001.SZ", "601899.SH"]), _answer(reply)),
+        pingan_client=Quotes(), read_only=True,
+    )
+    assert ledger.path.read_bytes() == original
+    assert not ledger.status()["orders"] and not ledger.status()["fills"]
+    if case == "swapped":
+        assert turn["detail"] == "AGENT_EVIDENCE_MISMATCH"
+        assert "21.56" not in turn["reply"] and not turn.get("quote_evidence")
+    else:
+        assert turn["status"] == "SUCCESS"
+        assert turn["quote_evidence"][0] == {"symbol": "000001.SZ", "value": "10.12", "quote_field": "last_price",
+                                             "source_id": "fixture-A", "observed_at": stamp}
+        assert "000001.SZ 最新参考价 10.12 元（fixture-A，" + stamp in turn["reply"]
+        if case == "missing_time":
+            assert "报价时点未核实" in turn["reply"] and "21.56" not in turn["reply"]
+            assert "601899.SH" not in turn["verified_prices"]
+        else:
+            assert "601899.SH 最新参考价 21.56 元（fixture-B，" + stamp in turn["reply"]
+        if case == "scenario":
+            assert "假设价位（非行情）：000001.SZ 目标价 21.56 元" in turn["reply"]
+            assert "用户条件（非行情）：用户条件止损价 9 元" in turn["reply"]
