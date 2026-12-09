@@ -22,6 +22,7 @@ from aq_next.providers.settings import LLMSettingsStore
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_runtime_readiness.py"
 TEST_KEY = "controlled-test-credential"
 TEST_ENDPOINT = "http://127.0.0.1:9/v1"
+_SETUP_SECRET_READ = ProtectedSecretStore.read
 
 
 @pytest.fixture
@@ -45,24 +46,21 @@ def cli(monkeypatch):
 
 
 @pytest.fixture
-def saved_profile(tmp_path):
+def saved_profile(tmp_path, monkeypatch):
     profile = tmp_path / "settings-profile"
     config = LLMProviderConfig(
         provider_type="openai-compatible", base_url=TEST_ENDPOINT,
         quick_model="controlled-model", deep_model="controlled-model",
         deployment="USER_CONFIGURED_LOCAL", enabled=True,
-        timeout=90.0, max_retries=3, max_output_tokens=1024,
+        timeout=90.0, max_retries=3, max_output_tokens=1536,
     )
-    lease = ProfileLease.acquire(profile)
-    try:
-        with lease.commit_operation():
-            lease.assert_store_path(profile / "settings.json").write_text(
-                json.dumps(asdict(config)), encoding="utf-8",
-            )
-            # A non-secret marker exposes the old constructor failure without DPAPI.
-            lease.assert_store_path(profile / "secrets.dpapi").write_bytes(b"not-a-credential")
-    finally:
-        lease.close()
+    from aq_next.providers import secret_store
+    # Use the real save contract; substitute only the Windows encryption primitive.
+    with monkeypatch.context() as controlled:
+        controlled.setattr(ProtectedSecretStore, "read", _SETUP_SECRET_READ)
+        controlled.setattr(secret_store, "_crypt", lambda raw, *, decrypt: bytes(b ^ 0xAA for b in raw))
+        with ProfileLease.acquire(profile) as lease:
+            LLMSettingsStore(profile, profile_lease=lease).save(asdict(config))
     return profile, config
 
 

@@ -85,7 +85,10 @@ from aq_next.sandbox_scheduled_tasks import _claim_queued_weixin_run
 from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
 store = SandboxMultiAgentStore(sys.argv[1], 'sandbox-test')
 task, run = _claim_queued_weixin_run(store, datetime.fromisoformat(sys.argv[2]))
-Path(sys.argv[3]).write_text(run['run_id'], encoding="ascii")
+marker = Path(sys.argv[3])
+pending = marker.with_suffix(".tmp")
+pending.write_text(run['run_id'], encoding="ascii")
+pending.replace(marker)
 time.sleep(60)
 """
     marker = tmp_path / "claimed"
@@ -96,9 +99,12 @@ time.sleep(60)
         deadline = time.monotonic() + 5
         while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
             time.sleep(.02)
-        assert marker.exists() and marker.read_text().strip() and marker.read_text().strip() in ack
+        assert marker.exists()
+        claimed = marker.read_text(encoding="ascii").strip()
+        assert claimed and claimed in ack
     finally:
-        child.kill()
+        if child.poll() is None:
+            child.kill()
         child.wait(timeout=6)
     reopened = SandboxMultiAgentStore(tmp_path, "sandbox-test")
     def must_not_rerun(*_):

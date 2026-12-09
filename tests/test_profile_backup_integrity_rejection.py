@@ -26,8 +26,8 @@ def _rewrite(receipt, mutate):
     ("settings.json", "duplicate"), ("mcp-servers.json", "duplicate"),
     ("settings.json", "secret"), ("mcp-servers.json", "secret"),
 ])
-def test_public_configuration_cold_validation_rejects_forged_pass(tmp_path, monkeypatch, relative, invalid):
-    root, _lease, receipt = _capture(tmp_path)
+def test_public_configuration_cold_validation_rejects_forged_pass(tmp_path, _isolated_test_lease, monkeypatch, relative, invalid):
+    root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     public, _sentinels = _save_public_model_and_mcp_settings(root, _lease)
     document = json.loads(public[relative])
     if invalid == "secret":
@@ -64,8 +64,8 @@ def test_public_configuration_cold_validation_rejects_forged_pass(tmp_path, monk
                                          ("account_id", "another-account"),
                                          ("profile_binding_sha256", "0" * 64),
                                          ("profile_id", None), ("account_id", None)])
-def test_source_identity_must_match_captured_profile(tmp_path, schema, field, value):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_source_identity_must_match_captured_profile(tmp_path, _isolated_test_lease, schema, field, value):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     def mutate(body):
         body["schema"] = schema
         body["source"][field] = value
@@ -92,8 +92,8 @@ def test_source_identity_must_match_captured_profile(tmp_path, schema, field, va
     (lambda b: b["objects"].append(dict(b["objects"][0], relative_path=b["objects"][0]["relative_path"].upper())),
      "PROFILE_BACKUP_MANIFEST_DUPLICATE_OBJECT"),
 ])
-def test_malformed_inventory_rejected_before_object_reads(tmp_path, monkeypatch, mutation, code):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_malformed_inventory_rejected_before_object_reads(tmp_path, _isolated_test_lease, monkeypatch, mutation, code):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     expected = _rewrite(receipt, mutation)
     original_open = Path.open
     opened = []
@@ -110,8 +110,8 @@ def test_malformed_inventory_rejected_before_object_reads(tmp_path, monkeypatch,
 @pytest.mark.parametrize("relative", ["", ".", "./paper.sqlite3", "paper.sqlite3/",
                                       "imports//payload.json", "../paper.sqlite3", "/paper.sqlite3",
                                       "C:paper.sqlite3", "paper.sqlite3:stream", "paper\\file", "bad\x00name"])
-def test_noncanonical_paths_rejected_before_object_reads(tmp_path, monkeypatch, relative):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_noncanonical_paths_rejected_before_object_reads(tmp_path, _isolated_test_lease, monkeypatch, relative):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     expected = _rewrite(receipt, lambda b: b["objects"][0].update(relative_path=relative))
     def forbidden(*_args, **_kwargs):
         pytest.fail("noncanonical path reached object hashing")
@@ -120,8 +120,8 @@ def test_noncanonical_paths_rejected_before_object_reads(tmp_path, monkeypatch, 
         backup.verify_profile_backup(receipt.bundle_path, expected_manifest_sha256=expected)
 
 
-def test_absent_profile_still_checks_source_against_captured_ledger(tmp_path):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_absent_profile_still_checks_source_against_captured_ledger(tmp_path, _isolated_test_lease):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     def mutate(body):
         body["objects"] = [row for row in body["objects"] if row["relative_path"] != "paper-profile.json"]
         body["source"] = {"profile_id": None, "account_id": "other-account", "profile_binding_sha256": None}
@@ -135,8 +135,8 @@ def test_absent_profile_still_checks_source_against_captured_ledger(tmp_path):
 
 @pytest.mark.parametrize("schema", [backup.MANIFEST_SCHEMA, backup.MANIFEST_SCHEMA_V2,
                                     backup.MANIFEST_SCHEMA_V3, backup.MANIFEST_SCHEMA_V4])
-def test_unchanged_identity_remains_incomplete_not_restore_qualified(tmp_path, schema):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_unchanged_identity_remains_incomplete_not_restore_qualified(tmp_path, _isolated_test_lease, schema):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     expected = _rewrite(receipt, lambda body: body.update(schema=schema))
     result = backup.verify_profile_backup(receipt.bundle_path, expected_manifest_sha256=expected)
     assert result.status == "INCOMPLETE"
@@ -146,8 +146,8 @@ def test_unchanged_identity_remains_incomplete_not_restore_qualified(tmp_path, s
 
 
 @pytest.mark.parametrize("target_location", ["outside", "inside", "ordinary"])
-def test_registry_ancestry_is_guarded_before_any_payload_read(tmp_path, monkeypatch, target_location):
-    _root, _lease, receipt = _capture(tmp_path)
+def test_registry_ancestry_is_guarded_before_any_payload_read(tmp_path, _isolated_test_lease, monkeypatch, target_location):
+    _root, _lease, receipt = _capture(tmp_path, _isolated_test_lease)
     bundle = Path(receipt.bundle_path)
     if target_location == "outside":
         target = tmp_path / "outside-registry"

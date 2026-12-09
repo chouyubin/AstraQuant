@@ -167,7 +167,7 @@ def _minimal(symbols=None) -> dict:
     }
 
 
-def _configured_profile(tmp_path, symbols=None):
+def _configured_profile(tmp_path, symbols=None, *, legacy_defaults=True):
     """A real configured account, written through the real write path."""
     from aq_next.paper_bootstrap import bootstrap_workbench_for, create_bootstrap_application
     from aq_next.persistence.profile_lease import ProfileLease
@@ -187,6 +187,15 @@ def _configured_profile(tmp_path, symbols=None):
     derived = workbench.execute(
         "derive_account_configuration", {"minimal": _minimal(symbols)}
     )["configuration"]
+    if legacy_defaults:
+        # Historical CONFIG/3 left the risk fields absent. New derivation writes
+        # the effective 12-month default, which was not part of retired digests.
+        from aq_next.paper_account_config import expected_binding_digests
+        assert derived.pop("minimum_listing_calendar_months") == 12
+        derived["policy_digest"], derived["calendar_digest"] = expected_binding_digests(
+            policy_id=derived["policy_id"], symbols=derived["symbols"],
+            calendar_id=derived["calendar_id"], trading_days=derived["schedule"]["trading_days"],
+        )
     workbench.execute(
         "configure_account", {"command_key": "r-cfg", "configuration": derived}
     )
@@ -417,6 +426,24 @@ def test_a_tampered_star_configuration_is_still_a_hard_mismatch(tmp_path) -> Non
 
         _rewrite(profile, mutate)
 
+        with pytest.raises(PaperAccountConfigError) as failure:
+            inspect_account_configuration(profile)
+        assert failure.value.code == "ACCOUNT_CONFIG_DIGEST_MISMATCH"
+    finally:
+        application.close()
+        lease.close()
+
+
+def test_retired_digest_with_explicit_risk_is_still_rejected(tmp_path):
+    from aq_next.paper_account_config import PaperAccountConfigError, inspect_account_configuration
+
+    application, lease, profile, derived = _configured_profile(tmp_path, legacy_defaults=False)
+    try:
+        def mutate(body):
+            body["policy_digest"] = _retired_digest_for_the_configuration(derived)
+            body["max_position_lots"] = 2
+
+        _rewrite(profile, mutate)
         with pytest.raises(PaperAccountConfigError) as failure:
             inspect_account_configuration(profile)
         assert failure.value.code == "ACCOUNT_CONFIG_DIGEST_MISMATCH"
