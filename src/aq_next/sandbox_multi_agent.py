@@ -236,6 +236,8 @@ def _default_state(account_id: str) -> dict[str, Any]:
         "cloud_grant": {},
         "cloud_grants": [],
         "default_chat_model": None,
+        "default_research_model": None,
+        "research_backup_model": None,
         "scheduled_tasks": [],
         "scheduled_task_runs": [],
         "weixin_report_archive": [],
@@ -402,12 +404,15 @@ class SandboxMultiAgentStore:
             if default:
                 options = chat_options(settings, {"service_id": default["service_id"]})["models"]
                 chosen = next((m for m in options if all(m[k] == v for k, v in default.items())), None)
-                if chosen and (not chosen["remote"] or not grants):
+                if chosen:
+                    if not chosen["remote"]:
+                        return {**body, **default}
                     body.update(default)
-        matches = [r for r in grants if all(not body.get(k) or body[k] == r[k] for k in route_keys)]
-        if not matches or (len(matches) > 1 and any(body.get(k) for k in route_keys)):
+        matches = [r for r in grants if (not weixin or r.get("weixin") is True)
+                   and all(not body.get(k) or body[k] == r[k] for k in route_keys)]
+        if len(matches) != 1:
             return body
-        saved = matches[-1]
+        saved = matches[0]
 
         def check(config, key):
             actual = check_key(saved["service_id"], config, key, saved["model"])
@@ -416,6 +421,50 @@ class SandboxMultiAgentStore:
                                         "沙盒云端授权或模型凭据已变更。请重新授权后重发。")
 
         return {**body, **{k: saved[k] for k in route_keys}, "allow_remote": True, "_cloud_grant_check": check}
+
+    def bind_research_context(self, settings, *, explicit=None, weixin=False):
+        """Choose an account research route without using grant insertion order."""
+        with self._lock:
+            state = self._load_unlocked()
+        preferred = state["default_research_model"]
+        backup = state["research_backup_model"]
+        route_keys = ("connection_id", "service_id", "model")
+
+        def resolve(selection):
+            _, _, option = _resolve_model_route(
+                settings, requested_service=selection.get("service_id", ""),
+                requested_model=selection.get("model", ""),
+            )
+            identity = {k: option[k] for k in route_keys}
+            if selection.get("connection_id") and selection["connection_id"] != identity["connection_id"]:
+                raise LocalSandboxError("SANDBOX_RESEARCH_MODEL_UNAVAILABLE", "所选模型连接已变更。")
+            route = self.bind_cloud_context(settings, identity, weixin=weixin)
+            require_sandbox_model_grant(option, route)
+            return route
+
+        first_error = None
+        for selection, rationale in (
+            (explicit, "EXPLICIT_ROUTE"),
+            (preferred, "ACCOUNT_RESEARCH_PREFERENCE"),
+            (backup, "EXPLICIT_RESEARCH_BACKUP"),
+            ({} if not (explicit or preferred or backup) else None, "SAVED_SERVICE_DEFAULT"),
+        ):
+            if selection is None:
+                continue
+            try:
+                route = resolve(selection)
+            except LocalSandboxError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            route["model_route"] = {**{k: route[k] for k in route_keys}, "rationale": rationale}
+            if first_error is not None:
+                route["model_route_issue"] = first_error.code
+            # The configured failover must also resolve this selector against current grants.
+            route["_research_backup"] = backup if rationale != "EXPLICIT_RESEARCH_BACKUP" else None
+            return route
+        assert first_error is not None
+        raise first_error
 
     def cloud_grant(self, replacement=None):
         """Legacy single-grant accessor, including explicit revoke-all."""
@@ -466,6 +515,8 @@ class SandboxMultiAgentStore:
                 if isinstance(default, list) and any(not isinstance(item, dict) for item in value):
                     raise ValueError(f"{key} 包含无效记录")
             default_chat_model = _default_chat_route(raw.get("default_chat_model"))
+            default_research_model = _default_chat_route(raw.get("default_research_model", default_chat_model))
+            research_backup_model = _default_chat_route(raw.get("research_backup_model"))
             for key in ("watchlist_items", "symbol_strategies"):
                 if any(not isinstance(item, dict) for item in raw.get(key, {}).values()):
                     raise ValueError(f"{key} 包含无效记录")
@@ -498,6 +549,8 @@ class SandboxMultiAgentStore:
         if "cloud_grants" not in raw and base["cloud_grant"]:
             base["cloud_grants"] = [base["cloud_grant"]]
         base["default_chat_model"] = default_chat_model
+        base["default_research_model"] = default_research_model
+        base["research_backup_model"] = research_backup_model
         base["scheduled_task_runs"] = retain_task_runs(base["scheduled_task_runs"])
         if "poll_interval_seconds" not in autopilot:
             base["autopilot"]["poll_interval_seconds"] = 60 * _safe_int(
@@ -862,6 +915,8 @@ class SandboxMultiAgentStore:
                 "role_models": dict(state.get("role_models") or {}),
                 "execution_quote_mode": state["execution_quote_mode"],
                 "default_chat_model": state["default_chat_model"],
+                "default_research_model": state["default_research_model"],
+                "research_backup_model": state["research_backup_model"],
                 "scheduled_tasks": state["scheduled_tasks"],
                 "scheduled_task_runs": state["scheduled_task_runs"],
                 "scheduled_cooldowns": list(state.get("scheduled_cooldowns") or []),
@@ -1791,11 +1846,14 @@ class SandboxMultiAgentStore:
     def update_config(self, payload: Mapping[str, Any], *, preserve_circuit: bool = False) -> dict[str, Any]:
         with self._lock:
             state = self._load_unlocked()
-            if "default_chat_model" in payload:
-                try:
-                    state["default_chat_model"] = _default_chat_route(payload["default_chat_model"])
-                except ValueError as exc:
-                    raise LocalSandboxError("SANDBOX_DEFAULT_CHAT_MODEL_INVALID", str(exc)) from exc
+            for field in ("default_chat_model", "default_research_model", "research_backup_model"):
+                if field in payload:
+                    try:
+                        state[field] = _default_chat_route(payload[field])
+                    except ValueError as exc:
+                        code = ("SANDBOX_DEFAULT_CHAT_MODEL_INVALID" if field == "default_chat_model"
+                                else "SANDBOX_RESEARCH_MODEL_INVALID")
+                        raise LocalSandboxError(code, str(exc)) from exc
             if "execution_quote_mode" in payload:
                 mode = payload["execution_quote_mode"]
                 if mode not in (PRACTICE_MODE, STRICT_MODE):
@@ -4882,7 +4940,7 @@ def run_observation_cycle(
         if stop_requested is not None and stop_requested():
             break
         try:
-            grant = team_store.bind_cloud_context(settings_store, {}) if settings_store is not None and llm_invoker is None else {}
+            grant = team_store.bind_research_context(settings_store) if settings_store is not None and llm_invoker is None else {}
             prompt_note = (
                 f"【自动观测触发：{trig}】{new_obs[sym].get('alert_reason') or ''}。"
                 "请五角色团队基于最新盘面与当前沙盒持仓给出本轮买卖或风控决议。"

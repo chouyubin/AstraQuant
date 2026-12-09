@@ -347,3 +347,73 @@ def test_native_final_synthesis_preserves_observations_without_tool_roles(trigge
     assert result["status"] == "SUCCESS", result
     assert "10.12" in result["reply"] and "数据缺口" in result["reply"]
     assert len(result["tool_trace"]) == len(calls)
+
+def test_scheduled_model_preference_survives_chat_switch_and_grant_reordering(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.persistence.profile_lease import ProfileLease
+    from aq_next.providers.settings import LLMSettingsStore
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+    from aq_next.workbench import Workbench
+
+    # This is an offline cloud test; only synthetic credentials cross the
+    # Windows-only DPAPI boundary. Authorization and fingerprinting are real.
+    monkeypatch.setattr("aq_next.providers.secret_store._crypt", lambda data, **_: data)
+    service_b = "svc-" + "b" * 24
+    a = {"service_id": "default", "model": "preferred-a"}
+    b = {"service_id": service_b, "model": "backup-b"}
+    common = {"enabled": True, "provider_type": "openai-compatible", "protocol": "openai-chat-completions",
+              "deployment": "USER_CONFIGURED_REMOTE", "api_key": "synthetic-fixture"}
+    with ProfileLease.acquire(tmp_path) as lease:
+        settings = LLMSettingsStore(tmp_path, profile_lease=lease)
+        settings.save({**common, "base_url": "https://a.example.invalid/v1", "quick_model": a["model"],
+                       "deep_model": a["model"]})
+        settings.save_named_chat_service(service_b, {
+            **common, "base_url": "https://b.example.invalid/v1", "display_name": "Fixture B",
+            "quick_model": b["model"], "deep_model": b["model"],
+        }, create=True)
+        store = LocalSandboxStore(tmp_path)
+        team = SandboxMultiAgentStore(tmp_path, store.account_id)
+        options = {r["model"]: r for r in team.sandbox_cloud_permissions(settings, {})["models"]}
+        team.sandbox_cloud_permissions(settings, {**options[a["model"]], "enabled": True})
+        team.update_config({"default_research_model": a})
+        team.sandbox_cloud_permissions(settings, {**options[b["model"]], "enabled": True})
+        wb = SimpleNamespace(root=tmp_path, _profile_lease=lease, _scheduled_market_terminal=object())
+        dispatches = []
+
+        def model(goal, *, payload, runtime, read_only, **_):
+            assert read_only and runtime["thread_context"] is payload
+            payload["_cloud_grant_check"](*(
+                settings.connection_settings() if payload["service_id"] == "default"
+                else settings.named_chat_service(payload["service_id"])
+            ))
+            dispatches.append(payload["model"])
+            return {"status": "SUCCESS", "model": payload["model"], "reply": "研究完成"}
+
+        monkeypatch.setattr(agent, "run_configured_sandbox_agent_turn", model)
+
+        def run():
+            dispatches.clear()
+            return Workbench._run_scheduled_research(wb, store, team, settings, {"goal": "只读研究"})
+
+        bound = team.bind_research_context(settings, explicit=options[b["model"]], weixin=True)
+        assert bound["model"] == b["model"] and bound["model_route"]["rationale"] == "EXPLICIT_ROUTE"
+        invalid = team.bind_research_context(settings, explicit={**options[b["model"]], "connection_id": "stale"},
+                                             weixin=True)
+        assert invalid["model"] == a["model"] and invalid["model_route_issue"] == "SANDBOX_RESEARCH_MODEL_UNAVAILABLE"
+        team.update_config({"default_chat_model": b})
+        assert team.bind_cloud_context(settings, {})["model"] == b["model"]
+        assert team.status()["default_research_model"] == a
+        first = run()
+        assert dispatches == [a["model"]]
+        assert first["model_route"] == {**options[a["model"]], "rationale": "ACCOUNT_RESEARCH_PREFERENCE"}
+
+        team.sandbox_cloud_permissions(settings, {**options[a["model"]], "enabled": False})
+        rejected = run()
+        assert rejected["error_code"] == "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED" and not dispatches
+        team.update_config({"research_backup_model": b})
+        recovered = run()
+        assert dispatches == [b["model"]]
+        assert recovered["model_route"] == {**options[b["model"]], "rationale": "EXPLICIT_RESEARCH_BACKUP"}
+        assert recovered["model_route_issue"] == rejected["error_code"]

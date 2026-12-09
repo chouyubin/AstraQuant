@@ -1595,12 +1595,18 @@ class Workbench:
 
                 result = post_close_brief(store, team_store)
                 return {"status": "SUCCESS", "reply": result["summary"]}
-        route = team_store.bind_cloud_context(settings, {"channel": "weixin"}, weixin=True)
+        from aq_next.local_sandbox_paper import LocalSandboxError
+
+        try:
+            route = team_store.bind_research_context(settings, weixin=True)
+        except LocalSandboxError as exc:
+            return {"status": "FAILED", "error_code": exc.code, "detail": exc.code, "reply": str(exc)}
+        route["channel"] = "weixin"
         terminal = getattr(self, "_scheduled_market_terminal", None)
         if terminal is None:
             terminal = MarketTerminal()
             self._scheduled_market_terminal = terminal
-        return run_configured_sandbox_agent_turn(
+        result = run_configured_sandbox_agent_turn(
             task["goal"], sandbox_store=store, team_store=team_store, payload=route, read_only=True,
             task_mode="scheduled",
             runtime={
@@ -1612,6 +1618,8 @@ class Workbench:
                 "quote_fetcher": partial(read_profile_execution_quote, self.root),
             },
         )
+        return {**result, "model_route": route["model_route"],
+                **({"model_route_issue": route["model_route_issue"]} if "model_route_issue" in route else {})}
 
     def _manage_sandbox_task(self, store, team_store, settings, body, *, origin_channel: str = "desktop",
                              verified_weixin_thread: str | None = None):
@@ -1953,7 +1961,7 @@ class Workbench:
                     if not route.get("allow_remote"):
                         notice = "已记住所选模型。请在「设置 → 模型与连接」授权此模型读取沙盒脱敏上下文，桌面与微信联动均可使用。"
                 else:
-                    notice = "已记住本机模型。桌面、微信与定时任务将优先使用它。"
+                    notice = "已记住本机对话模型。定时研究模型保持不变。"
             if body == {"autopilot": {"reset_circuit": True}} and body["autopilot"]["reset_circuit"] is True:
                 snapshot = store.status()
                 team_store.reset_circuit(
@@ -1963,7 +1971,8 @@ class Workbench:
                 team_store.update_config(body, preserve_circuit=True)
             worker_running = (
                 is_autopilot_worker_running(self.root, store.account_id)
-                if set(body) <= {"role_models", "default_chat_model"} else self._sync_local_sandbox_autopilot(store, team_store)
+                if set(body) <= {"role_models", "default_chat_model", "default_research_model", "research_backup_model"}
+                else self._sync_local_sandbox_autopilot(store, team_store)
             )
             return {
                 "status": "SAVED",
