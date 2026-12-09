@@ -125,13 +125,22 @@ def test_read_only_suite_hides_every_write_tool(sandbox):
 
 
 def test_clear_all_and_reset_return_confirmation_cards(sandbox):
+    add = tool_suite(sandbox, "把紫金矿业加入自选")["manage_watchlist"]
+    assert add("add", [STOCK])["ok"] is True
+    assert [row["symbol"] for row in add("list")["data"]["watchlist"]] == [STOCK]
+
     tools = tool_suite(sandbox, "清空全部自选")
-    tools["manage_watchlist"]("add", [STOCK])
     card = tools["manage_watchlist"]("clear_all")["data"]["_draft_card"]
     assert card["policy_tier"] == "HIGH_RISK_CONFIRM"
     assert card["action"] == "clear_watchlist"
-    assert tools["sandbox_lifecycle_control"]("reset")["data"]["_draft_card"]["policy_tier"] == \
-        "HIGH_RISK_CONFIRM"
+    refused = tools["sandbox_lifecycle_control"]("reset")
+    assert refused["ok"] is False
+    assert "_draft_card" not in refused["data"]
+
+    reset = tool_suite(sandbox, "重置沙盒")["sandbox_lifecycle_control"]("reset")
+    assert reset["ok"] is True
+    assert reset["data"]["_draft_card"]["policy_tier"] == "HIGH_RISK_CONFIRM"
+    assert [row["symbol"] for row in add("list")["data"]["watchlist"]] == [STOCK]
 
 
 def test_negated_write_request_never_builds_a_card(sandbox):
@@ -145,8 +154,13 @@ def test_watchlist_and_autopilot_round_trip(sandbox):
     assert "601899.SH" in tools["manage_watchlist"]("add", [STOCK])["data"]["summary"]
     listed = tools["manage_watchlist"]("list")["data"]
     assert [row["symbol"] for row in listed["watchlist"]] == [STOCK]
-    configured = tools["manage_autopilot_config"]("set", stop_loss_pct=8)["data"]
-    assert configured["autopilot"]["stop_loss_pct"] == 8
+    refused = tools["manage_autopilot_config"]("set", stop_loss_pct=8)
+    assert refused["ok"] is False
+
+    autopilot = tool_suite(sandbox, "把自动盯盘的止损比例设置为8%")["manage_autopilot_config"]
+    configured = autopilot("set", stop_loss_pct=8)
+    assert configured["ok"] is True
+    assert configured["data"]["autopilot"]["stop_loss_pct"] == 8
 
 
 def test_health_report_lists_every_subsystem(sandbox):
