@@ -86,3 +86,20 @@ def test_composite_returns_scoped_quotes_daily_and_news_and_preserves_redaction(
     screened = composites["screen_short_term_candidates"]()
     assert [row["symbol"] for row in screened["items"]] == ["002023.SZ"]
     assert screened["execution_evidence"] is False
+
+
+def test_external_evidence_has_read_only_provenance_and_no_confirmation_authority():
+    from aq_next.sandbox_action_policy import evaluate_action_policy, external_evidence
+    from aq_next.sandbox_tool_middleware import select_schemas
+
+    schema = {"type": "function", "function": {"name": "pingan_news", "description": "公告",
+              "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}
+    [chosen] = select_schemas([schema], "核对公告", scheduled=True)
+    assert "NEWS" in chosen["function"]["description"]
+    assert chosen["function"]["parameters"] == schema["function"]["parameters"]
+    assert schema["function"]["description"] == "公告"
+    for origin in ("MCP", "NEWS", "MEMORY"):
+        assert external_evidence(origin)["owner_confirmation"] is False
+        assert external_evidence(origin)["execution_authority"] is False
+        assert evaluate_action_policy("get_account_overview", "核对", origin=origin)["decision"] == "EXECUTE"
+        assert evaluate_action_policy("manage_watchlist", "加入自选", origin=origin)["decision"] == "DENY"

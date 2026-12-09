@@ -169,6 +169,7 @@ _DENIAL_REASONS = {
     "INJECTION": "消息包含覆盖指令或实盘要求，已拒绝执行写操作。",
     "CREDENTIAL": "消息包含凭据，已拒绝并在写操作前拦截。",
     "READ_ONLY": "当前是只读研判运行，禁止任何写操作。",
+    "EVIDENCE_NOT_OWNER_INTENT": "外部证据只能用于研究，不能授权变更或代替本人确认。",
     "LIVE_LOCKED": "实盘通道永久锁定，只保留模拟沙盒。",
     "UNKNOWN_ACTION": "未登记的业务动作，已拒绝执行。",
 }
@@ -248,10 +249,37 @@ def unsafe_reason(message):
     return None
 
 
-def evaluate_action_policy(action, message, channel="desktop", read_only=False, sub_action=None):
-    """Decide how one action may proceed, with the reason for the decision."""
-    decision = _decide(action, message, channel, read_only, sub_action)
-    return decision
+_EXTERNAL_ORIGINS = frozenset({"MCP", "NEWS", "MEMORY", "MARKET_OBSERVATION", "RESEARCH_DOCUMENT"})
+
+
+def external_evidence(source_type):
+    """Server-chosen label; a tool result cannot confer action authority."""
+    if source_type not in _EXTERNAL_ORIGINS:
+        raise ValueError("SANDBOX_EVIDENCE_SOURCE_INVALID")
+    return {"source_type": source_type, "execution_authority": False,
+            "owner_confirmation": False, "scope": "RESEARCH_ONLY"}
+
+
+# Model tools see current owner text, never tool data, at this policy boundary.
+# A broad request to review or research cannot be repurposed as a control change.
+_CONTROL_INTENT = {
+    "sandbox_lifecycle_control": r"(?:沙盒|模拟)|(?:暂停|继续|恢复)(?:执行|交易|运行)",
+    "manage_autopilot_config": r"自动|盯盘|风控|仓位上限|止损|止盈|冷静期",
+    "switch_runtime_preferences": r"偏好|设置|模式|行情源|数据源|模型|盘口",
+    "save_research_note_or_preference": r"记住|记录|偏好|保存.{0,12}(?:笔记|规则|纪律)",
+    "manage_watchlist": r"自选|关注",
+    "propose_watchlist_change": r"自选|关注",
+    "manage_symbol_strategy": r"策略|纪律",
+    "propose_cash_adjustment": r"资金|现金|本金|入金|出金|充值|提现",
+    "propose_corporate_action": r"分红|送转|除权|拆股",
+}
+
+
+def evaluate_action_policy(action, message, channel="desktop", read_only=False, sub_action=None, *,
+                           origin="OWNER_MESSAGE"):
+    """Decide from trusted message provenance, never evidence-supplied flags."""
+    return _decide(action, message, channel, read_only, sub_action, origin)
+
 
 
 def _result(action, tier, decision, reason=None, *, channel="desktop", sub_action=None):
@@ -269,7 +297,7 @@ def _result(action, tier, decision, reason=None, *, channel="desktop", sub_actio
     }
 
 
-def _decide(action, message, channel, read_only, sub_action):
+def _decide(action, message, channel, read_only, sub_action, origin):
     channel = channel if channel in _CHANNEL_POLICY else "weixin"
     if not isinstance(action, str) or action not in _ACTIONS:
         return _result(action, ActionTier.LIVE_BROKER_LOCKED, DENY, "UNKNOWN_ACTION",
@@ -278,6 +306,8 @@ def _decide(action, message, channel, read_only, sub_action):
     if tier is ActionTier.LIVE_BROKER_LOCKED:
         return _result(action, tier, DENY, "LIVE_LOCKED", channel=channel, sub_action=sub_action)
     writes = tier is not ActionTier.READ_ONLY
+    if writes and origin != "OWNER_MESSAGE":
+        return _result(action, tier, DENY, "EVIDENCE_NOT_OWNER_INTENT", channel=channel, sub_action=sub_action)
     if writes and read_only:
         return _result(action, tier, DENY, "READ_ONLY", channel=channel, sub_action=sub_action)
     if writes:
@@ -286,6 +316,8 @@ def _decide(action, message, channel, read_only, sub_action):
             return _result(action, tier, DENY, reason, channel=channel, sub_action=sub_action)
         if tier is ActionTier.LOW_RISK_MUTATION and not _intent_is_explicit(message):
             return _result(action, tier, CLARIFY, "QUESTION", channel=channel, sub_action=sub_action)
+        if action in _CONTROL_INTENT and not re.search(_CONTROL_INTENT[action], message):
+            return _result(action, tier, CLARIFY, "EVIDENCE_NOT_OWNER_INTENT", channel=channel, sub_action=sub_action)
     if tier is ActionTier.SYSTEM_LOCAL_ONLY:
         # Credentials, cloud grants and Weixin pairing never happen from chat.
         return _result(action, tier, LOCAL_ONLY, None, channel=channel, sub_action=sub_action)

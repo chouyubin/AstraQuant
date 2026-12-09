@@ -38,6 +38,7 @@ from aq_next.providers.mcp_config import (
     validate_server_config,
 )
 from aq_next.providers.mcp_registry import ToolRegistry, forbidden_token
+from aq_next.sandbox_action_policy import external_evidence
 
 
 MCP_ACTIONS = frozenset({
@@ -751,6 +752,7 @@ class McpDataWorkbench:
                     "description": description,
                     "input_schema": schema,
                     "allowed_by_name_policy": forbidden_token(name) is None,
+                    "evidence": external_evidence("MCP"),
                 })
             fingerprint = _authority_fingerprint(config)
             self._discoveries[server_id] = (fingerprint, time.monotonic(), tuple(clean))
@@ -846,6 +848,7 @@ class McpDataWorkbench:
                     "error": "MCP_TOOL_ERROR" if result.is_error else None,
                 },
                 "unverified": True,
+                "evidence": external_evidence("MCP"),
                 "paper_data_eligible": False,
                 "execution_authority": False,
             }
@@ -909,7 +912,7 @@ class McpDataWorkbench:
             raise ValueError("MCP_SOURCE_CURSOR_INVALID")
         sources, next_cursor = self._source_store.list_page(limit=limit, cursor=cursor)
         return {
-            "sources": list(sources),
+            "sources": [{**source, "evidence": external_evidence("MCP")} for source in sources],
             "paper_data_eligible": False,
             "next_cursor": next_cursor,
         }
@@ -922,7 +925,7 @@ class McpDataWorkbench:
         source = self._source_store.get(source_id)
         if source is None:
             raise ValueError("MCP_SOURCE_NOT_FOUND")
-        return {"source": source, "paper_data_eligible": False}
+        return {"source": {**source, "evidence": external_evidence("MCP")}, "paper_data_eligible": False}
 
 
 __all__ = ["MCP_ACTIONS", "McpDataWorkbench", "McpSourceStore"]

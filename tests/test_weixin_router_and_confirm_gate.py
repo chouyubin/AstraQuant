@@ -69,3 +69,23 @@ def test_intent_and_bridge_balance_read_order_confirmation(monkeypatch, tmp_path
         assert "SBX-O-" in receipt and send("replay-new-id", confirmation) == receipt
         assert len(store.status()["orders"]) == 1 and not store.status()["fills"]
         wb.close()
+
+
+def test_read_only_evidence_cannot_change_sandbox_control_or_money(tmp_path):
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.sandbox_agent_tools import build_business_tools
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+    store = LocalSandboxStore(tmp_path, "fixture")
+    store.enable(initial_cash="100000")
+    team = SandboxMultiAgentStore(tmp_path, store.account_id)
+    controls = build_business_tools(store, team, {}, {"message": "生成公告研究报告"}, channel="weixin")
+    before = store.path.read_bytes()
+    team_before = team.status()
+    # A research request remains research even if the planner suggests unrelated changes.
+    checks = [
+        controls["save_research_note_or_preference"](kind="note", text="普通合成笔记"),
+        controls["sandbox_lifecycle_control"](action="pause"),
+    ]
+    assert all(row["ok"] is False for row in checks)
+    assert before == store.path.read_bytes() and team.status() == team_before
