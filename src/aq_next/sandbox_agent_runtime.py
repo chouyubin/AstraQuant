@@ -1629,7 +1629,8 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
     from aq_next.home_conversation import contains_sensitive_home_text
     from aq_next.local_sandbox_paper import LocalSandboxError
     from aq_next.providers.budgeted import BudgetedProviderError, BudgetStore
-    from aq_next.providers.configured_model import ConfiguredModelCapability
+    from aq_next.providers.configured_model import ConfiguredModelCapability, configured_provider_id
+    from aq_next.providers.invocation_diagnostics import classify_model_exception, safe_model_attempts
     from aq_next.sandbox_multi_agent import _pingan_research_client, _resolve_model_route
     from aq_next.sandbox_session_dispatcher import (
         _dispatcher_effort, _redact_account_disclosures, _remote_context_allowed,
@@ -1647,6 +1648,18 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
     native = None
     failover = None
     model_attempts = []
+    run_id = runtime.get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-F0-9]{16}", run_id):
+        run_id = uuid4().hex[:16].upper()
+
+    def record_attempt(request_id, started, stage, code, provider_label, option, backup):
+        model_attempts.append({
+            "trace_id": request_id, "run_id": run_id, "phase": stage, "error_code": code,
+            "provider_label": provider_label or "unknown", "provider_id": provider_label,
+            "model_id": option["model"], "latency_ms": max(0, int((monotonic() - started) * 1000)),
+            "fallback_used": backup,
+        })
+
     if mock is not None:
         def invoke(messages, _remaining):
             return mock("sandbox_agent", messages[0]["content"],
@@ -1673,21 +1686,30 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
         def build_transport(config, key, option, authorization, *, backup=False):
             service = str(option.get("service_id") or "default")
             suffix = "" if service == "default" else ":" + sha256(service.encode()).hexdigest()[:24]
-            effort, reported = _dispatcher_effort(option)
-            capability = ConfiguredModelCapability(replace(config, reasoning_effort=None), key)
-            client = capability.create_usage_client(
-                store=BudgetStore(Path(profile_root) / "model-budget.sqlite3", profile_lease=lease),
-                grant_id="sandbox-multi-agent@1" + suffix,
-                grant_version=1,
-                account_id="sandbox-multi-agent" + suffix,
-                selected_model=str(option["model"]),
-                selected_reasoning_effort=effort,
-                reported_reasoning_efforts=reported,
-                request_timeout=min(config.timeout, _SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT),
-                output_cap=1536,
-                use_local_output_floor=True,
-            )
-            bind_agent_transport(client, cancel_event)
+            started = monotonic()
+            provider = configured_provider_id(getattr(config, "provider_type", None), getattr(config, "protocol", None))
+            try:
+                effort, reported = _dispatcher_effort(option)
+                capability = ConfiguredModelCapability(replace(config, reasoning_effort=None), key)
+                client = capability.create_usage_client(
+                    store=BudgetStore(Path(profile_root) / "model-budget.sqlite3", profile_lease=lease),
+                    grant_id="sandbox-multi-agent@1" + suffix,
+                    grant_version=1,
+                    account_id="sandbox-multi-agent" + suffix,
+                    selected_model=str(option["model"]),
+                    selected_reasoning_effort=effort,
+                    reported_reasoning_efforts=reported,
+                    request_timeout=min(config.timeout, _SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT),
+                    output_cap=1536,
+                    use_local_output_floor=True,
+                )
+                bind_agent_transport(client, cancel_event)
+                protocol = client.protocol
+            except Exception as exc:
+                diagnostic = classify_model_exception(exc)
+                record_attempt(f"sandbox-agent:{uuid4().hex}", started, "PREPARE",
+                               diagnostic.error_code.value, provider, option, backup)
+                raise
 
             def guard():
                 if cancel_event is not None and cancel_event.is_set():
@@ -1703,8 +1725,6 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                 return None
 
             def transport(messages, remaining, *, schemas=None, tool_choice=None):
-                from aq_next.providers.invocation_diagnostics import classify_model_exception
-
                 started = monotonic()
                 request_id = f"sandbox-agent:{uuid4().hex}"
                 phase = "PREPARE"
@@ -1729,42 +1749,44 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                     raise
                 finally:
                     if read_only and task_mode == "scheduled":
-                        model_attempts.append({
-                            "trace_id": request_id, "phase": phase, "error_code": error_code,
-                            "provider_id": getattr(client, "provider_id", None), "model_id": option["model"],
-                            "latency_ms": max(0, int((monotonic() - started) * 1000)), "fallback_used": backup,
-                        })
+                        record_attempt(request_id, started, phase, error_code, provider, option, backup)
 
-            return transport, client.protocol
+            return transport, protocol
 
         authorization = thread if thread is not None else payload
         try:
             invoke, protocol = build_transport(config, key, option, authorization)
-        except Exception:
-            return _failure("DISPATCH_PROVIDER_FAILED")
+        except Exception as exc:
+            diagnostic = classify_model_exception(exc)
+            return {**_failure("DISPATCH_PROVIDER_FAILED"), "reply": diagnostic.user_summary,
+                    "model": option["model"], "model_attempts": safe_model_attempts(model_attempts),
+                    "model_diagnostic": {"stage": "PREPARE", "error_code": diagnostic.error_code.value,
+                                         "http_status": diagnostic.http_status}}
 
         if read_only and task_mode == "scheduled" and remote and callable(authorization.get("_cloud_grant_check")):
             from aq_next.providers.invocation_diagnostics import ReadOnlyModelFailover
 
             def find_backup():
                 try:
-                    grants = team_store.sandbox_cloud_permissions(settings, {})["grants"]
-                    for row in reversed(grants):
-                        if row.get("weixin") is not True or row["service_id"] == option["service_id"]:
-                            continue
-                        selector = {name: row[name] for name in ("connection_id", "service_id", "model")}
-                        approved = team_store.bind_cloud_context(settings, selector, weixin=True)
-                        if not callable(approved.get("_cloud_grant_check")):
-                            continue
-                        alt_config, alt_key, alt_option = _resolve_model_route(
-                            settings, requested_service=row["service_id"], requested_model=row["model"],
-                        )
-                        if not (alt_option.get("remote") and _remote_context_allowed(alt_option, approved, {}, {})):
-                            continue
-                        transport, alt_protocol = build_transport(alt_config, alt_key, alt_option, approved, backup=True)
-                        if alt_protocol == protocol:
-                            return transport, str(alt_option["model"])
-                except (LocalSandboxError, KeyError, ValueError, BudgetedProviderError):
+                    selector = authorization.get("_research_backup")
+                    if not isinstance(selector, Mapping):
+                        return None
+                    alt_config, alt_key, alt_option = _resolve_model_route(
+                        settings, requested_service=selector["service_id"], requested_model=selector["model"],
+                    )
+                    keys = ("connection_id", "service_id", "model")
+                    if all(alt_option[k] == option[k] for k in keys):
+                        return None
+                    approved = team_store.bind_cloud_context(settings, {k: alt_option[k] for k in keys}, weixin=True)
+                    if not (alt_option.get("remote") and callable(approved.get("_cloud_grant_check"))
+                            and _remote_context_allowed(alt_option, approved, {}, {})):
+                        return None
+                    transport, alt_protocol = build_transport(alt_config, alt_key, alt_option, approved, backup=True)
+                    if alt_protocol == protocol:
+                        return transport, str(alt_option["model"])
+                except Exception:
+                    # A backup constructor failure already has its own PREPARE receipt.
+                    # Propagate the original primary error rather than guessing an alternate route.
                     return None
                 return None
 
@@ -1911,8 +1933,6 @@ def run_configured_sandbox_agent_turn(message, *, sandbox_store, team_store, run
                 [{"symbol": symbol, "name": symbol} for symbol in listed], channel=channel,
             )
     if model_attempts:
-        from aq_next.providers.invocation_diagnostics import safe_model_attempts
-
         result["model_attempts"] = safe_model_attempts(model_attempts)
     if mock is None:
         result["model"] = option["model"]

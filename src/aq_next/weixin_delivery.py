@@ -11,7 +11,7 @@ _STATUS = {
     "RUNNING": "运行中", "COMPLETED": "已完成", "FAILED": "失败",
     "INTERRUPTED": "已中断", "MISSED": "漏跑", "QUEUED": "已受理",
 }
-_STAGE = {"FINAL_SYNTHESIS": "最终报告合成", "TOOL_EXCHANGE": "工具交互"}
+_STAGE = {"FINAL_SYNTHESIS": "最终报告合成", "TOOL_EXCHANGE": "工具交互", "PREPARE": "模型准备"}
 _SAFE_REASON = {item.value for item in ModelErrorCode}
 
 
@@ -44,13 +44,20 @@ def format_scheduled_receipt(command, runs):
         code = diagnostic.get("error_code")
         if isinstance(stage, str) and stage in _STAGE and isinstance(code, str) and code in _SAFE_REASON:
             lines.append(f"{_STAGE[stage]}：{code}")
+    attempts = safe_model_attempts(run.get("model_attempts"))
+    if kind == "last" and len(lines) == 1 and attempts:
+        latest = attempts[-1]
+        if latest["phase"] == "PREPARE" and latest["error_code"]:
+            lines.append(f"模型准备：{latest['error_code']}")
     if kind == "trace":
-        attempts = safe_model_attempts(run.get("model_attempts"))
         for item in attempts[-4:]:
             phase = "调用" if item["phase"] == "DISPATCH" else "准备"
             route = "备模" if item["fallback_used"] else "主模"
             result = item["error_code"] or "完成"
-            lines.append(f"{route}{phase} · {result} · {item['latency_ms']}ms")
+            line = f"{route}{phase} · {result} · {item['latency_ms']}ms"
+            if "attempt_id" in item:
+                line += f" · {item.get('provider_label', 'unknown')} · {item['attempt_id']}"
+            lines.append(line)
         if not attempts and len(lines) == 1:
             lines.append("该任务没有留存模型调用诊断。")
     return "\n".join(lines)

@@ -9,6 +9,7 @@ from aq_next.providers.invocation_diagnostics import classify_model_exception
 
 @pytest.mark.parametrize(("exc", "code", "status", "eligible"), [
     (HTTPError("https://example.invalid/private", 401, "private-secret", {}, None), "AUTH_INVALID", 401, False),
+    (HTTPError("https://example.invalid/private", 400, "private-secret", {}, None), "REQUEST_INVALID", 400, False),
     (HTTPError("https://example.invalid/private", 402, "private-secret", {}, None), "QUOTA_EXHAUSTED", 402, False),
     (HTTPError("https://example.invalid/private", 429, "private-secret", {}, None), "RATE_LIMITED", 429, True),
     (HTTPError("https://example.invalid/private", 503, "private-secret", {}, None), "UPSTREAM_5XX", 503, True),
@@ -26,7 +27,7 @@ def test_classifies_without_raw_message(exc, code, status, eligible):
     assert "private" not in repr(result)
 
 
-@pytest.mark.parametrize(("status", "retry"), [(429, True), (503, True), (400, False), (401, False)])
+@pytest.mark.parametrize(("status", "retry"), [(429, True), (503, True), (400, False), (401, False), ("unknown", False)])
 def test_read_only_fallback_switches_once_without_replaying_tool_exchange(status, retry):
     from aq_next.providers.invocation_diagnostics import ReadOnlyModelFailover
 
@@ -35,6 +36,8 @@ def test_read_only_fallback_switches_once_without_replaying_tool_exchange(status
 
     def primary(received, remaining, **kwargs):
         trace.append(("primary", received, remaining, kwargs))
+        if status == "unknown":
+            raise BudgetedProviderError("RESULT_UNKNOWN", "synthetic do not resend")
         raise HTTPError("https://example.invalid", status, "", {}, None)
 
     def backup(received, remaining, **kwargs):
@@ -54,15 +57,16 @@ def test_read_only_fallback_switches_once_without_replaying_tool_exchange(status
         assert [item[0] for item in trace] == ["primary", "backup", "backup"]
         assert invoke.backup_model == "approved-model"
     else:
-        with pytest.raises(HTTPError):
+        with pytest.raises(BudgetedProviderError if status == "unknown" else HTTPError):
             invoke(messages, 8, schemas=None)
         assert [item[0] for item in trace] == ["primary"]
         assert invoke.trace is None
     assert all(item[1] is messages and item[2] == 8 and item[3] == {"schemas": None} for item in trace)
 
 
-@pytest.mark.parametrize("approved", [True, False])
-def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, monkeypatch, approved):
+@pytest.mark.parametrize("case", ["approved", "revoked", "not_selected"])
+def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, monkeypatch, case):
+    approved = case == "approved"
     from dataclasses import dataclass
     from types import SimpleNamespace
 
@@ -145,6 +149,8 @@ def test_scheduled_agent_wires_only_an_independently_approved_backup(tmp_path, m
     monkeypatch.setattr(agent, "_business_callbacks", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(agent, "run_sandbox_agent_turn", drive)
     grant = bind(picks["main"])
+    if case != "not_selected":
+        grant["_research_backup"] = picks["backup"]
     result = agent.run_configured_sandbox_agent_turn(
         "研究", sandbox_store=object(), team_store=Team(), payload=grant,
         read_only=True, task_mode="scheduled",
@@ -200,3 +206,85 @@ def test_scheduled_slot_never_replays_a_failed_model_turn(tmp_path, entry, code)
     [reopened] = SandboxMultiAgentStore(tmp_path, "qa").status()["scheduled_task_runs"]
     assert reopened["run_id"] == result["run_id"] and reopened["error_code"] == code
     assert scheduler.run_due_scheduled_tasks(team, run_agent=provider_boundary, now=now) == []
+
+
+@pytest.mark.parametrize("boundary", ["constructor", "prepare_request"])
+def test_prepare_failure_keeps_one_safe_persisted_receipt_without_dispatch(tmp_path, monkeypatch, boundary):
+    import json
+    from dataclasses import dataclass
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from aq_next import sandbox_agent_runtime as agent, sandbox_multi_agent as team_module
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.providers import budgeted, configured_model
+    from aq_next.sandbox_scheduled_tasks import manage_scheduled_tasks
+    from aq_next.weixin_delivery import format_scheduled_receipt
+
+    secret = "SYNTHETIC_TOKEN_MUST_NOT_LEAK"
+    calls = []
+
+    @dataclass
+    class Config:
+        timeout: int = 30
+        reasoning_effort: str | None = None
+        provider_type: str = "openai-compatible"
+        protocol: str = "openai-chat-completions"
+
+    class Capability:
+        protocol = "openai-chat-completions"
+
+        def __init__(self, _config, key):
+            assert key == secret
+            calls.append("constructor")
+            if boundary == "constructor":
+                raise configured_model.ConfiguredModelError("MODEL_ENDPOINT_INVALID",
+                                                           f"https://example.invalid/{secret}")
+
+        def create_usage_client(self, **_):
+            return self
+
+        def prepare_request(self, _messages, **_):
+            calls.append("prepare")
+            raise BudgetedProviderError("REQUEST_INVALID", secret)
+
+        def complete_with_metadata(self, *_args, **_kwargs):
+            pytest.fail("a failed preparation must not reach dispatch")
+
+    monkeypatch.setattr(configured_model, "ConfiguredModelCapability", Capability)
+    monkeypatch.setattr(budgeted, "BudgetStore", lambda *_a, **_kw: object())
+    monkeypatch.setattr(team_module, "_resolve_model_route", lambda *_a, **_kw:
+                        (Config(), secret, {"model": "demo", "service_id": "default", "remote": False}))
+    monkeypatch.setattr(agent, "_business_callbacks", lambda *_a, **_kw: {})
+    monkeypatch.setattr(agent, "_local_tools", lambda *_a, **_kw: {})
+    now = datetime(2026, 12, 8, 14, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    team = team_module.SandboxMultiAgentStore(tmp_path, "qa")
+    sandbox = LocalSandboxStore(tmp_path, "qa")
+    task = manage_scheduled_tasks(team, {"action": "create", "goal": "合成只读任务",
+        "schedule_kind": "daily", "calendar": "calendar_day", "run_time": "14:30"}, now=now)["task"]
+    direct = []
+
+    def run(_task):
+        run_id = team.status()["scheduled_task_runs"][-1]["run_id"]
+        out = agent.run_configured_sandbox_agent_turn(
+            "合成只读任务", sandbox_store=sandbox, team_store=team, payload={}, read_only=True,
+            task_mode="scheduled", runtime={"settings_store": object(), "profile_root": tmp_path,
+                "profile_lease": object(), "run_id": run_id, "pingan_client": object()},
+        )
+        direct.append(out)
+        return out
+
+    receipt = manage_scheduled_tasks(team, {"action": "run_now", "task_id": task["task_id"]},
+                                     now=now, run_agent=run)["run"]
+    assert len(direct) == 1 and receipt["status"] == "FAILED"
+    if boundary == "constructor":
+        assert direct[0]["model_diagnostic"]["stage"] == "PREPARE"
+    [row] = receipt["model_attempts"]
+    assert row["stage"] == "PREPARE" and row["run_id"] == receipt["run_id"]
+    assert row["safe_code"] == "REQUEST_INVALID" and row["attempt_id"] == row["trace_id"]
+    assert row["provider_label"] == "openai-compatible" and row["latency_ms"] >= 0
+    assert calls == (["constructor"] if boundary == "constructor" else ["constructor", "prepare"])
+    reopened = team_module.SandboxMultiAgentStore(tmp_path, "qa").status()["scheduled_task_runs"]
+    trace = format_scheduled_receipt(("trace", receipt["run_id"]), reopened)
+    assert "主模准备 · REQUEST_INVALID" in trace and row["attempt_id"] in trace
+    assert secret not in json.dumps([direct, reopened, trace], ensure_ascii=False)

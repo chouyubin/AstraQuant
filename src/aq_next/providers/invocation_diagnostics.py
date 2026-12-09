@@ -34,6 +34,11 @@ class ModelFailureDiagnostic:
 
 _PROVIDER_CODES = {
     "REMOTE_AUTH_FAILED": ModelErrorCode.AUTH_INVALID,
+    "MODEL_CREDENTIAL_MISSING": ModelErrorCode.AUTH_INVALID,
+    "MODEL_ENDPOINT_INVALID": ModelErrorCode.REQUEST_INVALID,
+    "MODEL_REMOTE_TLS_REQUIRED": ModelErrorCode.REQUEST_INVALID,
+    "MODEL_LOCAL_ENDPOINT_NOT_ALLOWED": ModelErrorCode.REQUEST_INVALID,
+    "MODEL_CONFIGURATION_BINDING_MISMATCH": ModelErrorCode.REQUEST_INVALID,
     "REMOTE_RATE_LIMITED": ModelErrorCode.RATE_LIMITED,
     "PROVIDER_RATE_LIMITED": ModelErrorCode.RATE_LIMITED,
     "REMOTE_MODEL_OR_ENDPOINT_NOT_FOUND": ModelErrorCode.MODEL_NOT_FOUND,
@@ -76,6 +81,7 @@ def classify_model_exception(exc):
     code = _PROVIDER_CODES.get(getattr(exc, "code", None), ModelErrorCode.UNKNOWN_ERROR)
     if status is not None:
         code = {
+            400: ModelErrorCode.REQUEST_INVALID, 422: ModelErrorCode.REQUEST_INVALID,
             401: ModelErrorCode.AUTH_INVALID, 403: ModelErrorCode.AUTH_INVALID,
             402: ModelErrorCode.QUOTA_EXHAUSTED, 404: ModelErrorCode.MODEL_NOT_FOUND,
             413: ModelErrorCode.CONTEXT_OVERFLOW, 429: ModelErrorCode.RATE_LIMITED,
@@ -144,6 +150,12 @@ class ReadOnlyModelFailover:
 
 
 _REQUEST_REF = re.compile(r"sandbox-agent:[0-9a-f]{32}\Z")
+_RUN_REF = re.compile(r"[A-F0-9]{16}\Z")
+_PROVIDER_LABELS = {
+    "USER_CONFIGURED_OPENAI_COMPATIBLE": "openai-compatible",
+    "USER_CONFIGURED_ANTHROPIC": "anthropic",
+    "USER_CONFIGURED_GOOGLE_GEMINI": "google-gemini",
+}
 _ROUTE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]*(?:/[A-Za-z0-9][A-Za-z0-9._:+-]*)?\Z")
 
 
@@ -167,6 +179,15 @@ def safe_model_attempts(value):
             continue
         clean = {"trace_id": ref, "latency_ms": elapsed, "phase": phase,
                  "fallback_used": row["fallback_used"], "error_code": code}
+        run_ref = row.get("run_id")
+        if isinstance(run_ref, str) and _RUN_REF.fullmatch(run_ref):
+            clean.update(run_id=run_ref, attempt_id=ref, stage=phase, safe_code=code)
+            # Canonical family identifier supplied by the adapter, never an endpoint.
+            provider_label = row.get("provider_label")
+            if isinstance(provider_label, str):
+                if provider_label not in _PROVIDER_LABELS.values():
+                    provider_label = _PROVIDER_LABELS.get(provider_label, "unknown")
+                clean["provider_label"] = provider_label
         for key in ("provider_id", "model_id"):
             label = row.get(key)
             if (isinstance(label, str) and len(label) <= 128 and _ROUTE_LABEL.fullmatch(label)
