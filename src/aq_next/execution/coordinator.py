@@ -7761,8 +7761,15 @@ class PaperCoordinator:
             return None
         admission = RoundQuotaAdmission.from_payload(bound)
         version_reader = getattr(self.risk_gate, "policy_version", None)
-        if callable(version_reader) and version_reader() != admission.risk_policy_version:
-            raise LedgerError("RISK_POLICY_VERSION_CONFLICT")
+        if callable(version_reader):
+            try:
+                current_version = version_reader()
+            except Exception as exc:
+                raise LedgerError("RISK_GATE_NOT_READY") from exc
+            if type(current_version) is not int or current_version < 1:
+                raise LedgerError("RISK_GATE_NOT_READY")
+            if current_version != admission.risk_policy_version:
+                raise LedgerError("RISK_POLICY_VERSION_CONFLICT")
         binder = getattr(self.risk_gate, "bind_admission_inputs", None)
         if callable(binder):
             binder(admission, saved.get("risk_inputs"), source)

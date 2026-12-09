@@ -397,3 +397,38 @@ def test_max_holdings_same_slot_concurrency_commits_at_most_one_new_symbol(tmp_p
     assert {order["terms"]["instrument_id"] for order in snapshot["orders"].values()} in (
         {"CN.SH.600001"}, {"CN.SH.600002"},
     )
+
+
+@pytest.mark.parametrize("source_failure, code", [
+    ("changed", "RISK_LOCK_ACTIVE"),
+    ("unknown", "RISK_GATE_NOT_READY"),
+    ("policy_unknown", "RISK_GATE_NOT_READY"),
+])
+def test_formal_commit_uses_current_lock_cut_without_blocking_cancel(
+    tmp_path, profile_lease, monkeypatch, source_failure, code,
+):
+    ledger, policy, store, locks, gate, coordinator = _holdings_env(
+        tmp_path, profile_lease=profile_lease,
+    )
+    pending = manual_order(coordinator, policy, "pending-before-risk-change")
+    previous = ledger.snapshot()
+    bind = gate.bind_admission_inputs
+
+    def drift_after_bind(*args):
+        bind(*args)
+        if source_failure == "changed":
+            locks.trigger(rule="R1", trading_day=TARGET, mode="REDUCE_ONLY", risk_policy_version=2)
+        elif source_failure == "unknown":
+            monkeypatch.setattr(locks, "active", lambda: None)
+        else:
+            read = store.read
+            monkeypatch.setattr(store, "read", lambda account: dict(read(account), risk_policy_version=True))
+
+    monkeypatch.setattr(gate, "bind_admission_inputs", drift_after_bind)
+    with pytest.raises(LedgerError) as failure:
+        manual_order(coordinator, policy, "pending-after-risk-change")
+    assert failure.value.code == code
+    assert ledger.snapshot() == previous
+
+    coordinator.cancel_order("cancel-with-risk-state-changed", pending["order_id"])
+    assert ledger.snapshot()["orders"][pending["order_id"]]["state"] == "CANCELLED"

@@ -1386,19 +1386,19 @@ class PaperRiskGate:
 
     @staticmethod
     def _lock_active(checker: Callable[[str], bool], keys: tuple[str, ...]) -> bool | None:
-        """任一键报 ACTIVE 即锁生效；全部查询失败 -> None（fail-closed）。"""
-        errored = 0
+        """只有全部键明确返回 False 才可判定未锁定。"""
+        unknown = False
         for key in keys:
             try:
                 result = checker(key)
             except Exception:
-                errored += 1
+                unknown = True
                 continue
             if result is True:
                 return True
-        if errored == len(keys):
-            return None
-        return False
+            if result is not False:
+                unknown = True
+        return None if unknown else False
 
     # ------------------------------------------------------------------
     # 规则 12：数据时效（R14）

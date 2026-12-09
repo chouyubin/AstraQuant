@@ -646,6 +646,11 @@ def test_lock_checker_raises_fails_closed():
     assert len([r for r in decision["reasons"] if r["code"] == "RISK_LOCK_ACTIVE"]) == 4
 
 
+def test_non_boolean_lock_result_is_not_clear():
+    reject_with(make_gate(lock_checker=lambda rule: None if rule == "R1" else False),
+                req(), ctx(), "RISK_LOCK_ACTIVE")
+
+
 def test_multiple_locks_all_reported():
     gate = make_gate(lock_checker=lambda rule: rule in ("R1", "R12"))
     decision = reject_with(gate, req(), ctx(), "RISK_LOCK_ACTIVE")

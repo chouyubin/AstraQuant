@@ -176,7 +176,27 @@ class _PolicyBoundGate:
                 or any(isinstance(rules.get(key), Mapping) and rules[key].get("enabled") is True
                        for key in ("net_worth_floor", "profit_target", "max_daily_loss", "max_drawdown_pct")))
 
+    def _active_lock_cut(self):
+        if self._locks is None:
+            raise LedgerError("RISK_GATE_NOT_READY")
+        rows = self._locks.active()
+        if not isinstance(rows, list):
+            raise LedgerError("RISK_GATE_NOT_READY")
+        cut = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise LedgerError("RISK_GATE_NOT_READY")
+            lock_id, mode, version = row.get("lock_id"), row.get("mode"), row.get("risk_policy_version")
+            if (not isinstance(lock_id, str) or not lock_id or lock_id in cut
+                    or mode not in ("RESEARCH_ONLY", "REDUCE_ONLY") or row.get("status") != "ACTIVE"
+                    or type(version) is not int or version < 1):
+                raise LedgerError("RISK_GATE_NOT_READY")
+            cut[lock_id] = (mode, version)
+        return tuple(sorted(cut.items()))
+
     def bind_admission_inputs(self, admission, body, source):
+        if getattr(self._prepared_inputs, "lock_cut", None) is None:
+            raise LedgerError("RISK_GATE_NOT_READY")
         reference = getattr(self._prepared_inputs, "phase_valuation", None)
         inputs = RiskOrderContext(body, reference)
         facts = inputs.facts()
@@ -403,7 +423,10 @@ class _PolicyBoundGate:
             view = self._store.read(self._account_id)
             if admission.account_id != self._account_id:
                 raise LedgerError("UNAUTHORIZED_ACCOUNT")
-            if view["risk_policy_version"] != admission.risk_policy_version:
+            version = view["risk_policy_version"]
+            if type(version) is not int or version < 1:
+                raise LedgerError("RISK_GATE_NOT_READY")
+            if version != admission.risk_policy_version:
                 raise LedgerError("RISK_POLICY_VERSION_CONFLICT")
             prepared = getattr(self._prepared_inputs, "value", None)
             if prepared is None or prepared[0] != admission or prepared[1].facts()["terms"] != terms:
@@ -423,14 +446,16 @@ class _PolicyBoundGate:
                     raise LedgerError("RISK_ROUND_NOT_READY")
             if view["policy"]["mode"] == "RESEARCH_ONLY":
                 raise LedgerError("STRICT_RESEARCH_ONLY_ACTIVE")
-            if self._locks is None:
-                raise LedgerError("RISK_GATE_NOT_READY")
-            locks = self._locks.active()
-            for lock in locks:
-                if lock["mode"] == "RESEARCH_ONLY" or terms["side"] == "BUY":
-                    raise LedgerError("RISK_LOCK_ACTIVE")
+            # The Ledger and lock/policy stores share this ProfileLease's SQLite
+            # fence; the cut is rechecked inside it before any order can commit.
+            locks = self._active_lock_cut()
+            if locks != getattr(self._prepared_inputs, "lock_cut", None):
+                raise LedgerError("RISK_LOCK_ACTIVE", "active lock state changed since risk admission")
+            lock_modes = {row[0] for _, row in locks}
+            if "RESEARCH_ONLY" in lock_modes or (locks and terms["side"] == "BUY"):
+                raise LedgerError("RISK_LOCK_ACTIVE")
             mode = view["policy"]["mode"]
-            if any(lock["mode"] == "REDUCE_ONLY" for lock in locks) and mode == "NORMAL":
+            if "REDUCE_ONLY" in lock_modes and mode == "NORMAL":
                 mode = "REDUCE_ONLY"
             result = self._gate.evaluate(dict(terms, round_key=admission.round_key, source=prepared[2]),
                                          {"rules": rules, "mode": mode, "risk_inputs": inputs})
@@ -464,6 +489,8 @@ class _PolicyBoundGate:
             error.risk_refusal = dict(allowed=False, code=error.code, reasons=[{"code": error.code}], phase="FINAL_COMMIT", **trace)
 
     def evaluate(self, order_request, context=None):
+        self._prepared_inputs.lock_cut = None
+        self._prepared_inputs.value = None
         self._prepared_inputs.trace = {}
         self._prepared_inputs.request = (dict(context["risk_request"])
             if isinstance(context, Mapping) and isinstance(context.get("risk_request"), dict) else None)
@@ -481,12 +508,8 @@ class _PolicyBoundGate:
             rules, mode = policy["rules"], policy["mode"]
             if type(version) is not int or version < 1 or not isinstance(rules, Mapping) or mode not in {"NORMAL", "RESEARCH_ONLY", "REDUCE_ONLY"}:
                 return self._refuse("RISK_GATE_NOT_READY")
-            if self._locks is not None:
-                active_modes = {lock["mode"] for lock in self._locks.active()}
-                if "RESEARCH_ONLY" in active_modes:
-                    mode = "RESEARCH_ONLY"
-                elif "REDUCE_ONLY" in active_modes and mode == "NORMAL":
-                    mode = "REDUCE_ONLY"
+            # An unreadable lock store must not generate a fresh risk admission.
+            self._active_lock_cut()
             if self._ledger is None or not isinstance(context, Mapping):
                 return self._refuse("RISK_GATE_NOT_READY")
             snapshot = self._ledger.snapshot()
@@ -532,12 +555,12 @@ class _PolicyBoundGate:
             # A SAFE15 trigger is a real REDUCE_ONLY lock. Refresh the
             # effective mode after the trigger so an existing SELL can still
             # pass the original PaperRiskGate while BUY remains blocked.
-            if self._locks is not None:
-                active_modes = {lock["mode"] for lock in self._locks.active()}
-                if "RESEARCH_ONLY" in active_modes:
-                    mode = "RESEARCH_ONLY"
-                elif "REDUCE_ONLY" in active_modes and mode == "NORMAL":
-                    mode = "REDUCE_ONLY"
+            lock_cut = self._active_lock_cut()
+            active_modes = {row[0] for _, row in lock_cut}
+            if "RESEARCH_ONLY" in active_modes:
+                mode = "RESEARCH_ONLY"
+            elif "REDUCE_ONLY" in active_modes and mode == "NORMAL":
+                mode = "REDUCE_ONLY"
             decision = self._gate.evaluate(request, {"rules": rules, "mode": mode, "risk_inputs": inputs})
             reasons = threshold_reasons + list(decision.get("reasons", []))
             if reasons:
@@ -547,6 +570,7 @@ class _PolicyBoundGate:
             admission = RoundQuotaAdmission.from_payload(dict(
                 account_id=self._account_id, ledger_version=snapshot["version"], round_key=request["round_key"],
                 trading_day=shaped["terms"]["target_date"], risk_policy_version=version, caps=caps, input_digest=inputs.digest))
+            self._prepared_inputs.lock_cut = lock_cut
             return dict(allowed=True, risk_admission=admission.persisted(), risk_inputs=inputs.body)
         except Exception as exc:
             code = getattr(exc, "code", None)
