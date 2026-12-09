@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
 from aq_next.sandbox_scheduled_tasks import manage_scheduled_tasks
 from aq_next.workbench import Workbench
+from test_personal_weixin import sandbox_market_clock
 
 
 def test_weixin_trace_reads_persisted_diagnostics_without_dispatch(tmp_path):
@@ -262,5 +263,64 @@ def test_weixin_outer_task_id_locates_real_prepare_receipt(tmp_path, monkeypatch
             assert f"#{run_id}" in trace and attempt["attempt_id"] in trace
             assert secret not in json.dumps([row, trace], ensure_ascii=False)
             assert invocations == [secret] and not store.status()["orders"]
+        finally:
+            wb.close()
+
+
+def test_weixin_lost_confirmation_receipt_only_reads_ledger_and_unbind_rotates(
+    tmp_path, monkeypatch, sandbox_market_clock,
+):
+    from aq_next import sandbox_chat_router
+    from aq_next.local_sandbox_paper import LocalSandboxError
+    from test_personal_weixin import confirm_text, http_sandbox, post
+
+    monkeypatch.setattr(sandbox_chat_router, "fetch_market_context", lambda *_a, **_kw: {
+        "last_price": "10.00", "source": "LOCAL_RETAINED_DAILY", "as_of": "fixture",
+    })
+    prefix = "/api/personal-weixin/"
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        try:
+            wb.execute("local_sandbox_enable", {"initial_cash": "100000"})
+            store = wb._local_sandbox_store()
+            local_headers = {"X-AQN-CSRF": csrf}
+
+            def enable():
+                status, response = post(url, prefix + "enable", {"notifications_enabled": False}, **local_headers)
+                assert status == 200
+                token = json.loads(Path(response["connection_file"]).read_text())["token"]
+                assert token not in json.dumps(response)
+                return response, token
+
+            enabled, token = enable()
+            send_calls = []
+            actual_submit = wb._personal_weixin_submit
+
+            def lost_receipt(*args):
+                send_calls.append(1)
+                actual_submit(*args)
+                raise LocalSandboxError("CONTROLLED_RESULT_UNKNOWN", "已受理，结果待核对。")
+
+            monkeypatch.setattr(wb, "_personal_weixin_submit", lost_receipt)
+
+            def send(mid, text, sender="owner", bearer=None):
+                return post(url, prefix + "bridge/message",
+                            {"account_id": "wx", "sender_id": sender, "message_id": mid, "text": text},
+                            Authorization="Bearer " + (token if bearer is None else bearer))
+
+            assert send("bind", "绑定 " + enabled["pairing_code"])[0] == 200
+            confirmation = confirm_text(send("draft", "买入 海特高新 100股 限价10元")[1]["text"])
+            before = store.path.read_bytes()
+            assert send("wrong-owner", confirmation, sender="other")[0] == 403
+            assert before == store.path.read_bytes() and not send_calls
+            assert "待核对" in send("first", confirmation)[1]["text"]
+            after = store.path.read_bytes()
+            repeat = send("repeat", confirmation)[1]["text"]
+            assert "从模拟账本核对" in repeat and "未重发" in repeat and "SBX-O-" in repeat
+            assert token not in repeat and send_calls == [1] and after == store.path.read_bytes()
+            assert post(url, prefix + "disable", {}, **local_headers)[0] == 200
+            assert json.loads(Path(enabled["connection_file"]).read_text()) == {}
+            _, rotated = enable()
+            assert rotated != token and send("revoked", confirmation)[0] == 401
+            assert after == store.path.read_bytes()
         finally:
             wb.close()

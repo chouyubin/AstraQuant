@@ -20,10 +20,11 @@ from aq_next.weixin_durable_queue import (
 )
 from aq_next.weixin_watchdog import bridge_heartbeat, due_daily_canary, record_bridge_poll
 from aq_next.weixin_confirmation_gate import (
-    HARD_ACTIONS, begin_hard_confirmation, hard_ticket, new_code as _new_code,
+    HARD_ACTIONS, begin_hard_confirmation, bind_hard_ticket, hard_ticket,
+    hard_ticket_is_scoped, new_code as _new_code,
 )
 from aq_next.local_sandbox_paper import LocalSandboxError
-from aq_next.providers.secret_store import atomic_write
+from aq_next.providers.secret_store import atomic_write, write_private_weixin_rendezvous
 from aq_next.sandbox_dispatch_actions import order_status_text as _order_status_text
 
 QR_MANAGEMENT = {"qr-start", "qr-status", "qr-verify", "qr-cancel"}
@@ -77,16 +78,28 @@ def _bare_candidates(orders, now):
     return rows
 
 
+def _confirmation_scope(state):
+    binding = state.get("binding") or {}
+    scope = (state.get("sandbox_account"), binding.get("account_id"), binding.get("sender_id"),
+             state.get("binding_generation"))
+    return scope if all(isinstance(value, str) and value for value in scope) else ()
+
+
+def _seal_ticket(state, row, command=None):
+    return bind_hard_ticket(row, scope=_confirmation_scope(state), origin_command=command)
+
+
 def _proposal_notice(state, event):
     now = time.time()
     orders = state["orders"]
     proposal_id = event["proposal_id"]
     existing = next((code for code, row in orders.items() if row.get("proposal_id") == proposal_id
-                     and row.get("exact_code") and row["expires_at"] > now and "receipt" not in row), None)
+                     and row.get("exact_code") and row["expires_at"] > now and "receipt" not in row
+                     and hard_ticket_is_scoped(row, _confirmation_scope(state))), None)
     code = existing or _new_code(orders, hard=True)
     if not existing:
         _prune_order_cache(orders, now)
-        orders[code] = {"action": "proposal", "proposal_id": proposal_id, **hard_ticket(now)}
+        orders[code] = _seal_ticket(state, {"action": "proposal", "proposal_id": proposal_id, **hard_ticket(now)})
     return f"{event['text']}\n90 秒内回复：确认 {code} 或 忽略 {code}"
 
 
@@ -159,7 +172,8 @@ def _confirmation_projection(orders, now):
     return pending
 
 
-def _apply_confirmation_correction(orders, previous, result, now):
+def _apply_confirmation_correction(state, previous, result, now):
+    orders = state["orders"]
     updates = result.get("pending_confirmations")
     if not isinstance(updates, list):
         return ""
@@ -178,7 +192,11 @@ def _apply_confirmation_correction(orders, previous, result, now):
                  if key in terms and str(terms[key]) != str(item.get(key))}
         if edits:
             replacement = _new_code(orders, hard=True)
-            orders[replacement] = {**order, "payload": {**order["payload"], **edits}, **hard_ticket(now)}
+            if order.get("confirmation_claimed"):
+                continue
+            orders[replacement] = _seal_ticket(
+                state, {**order, "payload": {**order["payload"], **edits}, **hard_ticket(now)},
+            )
             order.update(invalidated=True, expires_at=now)
             payload = orders[replacement]["payload"]
             replacements.append(
@@ -263,7 +281,8 @@ class PersonalWeixin:
         self._write(self._state_path, {**state, "schema": "AQN-PERSONAL-WEIXIN/1"})
 
     def _publish(self, state, base_url):
-        if not re.fullmatch(r"http://127\.0\.0\.1:[1-9]\d{0,4}", base_url):
+        if (not re.fullmatch(r"http://127\.0\.0\.1:[1-9]\d{0,4}", base_url)
+                or int(base_url.rsplit(":", 1)[1]) > 65535):
             raise PersonalWeixinError("PERSONAL_WEIXIN_ADDRESS_INVALID", 503)
         if not self._protected:
             self._lease.assert_store_path(self._state_path)
@@ -272,7 +291,7 @@ class PersonalWeixin:
         token = secrets.token_urlsafe(32)
         state["token_digest"] = _digest(token)
         self._save(state)
-        self._write(self.connection_file, {"baseUrl": base_url, "token": token})
+        write_private_weixin_rendezvous(self.connection_file, base_url, token, profile_lease=self._lease)
         self._base_url = base_url
 
     def refresh(self, base_url, current_account=None):
@@ -376,6 +395,7 @@ class PersonalWeixin:
                 identity = runtime.fresh_identity(receipt)
                 if identity is not None:
                     state["binding"] = identity
+                    state["binding_generation"] = secrets.token_hex(16)
                     if state["notifications_enabled"]:
                         state["seen_events"] = [key for key, event in events().items() if isinstance(event, str)]
                     state.pop("pairing_digest", None)
@@ -536,7 +556,7 @@ class PersonalWeixin:
             if action == "disable" and state["enabled"]:
                 state = {"enabled": False}
                 self._save(state)
-                self._write(self.connection_file, {})
+                write_private_weixin_rendezvous(self.connection_file, None, None, profile_lease=self._lease)
                 self._base_url = None
             elif action == "status" and state["enabled"] and self._base_url != base_url:
                 self._publish(state, base_url)
@@ -661,12 +681,17 @@ class PersonalWeixin:
                     or not hmac.compare_digest(state["pairing_digest"], _digest(match[1].upper()))):
                 raise PersonalWeixinError("PERSONAL_WEIXIN_PAIRING_REJECTED", 403)
             state["binding"] = identity
+            state["binding_generation"] = secrets.token_hex(16)
             state.pop("pairing_digest")
             state.pop("pairing_expires_at")
             if state["notifications_enabled"]:
                 state["seen_events"] = [key for key, event in events().items() if isinstance(event, str)]
             result = "已绑定个人微信。可以直接发送「看看我的自选和持仓」。"
         else:
+            # Upgraded installations may keep the pairing, but old unscoped
+            # confirmation cards are never promoted to current authority.
+            if not state.get("binding_generation"):
+                state["binding_generation"] = secrets.token_hex(16)
             # Persist the claim before executing commands against a separate store.
             # In-flight claims remain fenced after a restart.
             now = time.time()
@@ -820,9 +845,15 @@ class PersonalWeixin:
             allowed = verbs.get(action, ("确认", "取消"))
             if verb not in allowed:
                 return f"此码用于{'或'.join(allowed)}。请核对原提示。", command, False
-            if action in HARD_ACTIONS and verb in {"确认", "批准", "撤单确认"}:
-                blocked = begin_hard_confirmation(order, code, now, lambda: self._save(state))
+            if action in HARD_ACTIONS:
+                scope = _confirmation_scope(state)
+                blocked = begin_hard_confirmation(
+                    order, code, now, lambda: self._save(state), scope=scope, request_id=command,
+                )
                 if blocked is not None:
+                    if (action == "order" and order.get("confirmation_claimed") and "receipt" not in order
+                            and hard_ticket_is_scoped(order, scope)):
+                        blocked = self._recover_order_receipt(state, order) or blocked
                     return blocked, None, False
             if action == "order" and verb == "取消":
                 order["invalidated"] = True
@@ -912,7 +943,7 @@ class PersonalWeixin:
         async_timeout = getattr(self, "_async_timeout", None)
         if async_timeout is not None and async_timeout > 0:
             done = threading.Event()
-            box = {}
+            box = {"scope": _confirmation_scope(state), "thread": state.get("thread")}
 
             def _run_chat():
                 try:
@@ -934,12 +965,34 @@ class PersonalWeixin:
         else:
             thread, result = chat(state.get("thread"), text, command, pending_confirmations=pending)
         state["thread"] = thread
-        correction = _apply_confirmation_correction(orders, pending, result, now)
+        correction = _apply_confirmation_correction(state, pending, result, now)
         hint = state.pop("_bare_choice_hint", None)
         reply = self._chat_reply(state, command, result) + correction
         if hint:
             reply += "\n当前有 %d 项待确认，回复「确认 序号」或「确认 码」：\n%s" % (len(hint), "\n".join(hint))
         return reply, command, False
+
+    def _recover_order_receipt(self, state, ticket):
+        from aq_next.home_conversation import internal_command_key
+        from aq_next.local_sandbox_paper import LocalSandboxStore
+
+        command = ticket.get("command")
+        if not isinstance(command, str):
+            return None
+        key = "SANDBOX-ORDER-" + internal_command_key(command)
+        ledger = LocalSandboxStore(self._lease.profile_root, state["sandbox_account"])
+        try:
+            with ledger._lock:
+                stored = ledger._load_unlocked()
+                if not stored:
+                    return None
+                index = stored["order_command_index"].get(key)
+                order = next((row for row in stored["orders"] if index and row["order_id"] == index["order_id"]), None)
+                if order is None:
+                    return None
+                return f"已从模拟账本核对：沙盒委托 {order['order_id']} · {_order_status_text(order, order['state'])}。未重发。"
+        except (OSError, ValueError, LocalSandboxError):
+            return None
 
     def _chat_reply(self, state, command, result):
         return _mobile_text(self._build_chat_reply(state, command, result))
@@ -1006,13 +1059,14 @@ class PersonalWeixin:
                 (k for k, v in orders.items()
                  if v.get("action") == "proposal" and v.get("exact_code")
                  and v.get("proposal_id") == sync_proposal["proposal_id"]
-                 and "receipt" not in v and v["expires_at"] > now),
+                 and "receipt" not in v and v["expires_at"] > now
+                 and hard_ticket_is_scoped(v, _confirmation_scope(state))),
                 None,
             )
             code = existing or _new_code(orders, hard=True)
             if existing is None:
-                orders[code] = {"action": "proposal", "proposal_id": sync_proposal["proposal_id"],
-                                **hard_ticket(now), "summary": summary[:200]}
+                orders[code] = _seal_ticket(state, {"action": "proposal", "proposal_id": sync_proposal["proposal_id"],
+                                **hard_ticket(now), "summary": summary[:200]}, command)
             if f"确认 {code}" not in summary:
                 summary += f"\n90 秒内回复：确认 {code} 或 忽略 {code}"
             return summary
@@ -1028,7 +1082,7 @@ class PersonalWeixin:
             _prune_order_cache(orders, time.time())
             code = _new_code(orders, hard=True)
             order_ids = [row["order_id"] for row in result["orders"]]
-            orders[code] = {"action": action, "order_ids": order_ids, **hard_ticket(time.time())}
+            orders[code] = _seal_ticket(state, {"action": action, "order_ids": order_ids, **hard_ticket(time.time())}, command)
             return summary + f"\n待撤委托：{'、'.join(order_ids)}。90 秒内回复：确认 {code}"
         if action in _WEIXIN_CONFIRMABLE:
             orders = state["orders"]
@@ -1045,7 +1099,7 @@ class PersonalWeixin:
                 ticket["payload"] = dict(result.get("payload") or {})
             elif action == "scheduled_task_confirm":
                 ticket["command"] = dict(result.get("command") or {})
-            orders[code] = ticket
+            orders[code] = _seal_ticket(state, ticket, command)
             return summary + f"\n90 秒内回复：确认 {code}"
         if action in {"cooldown_cancel"}:
             orders = state["orders"]
@@ -1075,7 +1129,7 @@ class PersonalWeixin:
             return summary + "\n当前待确认委托较多，未新增委托。请先处理现有确认码或等待其过期。"
         code = _new_code(orders, hard=True)
         name = result.get("symbol_name", "")
-        orders[code] = {"command": command, "payload": order, "name": name, **hard_ticket(now)}
+        orders[code] = _seal_ticket(state, {"command": command, "payload": order, "name": name, **hard_ticket(now)}, command)
         estimated_fee = ((result.get("preflight") or {}).get("fees") or {}).get("total")
         fee_note = f" · 预估费用 ¥{estimated_fee}" if estimated_fee is not None else ""
         rest = ""
@@ -1095,7 +1149,8 @@ class PersonalWeixin:
         with self._lease.operation(), self._lock:
             state = self._read()
             binding = state.get("binding")
-            if not binding:
+            if (not binding or _confirmation_scope(state) != box["scope"]
+                    or state.get("thread") != box["thread"] or command not in state["messages"]):
                 return
             if "error" in box:
                 exc = box["error"]

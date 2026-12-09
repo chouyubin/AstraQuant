@@ -252,6 +252,31 @@ def _atomic_write(
             os.unlink(temp)
 
 
+def write_private_weixin_rendezvous(path, base_url, token, *, profile_lease):
+    """Publish a transient loopback credential for the same-user connector.
+
+    The protected connector directory is prepared before publication. This is
+    not a DPAPI credential store, and no DPAPI failure falls back to this file.
+    """
+    import json
+    import re
+
+    target = bind_profile_store_target(profile_lease, Path(path))
+    if target != profile_lease.profile_root / "personal-weixin" / "connection.json":
+        raise SecretStorageError("WEIXIN_RENDEZVOUS_PATH_INVALID")
+    if base_url is None and token is None:
+        payload = {}
+    elif (isinstance(base_url, str) and re.fullmatch(r"http://127\.0\.0\.1:[1-9]\d{0,4}", base_url)
+          and int(base_url.rsplit(":", 1)[1]) <= 65535
+          and isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
+        if os.name != "nt" and target.parent.stat().st_mode & 0o077:
+            raise SecretStorageError("WEIXIN_RENDEZVOUS_PERMISSIONS_INVALID")
+        payload = {"baseUrl": base_url, "token": token}
+    else:
+        raise SecretStorageError("WEIXIN_RENDEZVOUS_REQUEST_INVALID")
+    atomic_write(target, json.dumps(payload, ensure_ascii=True).encode(), profile_lease=profile_lease)
+
+
 class ProtectedSecretStore:
     def __init__(
         self,

@@ -53,10 +53,12 @@ def test_intent_and_bridge_balance_read_order_confirmation(monkeypatch, tmp_path
         denied = send("impossible", "买入 海特高新 100000股 限价10元")
         assert "回复：确认 " not in denied and not store.status()["orders"]
         expired = confirm_text(send("will-expire", "买入 海特高新 100股 限价10元"))
-        state = wb.personal_weixin._read()
-        state["orders"][expired.split()[-1]]["expires_at"] = 0
-        wb.personal_weixin._save(state)
-        assert "过期" in send("expired-test", expired)
+        from types import SimpleNamespace
+        from aq_next import personal_weixin
+        expires_at = wb.personal_weixin._read()["orders"][expired.split()[-1]]["expires_at"]
+        with monkeypatch.context() as elapsed:
+            elapsed.setattr(personal_weixin, "time", SimpleNamespace(time=lambda: expires_at + 1))
+            assert "过期" in send("expired-test", expired)
         card = send("draft", "买入 海特高新 100股 限价10元")
         confirmation = confirm_text(card)
         assert not store.status()["orders"]
@@ -89,3 +91,24 @@ def test_read_only_evidence_cannot_change_sandbox_control_or_money(tmp_path):
     ]
     assert all(row["ok"] is False for row in checks)
     assert before == store.path.read_bytes() and team.status() == team_before
+
+
+def test_hard_confirmation_binds_account_pairing_and_immutable_command_scope():
+    from aq_next.weixin_confirmation_gate import bind_hard_ticket
+
+    scope = ("simulation", "weixin-account", "bound-owner", "pairing-generation")
+    changed = [("other-account", *scope[1:]), (*scope[:2], "different-sender", scope[-1]),
+               (*scope[:3], "new-pairing")]
+    body = bind_hard_ticket({**hard_ticket(10), "command": "reviewed-command", "payload": {"quantity": 100}},
+                            scope=scope)
+    writes = []
+    for other in changed:
+        assert "未执行" in begin_hard_confirmation(dict(body), "0123", 30, lambda: writes.append("write"), scope=other)
+    different = {**body, "payload": {"quantity": 200}}
+    assert "未执行" in begin_hard_confirmation(different, "0123", 30, lambda: writes.append("write"), scope=scope)
+    assert writes == []
+    assert begin_hard_confirmation(body, "0123", 30, lambda: writes.append("claim"), scope=scope,
+                                   request_id="confirmed-message") is None
+    assert body["confirmation_request_id"] == "confirmed-message"
+    assert "结果待核对" in begin_hard_confirmation(body, "0123", 200, lambda: writes.append("replay"), scope=scope)
+    assert writes == ["claim"]
