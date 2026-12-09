@@ -379,7 +379,14 @@ def test_scheduled_model_preference_survives_chat_switch_and_grant_reordering(tm
         team.sandbox_cloud_permissions(settings, {**options[a["model"]], "enabled": True})
         team.update_config({"default_research_model": a})
         team.sandbox_cloud_permissions(settings, {**options[b["model"]], "enabled": True})
-        wb = SimpleNamespace(root=tmp_path, _profile_lease=lease, _scheduled_market_terminal=object())
+        wb = SimpleNamespace(root=tmp_path, _profile_lease=lease, _scheduled_market_terminal=object(),
+                             _model_settings_store=settings, validation_session=None)
+
+        def config(payload):
+            result = Workbench._execute_local_sandbox(wb, "local_sandbox_team_config", payload,
+                                                       sandbox_store=store)
+            assert result["status"] == "SAVED"
+            return result["multi_agent"]
         dispatches = []
 
         def model(goal, *, payload, runtime, read_only, **_):
@@ -402,7 +409,7 @@ def test_scheduled_model_preference_survives_chat_switch_and_grant_reordering(tm
         invalid = team.bind_research_context(settings, explicit={**options[b["model"]], "connection_id": "stale"},
                                              weixin=True)
         assert invalid["model"] == a["model"] and invalid["model_route_issue"] == "SANDBOX_RESEARCH_MODEL_UNAVAILABLE"
-        team.update_config({"default_chat_model": b})
+        config({"default_chat_model": b})
         assert team.bind_cloud_context(settings, {})["model"] == b["model"]
         assert team.status()["default_research_model"] == a
         first = run()
@@ -412,7 +419,12 @@ def test_scheduled_model_preference_survives_chat_switch_and_grant_reordering(tm
         team.sandbox_cloud_permissions(settings, {**options[a["model"]], "enabled": False})
         rejected = run()
         assert rejected["error_code"] == "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED" and not dispatches
-        team.update_config({"research_backup_model": b})
+        assert config({"research_backup_model": b})["default_chat_model"] == b
+        reopened = SandboxMultiAgentStore(tmp_path, store.account_id).status()
+        assert reopened["default_chat_model"] == b and reopened["default_research_model"] == a
+        assert reopened["research_backup_model"] == b
+        grants = Workbench._execute_local_sandbox(wb, "local_sandbox_cloud_grant", {}, sandbox_store=store)
+        assert grants["grants"] == [{**options[b["model"]], "weixin": True}]
         recovered = run()
         assert dispatches == [b["model"]]
         assert recovered["model_route"] == {**options[b["model"]], "rationale": "EXPLICIT_RESEARCH_BACKUP"}

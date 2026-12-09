@@ -621,6 +621,7 @@ let homeModelCapabilitiesSignal = null;
 let homeModelCapabilitiesStale = false;
 let homePersonalModel = '';
 let sandboxModelSave = null;
+let sandboxResearchSettings = null;
 let sandboxModelWrite = Promise.resolve();
 // These topics need the account controller's advisory path. The server still owns order parsing.
 const HOME_ACCOUNT_SETTINGS_HINT = new RegExp([
@@ -2657,6 +2658,10 @@ if (typeof document !== 'undefined' && document.addEventListener) {
   wirePaperHomeChartReadouts(document);
   document.addEventListener('toggle', event => {
     const details = event.target;
+    if (details.matches?.('[data-home-research-model-settings]')) {
+      if (details.open) void loadSandboxResearchModels(details.closest('[data-home-conversation]')?.parentElement);
+      return;
+    }
     if (!details.matches?.('[data-chat-settings]')) return;
     if (!details.open) {
       const menu = details.querySelector('[data-effort-menu]');
@@ -2778,6 +2783,10 @@ if (typeof document !== 'undefined' && document.addEventListener) {
       const root = target.closest('[data-home-conversation]')?.parentElement;
       if (homeRecipient === 'personal' && !homePersonalOptions) void loadHomePersonalModels(root);
       else renderHomeActionState(root);
+      return;
+    }
+    if (target?.matches?.('[data-home-research-model]')) {
+      void saveSandboxResearchModel(target.name, target.value, target.closest('[data-home-conversation]')?.parentElement);
       return;
     }
     if (target?.matches?.('[data-home-personal-model]')) {
@@ -5722,6 +5731,103 @@ function renderHomeSendBarModelPicker(state, disabled = false) {
   return `<label class="field home-model-picker" data-home-model-picker><span class="home-model-picker-prefix">模型</span><select class="select home-model-picker-select" id="home-personal-model" data-home-personal-model aria-label="对话模型" title="${esc(title)}"${locked ? ' disabled' : ''}><option value=""${picked ? '' : ' selected'}>${esc(defaultLabel)}</option>${homePersonalLoading && !options.length ? '<option value="" disabled>正在读取已保存模型…</option>' : ''}${groupOptions}</select></label>${saveNotice ? `<small role="status" data-sandbox-model-save-notice>${esc(saveNotice)}</small>` : ''}`;
 }
 
+const RESEARCH_MODEL_FIELDS = {
+  default_research_model: ['研究首选模型', '使用已保存服务的默认模型'],
+  research_backup_model: ['研究备选模型（可选）', '不设置备选'],
+};
+
+function sandboxResearchAccount(state = getState()) {
+  return isPaperHome() && state?.local_sandbox?.enabled === true ? state.local_sandbox.account_id : null;
+}
+
+function researchModelAllowed(model, grants) {
+  return !model.remote || grants.some(grant => grant.weixin === true
+    && ['service_id', 'model', 'connection_id'].every(key => model[key] && grant[key] === model[key]));
+}
+
+async function readSandboxResearchGrants() {
+  const { grants } = await post('/api/local-sandbox/cloud-grant', {});
+  if (!Array.isArray(grants)) throw new Error('SANDBOX_RESEARCH_GRANTS_UNAVAILABLE');
+  return grants;
+}
+
+async function loadSandboxResearchModels(root, retry = false) {
+  const account = sandboxResearchAccount();
+  if (!account || (sandboxResearchSettings?.account === account && (!retry || sandboxResearchSettings.busy))) return;
+  const settings = sandboxResearchSettings = { account, grants: null, busy: true, notice: '' };
+  if (!homePersonalOptions) void loadHomePersonalModels(root);
+  try {
+    settings.grants = await readSandboxResearchGrants();
+  } catch {
+    settings.notice = '未能读取研究模型授权，请重试。';
+  } finally {
+    settings.busy = false;
+    if (sandboxResearchSettings === settings && sandboxResearchAccount() === account) renderHomeActionState(root);
+  }
+}
+
+async function saveSandboxResearchModel(field, value, root) {
+  const settings = sandboxResearchSettings;
+  if (!settings?.grants || settings.busy || settings.account !== sandboxResearchAccount()
+      || !Object.hasOwn(RESEARCH_MODEL_FIELDS, field)) return;
+  const model = value && homePersonalOptions?.models?.find(row => homePersonalOptionId(row) === value);
+  if (value && (!model || !researchModelAllowed(model, settings.grants))) {
+    settings.notice = '该模型没有有效的研究授权，未保存。';
+    renderHomeActionState(root);
+    return;
+  }
+  const team = getState()?.local_sandbox?.multi_agent;
+  if ((team?.[field]?.model ? homePersonalOptionId(team[field]) : '') === value) return;
+  settings.busy = true;
+  settings.notice = '正在保存研究模型…';
+  renderHomeActionState(root);
+  try {
+    if (model?.remote) {
+      settings.grants = await readSandboxResearchGrants();
+      if (!researchModelAllowed(model, settings.grants)) {
+        settings.notice = '研究授权已变更，未保存。';
+        return;
+      }
+    }
+    if (sandboxResearchSettings !== settings || sandboxResearchAccount() !== settings.account) return;
+    const result = await saveLocalSandboxTeamConfig({ [field]: model ? { service_id: model.service_id, model: model.model } : null });
+    if (result?.status !== 'SAVED') throw new Error('SANDBOX_RESEARCH_MODEL_SAVE_UNCONFIRMED');
+    settings.notice = '已保存研究模型，对话模型不变。';
+    await refresh({ afterMutation: true, background: true });
+  } catch {
+    settings.notice = '未确认研究模型已保存，请刷新后核对。';
+  } finally {
+    settings.busy = false;
+    if (sandboxResearchSettings === settings && sandboxResearchAccount() === settings.account) renderHomeActionState(root);
+  }
+}
+
+function renderSandboxResearchModelSettings(state) {
+  const settings = sandboxResearchSettings?.account === sandboxResearchAccount(state) ? sandboxResearchSettings : null;
+  const models = (homePersonalOptions?.models || []).filter(row => settings?.grants && researchModelAllowed(row, settings.grants));
+  const team = state.local_sandbox.multi_agent || {};
+  const fields = Object.entries(RESEARCH_MODEL_FIELDS).map(([field, [label, empty]]) => {
+    const saved = team[field];
+    const key = saved?.model ? homePersonalOptionId(saved) : '';
+    const resolved = models.some(row => homePersonalOptionId(row) === key);
+    const options = models.map(row => {
+      const id = homePersonalOptionId(row);
+      return `<option value="${esc(id)}"${id === key ? ' selected' : ''}>${esc(homePersonalModelLabel(row, models))}</option>`;
+    }).join('');
+    return `<label class="field"><span>${label}</span><select class="select" id="home-${field}" name="${field}" data-home-research-model${!settings?.grants || settings.busy || !homePersonalOptions ? ' disabled' : ''}>
+      <option value=""${key ? '' : ' selected'}>${empty}</option>
+      ${key && !resolved ? `<option value="${esc(key)}" selected disabled>${esc(saved.model)}（${settings?.grants && homePersonalOptions ? '连接不可用或未授权' : '授权待核对'}）</option>` : ''}
+      ${options}</select></label>`;
+  }).join('');
+  return `<details class="conversation-settings" data-home-research-model-settings${paperHomeDetailOpen('[data-home-research-model-settings]')}>
+    <summary class="btn">研究模型</summary>
+    <section class="conversation-settings-panel" aria-label="研究模型设置">${fields}
+      <p class="field-hint">用于沙盒定时研究，不影响对话。云端仅列出已授权读取沙盒脱敏上下文的模型。</p>
+      ${settings?.notice ? `<small role="status">${esc(settings.notice)}</small>` : ''}
+      ${settings && !settings.busy && (!settings.grants || (!homePersonalOptions && !homePersonalLoading)) ? '<button type="button" class="btn btn-sm" data-home-act="reload-research-models">重试读取</button>' : ''}
+    </section></details>`;
+}
+
 function pickSavedHomeDefault(state, models = homePersonalOptions?.models || []) {
   const saved = state?.first_model_setup?.defaults?.personal_chat;
   const match = (model, serviceId = 'default') => models.find(row =>
@@ -6147,6 +6253,7 @@ export function renderHomeConversationPanel(state) {
             <div class="toolbar-inline home-send-bar">
               ${renderHomePersonalModelOptions(sandboxLocked, { sandboxOn: true, selected: selectedModel })}
               ${renderHomeSendBarModelPicker(state, sandboxLocked)}
+              ${renderSandboxResearchModelSettings(state)}
 
               <button type="button" class="btn btn-primary" data-home-act="send-message"${sandboxLocked ? ' disabled' : ''}>${esc(sendBtnText)}</button>
               ${activeSandboxStream ? '<button type="button" class="btn" data-home-act="stop-sandbox-stream">停止生成</button>' : ''}
@@ -9120,6 +9227,7 @@ export const homeConversationActions = {
     renderHomeActionState(root);
   },
   'load-personal-models': (root) => loadHomePersonalModels(root),
+  'reload-research-models': (root) => loadSandboxResearchModels(root, true),
   'probe-chat-model': (root) => probeHomeChatModel(root),
   'focus-chat-model': (root) => {
     if (!homePersonalOptions && !homePersonalLoading && !homePersonalBusy) {
@@ -12284,6 +12392,7 @@ function resetHomeAccountRuntime() {
   homeContextTokens = null;
   cloudChatPermission = '';
   resetSandboxModelSave();
+  sandboxResearchSettings = null;
   firstModelSetupState = defaultFirstModelSetupState();
   pendingFirstModelChatDefault = null;
   homeAccountResearchSequence += 1;

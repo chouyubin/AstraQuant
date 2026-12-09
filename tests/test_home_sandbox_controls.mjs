@@ -96,6 +96,81 @@ test('sandbox model save coalesces changes, waits for the previous write, and pr
   }
 });
 
+test('research selectors persist separately, restore exact routes and reject missing or revoked grants', async () => {
+  const cfg = '/api/workbench/local_sandbox_team_config';
+  const grantsPath = '/api/local-sandbox/cloud-grant';
+  const chat = { service_id: 'default', model: 'chat' };
+  const primary = { service_id: 'research-a', model: 'same-research' };
+  const backup = { service_id: 'research-b', model: 'same-research' };
+  const denied = { service_id: 'ungranted', model: 'not-authorized' };
+  const rows = [chat, primary, backup, denied].map(route => ({
+    ...route, remote: route !== chat, connection_id: 'connection-' + route.service_id,
+  }));
+  let grants = rows.slice(1, 3).map(row => ({ ...row, weixin: true }));
+  const state = sandboxUiState({ multi_agent: { default_chat_model: chat } });
+  const change = (field, model) => {
+    for (const handler of homeChangeListeners) handler({ target: {
+      name: field, value: model ? JSON.stringify([model.service_id, model.model]) : '',
+      matches: selector => selector === (field === 'chat' ? '[data-home-personal-model]' : '[data-home-research-model]'),
+      closest: () => null,
+    } });
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const researchMarkup = () => renderHomeConversationPanel(getState()).split('data-home-research-model-settings')[1].split('</details>')[0];
+  __resetHomeRuntimeForTest();
+  try {
+    await withSandboxApi(state, (path, body) => {
+      if (path === grantsPath) return { grants };
+      if (path === cfg) {
+        Object.assign(state.local_sandbox.multi_agent, body);
+        return { status: 'SAVED', multi_agent: state.local_sandbox.multi_agent };
+      }
+      return { models: rows };
+    }, async writes => {
+      await homeConversationActions['load-personal-models'](null);
+      await homeConversationActions['reload-research-models'](null);
+      assert.match(researchMarkup(), /研究首选模型/);
+      assert.match(researchMarkup(), /研究备选模型（可选）/);
+      assert.doesNotMatch(researchMarkup(), /not-authorized/);
+      const configs = () => writes.filter(row => row.path === cfg).map(row => row.body);
+      change('research_backup_model', denied);
+      assert.deepEqual(configs(), []);
+      change('default_research_model', primary);
+      await settle();
+      assert.deepEqual(state.local_sandbox.multi_agent.default_chat_model, chat);
+      change('research_backup_model', backup);
+      await settle();
+      assert.deepEqual(configs(), [{ default_research_model: primary }, { research_backup_model: backup }]);
+      assert.deepEqual(state.local_sandbox.multi_agent.default_chat_model, chat);
+      change('chat', backup);
+      await new Promise(resolve => setTimeout(resolve, 230));
+      assert.deepEqual(configs(), [{ default_research_model: primary }, { research_backup_model: backup }, { default_chat_model: backup }]);
+      assert.deepEqual(state.local_sandbox.multi_agent.default_research_model, primary);
+
+      __resetHomeRuntimeForTest();
+      await homeConversationActions['load-personal-models'](null);
+      await homeConversationActions['reload-research-models'](null);
+      const html = researchMarkup();
+      assert.match(html, /name="default_research_model"[^>]*>[\s\S]*?<option value="\[&quot;research-a&quot;,&quot;same-research&quot;\]" selected>/);
+      assert.match(html, /name="research_backup_model"[^>]*>[\s\S]*?<option value="\[&quot;research-b&quot;,&quot;same-research&quot;\]" selected>/);
+      assert.equal(getCurrentSandboxChatModel().serviceId, backup.service_id);
+
+      grants = [grants[1]];
+      change('research_backup_model', primary);
+      await settle();
+      assert.equal(configs().length, 3);
+      assert.match(researchMarkup(), /研究授权已变更，未保存/);
+      assert.deepEqual(state.local_sandbox.multi_agent.research_backup_model, backup);
+      change('research_backup_model', null);
+      await settle();
+      assert.deepEqual(configs().at(-1), { research_backup_model: null });
+      assert.deepEqual(state.local_sandbox.multi_agent.default_chat_model, backup);
+    });
+  } finally {
+    __resetHomeRuntimeForTest();
+  }
+});
+
 test('sandbox Home unlocks 1m minute chart and renders Ping An priority daily + minute realtime strip', async () => {
   const state = sandboxUiState({
     multi_agent: { watchlist_items: [{ symbol: '600519.SH', name: '贵州茅台', auto_trade_enabled: false }] },
