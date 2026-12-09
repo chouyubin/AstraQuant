@@ -63,17 +63,54 @@ class _Scope:
     health: dict[str, _Health] = field(default_factory=dict)
 
 
+class MarketUpstreamBudget:
+    """One in-flight read and one rate-limit cooldown per admitted upstream."""
+
+    def __init__(self, clock=monotonic):
+        self.clock = clock
+        self._lock = RLock()
+        self._busy = set()
+        self._until = {}
+
+    def admit(self, upstream):
+        with self._lock:
+            now = self.clock()
+            if now < self._until.get(upstream, 0):
+                return "FREE_DATA_RATE_LIMITED", self._until[upstream]
+            if upstream in self._busy:
+                return "MARKET_SOURCE_UPSTREAM_BUSY", now
+            self._until.pop(upstream, None)
+            self._busy.add(upstream)
+            return None, now
+
+    def finish(self, upstream, *, rate_limited=False):
+        with self._lock:
+            self._busy.discard(upstream)
+            if rate_limited:
+                self._until[upstream] = self.clock() + 120
+            return self._until.get(upstream, 0)
+
+
+PUBLIC_MARKET_UPSTREAM_BUDGET = MarketUpstreamBudget()
+
+
 class MarketSourceSelector:
     """Route reads only; owners pass candidates after applying their own gates."""
 
-    def __init__(self, clock=monotonic):
+    def __init__(self, clock=monotonic, *, upstream_budget=None):
         self._clock = clock
+        self._budget = (upstream_budget if upstream_budget is not None else
+                        PUBLIC_MARKET_UPSTREAM_BUDGET if clock is monotonic else MarketUpstreamBudget(clock))
         self._lock = RLock()
         self._stripes = tuple(RLock() for _ in range(16))
         self._scopes = OrderedDict()
-        self._rate_limited_until = {}
 
-    def read(self, purpose, scope, candidates, *, errors, data_at):
+    def read(self, purpose, scope, candidates, *, errors, data_at, use_scope="DISPLAY_ONLY"):
+        # This is the screen/terminal routing layer, not a permission issuer.
+        # Callers requiring retained or executable data must use its owner.
+        if use_scope != "DISPLAY_ONLY" or purpose in {"EXECUTION", "MATCHING", "PERSISTENCE", "RETENTION"}:
+            code = "MARKET_SOURCE_USE_SCOPE_DENIED"
+            raise MarketSourceUnavailable(code, source_selection(purpose, "UNAVAILABLE", reason=code))
         key = (purpose, scope)
         with self._stripes[hash(key) % len(self._stripes)]:
             with self._lock:
@@ -98,27 +135,31 @@ class MarketSourceSelector:
             nonlocal code
             upstream = candidate.upstream
             attempted.add(upstream)
-            with self._lock:
-                rate_limit = self._rate_limited_until.get(upstream, 0)
-            if self._clock() < rate_limit:
-                code = "FREE_DATA_RATE_LIMITED"
-                state.health[upstream] = _Health(code, rate_limit)
+            blocked, retry_at = self._budget.admit(upstream)
+            if blocked:
+                code = blocked
+                if blocked == "FREE_DATA_RATE_LIMITED":
+                    state.health[upstream] = _Health(code, retry_at)
                 return None
+            limited = False
             try:
                 return candidate.read()
             except errors as exc:
-                code = exc.code
-                if not can_switch_source(code):
+                code = getattr(exc, "code", type(exc).__name__)
+                limited = getattr(exc, "status", None) == 429 or code == 429 or (
+                    isinstance(code, str) and ("RATE_LIMIT" in code or code == "429"))
+                if limited:
+                    if not isinstance(code, str) or "RATE_LIMIT" not in code:
+                        code = "FREE_DATA_RATE_LIMITED"
+                elif not can_switch_source(code):
                     raise MarketSourceUnavailable(code, source_selection(
                         purpose, "UNAVAILABLE", reason=code,
                     )) from exc
-                limited = "RATE_LIMIT" in code
-                retry_at = self._clock() + (120 if limited else 30)
-                if limited:
-                    with self._lock:
-                        self._rate_limited_until[upstream] = retry_at
-                state.health[upstream] = _Health(code, retry_at)
+                local_retry = self._clock() + (120 if limited else 30)
+                state.health[upstream] = _Health(code, local_retry)
                 return None
+            finally:
+                self._budget.finish(upstream, rate_limited=limited)
 
         sequence = ([ordered[active]] if active in ordered else []) + [
             candidate for upstream, candidate in ordered.items() if upstream != active
@@ -164,7 +205,7 @@ class MarketSourceSelector:
             return result, source_selection(
                 purpose, disposition, source=candidate.source, upstream=candidate.upstream,
                 data_at=data_at(result), reason=reason,
-            )
+            ) | {"use_scope": "DISPLAY_ONLY"}
 
         # If the last active source failed, let a cooled source be considered
         # on a later request even when no fallback could serve this attempt.

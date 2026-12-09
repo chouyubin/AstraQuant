@@ -48,6 +48,8 @@ from aq_next.data.equity_disclosures import (
     _utf8_size_bounded,
 )
 
+from aq_next.data.market_source_selection import MarketUpstreamBudget, PUBLIC_MARKET_UPSTREAM_BUDGET
+
 
 _OPAQUE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$")
 _CONTENT_REF_RE = re.compile(r"^snapshot-content:sha256:([0-9a-f]{64})$")
@@ -203,6 +205,7 @@ class CNInfoPublicObservationAcquirer:
         _admission_scope: Callable[[], Any] | None = None,
         _wait_current: Callable[[], Any] | None = None,
         _deadline_monotonic: float | None = None,
+        _upstream_budget: MarketUpstreamBudget | None = None,
     ):
         if type(source_archive) is not SnapshotDisclosureEvidenceArchive:
             _fail("DISCLOSURE_ARCHIVE_INVALID", "cninfo_public.archive", "exact SnapshotStore-backed archive required")
@@ -223,6 +226,9 @@ class CNInfoPublicObservationAcquirer:
         self._admission_scope = _admission_scope or nullcontext
         self._wait_current = _wait_current
         self._deadline_monotonic = _deadline_monotonic
+        self._budget = (_upstream_budget if _upstream_budget is not None else
+                        MarketUpstreamBudget(self._monotonic) if _opener is not None or _monotonic is not None
+                        else PUBLIC_MARKET_UPSTREAM_BUDGET)
 
     def query_notices(self, request: DisclosureCoverageRequest) -> dict[str, Any]:
         """Acquire once and return public metadata, never qualified NEWS input.
@@ -247,6 +253,8 @@ class CNInfoPublicObservationAcquirer:
     @staticmethod
     def _read_notice_payload(receipt_ref: str, payload: dict, read_artifact: Callable) -> dict[str, Any]:
         """Shared original-row projection for live reads and verified cold copies."""
+        from aq_next.data.paper_phase_evidence import SourceObservationVersion
+
         query = payload["query_identity"]
         request = DisclosureCoverageRequest(
             instrument_id=query["instrument_id"], issuer_ref=query["issuer_ref"],
@@ -303,6 +311,16 @@ class CNInfoPublicObservationAcquirer:
                     page_number=capture["page_number"], row_index=index,
                     response_ref=capture["response_ref"], response_sha256=capture["response_sha256"],
                 )
+                recorded = _aware_instant(payload["observed_at"], "cninfo_public.observed_at")
+                published = record["published_at"]
+                record.update(SourceObservationVersion(
+                    published_at=_aware_instant(published, "cninfo_public.published_at") if published else None,
+                    observed_at=recorded, ingested_at=recorded,
+                    revision=f"observed:{capture['response_sha256']}:{index}",
+                    source="CNINFO", use_scope="DISPLAY_ONLY",
+                ).as_dict())
+                record["ingestion_time_basis"] = "ARCHIVE_RECEIPT_RECORDED_AT"
+                record["revision_basis"] = "OBSERVED_BYTES_NOT_PUBLISHER_REVISION"
                 records.append(record)
         incomplete = (
             payload["attempt_status"] != "RESPONSE_RECEIVED"
@@ -452,7 +470,18 @@ class CNInfoPublicObservationAcquirer:
         if callable(setter):
             setter(timeout_seconds)
 
-    def _send(
+    def _send(self, capture, **kwargs):
+        blocked, _ = self._budget.admit("CNINFO")
+        if blocked:
+            return _CNInfoHttpObservation(None, None, None, blocked, capture["url"])
+        result = None
+        try:
+            result = self._send_bounded(capture, **kwargs)
+            return result
+        finally:
+            self._budget.finish("CNINFO", rate_limited=result is not None and result.status == 429)
+
+    def _send_bounded(
         self,
         capture: dict[str, Any],
         *,
@@ -800,7 +829,9 @@ class CNInfoPublicObservationAcquirer:
                             anomalies.append("MISSING_PAGE")
                     else:
                         attempt_status = "NETWORK_FAILURE"
-                        anomalies.extend(["NETWORK_FAILURE", "MISSING_PAGE"])
+                        anomalies.extend([response.failure if response.failure in {
+                            "FREE_DATA_RATE_LIMITED", "MARKET_SOURCE_UPSTREAM_BUSY",
+                        } else "NETWORK_FAILURE", "MISSING_PAGE"])
                     pagination_observation = "INCOMPLETE"
                     break
                 if response.status != 200 or response.response_bytes is None:
@@ -1175,7 +1206,9 @@ class CNInfoPublicNoticeService:
         if type(instrument_id) is not str or re.fullmatch(r"CN\.(SH|SZ|BJ)\.[0-9]{6}", instrument_id) is None:
             _fail("CNINFO_SCOPE_UNSUPPORTED", "public_read.instrument", "canonical security required")
         cutoff = _aware_instant(knowledge_cutoff, "public_read.cutoff")
-        selected = None
+        from aq_next.data.paper_phase_evidence import SourceObservationVersion, select_source_version_before
+
+        versions = []
         scanned = 0
         after_cutoff = 0
         scan_limit = False
@@ -1219,13 +1252,14 @@ class CNInfoPublicNoticeService:
                         if value["query_identity"]["instrument_id"] != instrument_id:
                             continue
                         observed = _aware_instant(value["observed_at"], "public_read.observed_at")
-                        if observed > cutoff:
+                        version = SourceObservationVersion(None, observed, observed, reference, "CNINFO", "DISPLAY_ONLY")
+                        if not version.known_at(cutoff):
                             after_cutoff += 1
-                            continue
-                        if selected is None or (observed, reference) > selected:
-                            selected = (observed, reference)
+                        else:
+                            versions.append(version)
             # Re-open raw page bytes only for the selected bounded observation.
-            observation = None if selected is None else self.read_notices({"receipt_ref": selected[1]})
+            selected = select_source_version_before(versions, cutoff)
+            observation = None if selected is None else self.read_notices({"receipt_ref": selected.revision})
         return {
             "observation": observation, "scanned_receipts": scanned,
             "scan_limit_reached": scan_limit, "excluded_after_cutoff": after_cutoff,

@@ -263,3 +263,41 @@ def test_exact_owner_grant_issues_revalidates_and_revoke_cannot_revive_same_fact
     with pytest.raises(PaperMarketDataError, match="PAPER_CONFIG6_PIT_SOURCE_RIGHTS_NOT_CURRENT"):
         owner.revalidate_qualification_source_rights(capability, **inputs)
     assert capability.qualification == "CONTROLLED"
+
+
+def test_public_notice_revisions_use_the_exact_as_of_receipt_and_never_authorize_matching(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from aq_next.data import cninfo_disclosure_adapter as module
+    from aq_next.data.snapshots import SnapshotStore
+    from aq_next.persistence.profile_lease import ProfileLease
+    from test_cninfo_disclosure_adapter import _notice_query_row
+    from test_disclosure_source_archive import _FakeCNInfoPublicSource, _public_page, _public_request
+
+    original_time = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
+    fake_time = original_time
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake_time.astimezone(tz)
+
+    monkeypatch.setattr(module, "datetime", Fixed)
+    with ProfileLease.acquire(tmp_path) as lease:
+        store = SnapshotStore(tmp_path / "imports", profile_lease=lease)
+        service = module.CNInfoPublicNoticeService(profile_lease=lease, snapshot_store=store)
+        first = _FakeCNInfoPublicSource({1: _public_page(1, [_notice_query_row(announcementTitle="原始版本")])})
+        result = module.CNInfoPublicObservationAcquirer(service._archive, _opener=first).query_notices(_public_request())
+        fake_time = original_time + timedelta(hours=2)
+        next_source = _FakeCNInfoPublicSource({1: _public_page(1, [_notice_query_row(announcementTitle="后来更正")])})
+        corrected = module.CNInfoPublicObservationAcquirer(service._archive, _opener=next_source).query_notices(_public_request())
+        older = service.read_observations_before("CN.SH.600519", (original_time + timedelta(minutes=1)).isoformat())
+        newer = service.read_observations_before("CN.SH.600519", fake_time.isoformat())
+        old_row, = older["observation"]["records"]
+        new_row, = newer["observation"]["records"]
+        assert older["excluded_after_cutoff"] == 1
+        assert older["observation"]["receipt_ref"] == result["receipt_ref"]
+        assert newer["observation"]["receipt_ref"] == corrected["receipt_ref"]
+        assert (old_row["title"], new_row["title"]) == ("原始版本", "后来更正")
+        assert old_row["revision"] != new_row["revision"] and old_row["source"] == "CNINFO"
+        assert old_row["published_at"] and old_row["observed_at"] == old_row["ingested_at"] == original_time.isoformat()
+        assert old_row["use_scope"] == "DISPLAY_ONLY" and newer["observation"]["execution_authorized"] is False

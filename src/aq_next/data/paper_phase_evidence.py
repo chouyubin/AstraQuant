@@ -3290,6 +3290,42 @@ class CanonicalPhaseManifestBlock:
 
 
 @dataclass(frozen=True)
+class SourceObservationVersion:
+    """Point-in-time audit view, never a source-usage capability."""
+
+    published_at: datetime | None
+    observed_at: datetime
+    ingested_at: datetime
+    revision: str
+    source: str
+    use_scope: str
+
+    def __post_init__(self):
+        instants = (self.observed_at, self.ingested_at)
+        if self.published_at is not None:
+            instants = (self.published_at, *instants)
+        if (not all(isinstance(value, datetime) and value.utcoffset() is not None for value in instants)
+                or self.observed_at > self.ingested_at
+                or not self.revision or not self.source or self.use_scope != "DISPLAY_ONLY"):
+            _fail("SOURCE_OBSERVATION_PROJECTION_INVALID", "source_observation")
+
+    def known_at(self, cutoff):
+        return (self.observed_at <= cutoff and self.ingested_at <= cutoff
+                and (self.published_at is None or self.published_at <= cutoff))
+
+    def as_dict(self):
+        return {"published_at": self.published_at.isoformat() if self.published_at is not None else None,
+                "observed_at": self.observed_at.isoformat(), "ingested_at": self.ingested_at.isoformat(),
+                "revision": self.revision, "source": self.source, "use_scope": self.use_scope}
+
+
+def select_source_version_before(versions, cutoff):
+    """Select one version of the same source/object by locally known time."""
+    return max((v for v in versions if v.known_at(cutoff)),
+               key=lambda v: (v.observed_at, v.ingested_at, v.revision), default=None)
+
+
+@dataclass(frozen=True)
 class CanonicalPhaseEvidence:
     canonical_json: str
     evidence_digest: str
