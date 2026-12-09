@@ -992,6 +992,7 @@ def manage_scheduled_tasks(team_store, payload: Mapping[str, Any], *, run_agent=
                            sandbox_store=None, quote_fetcher=None,
                            origin_channel: str = "desktop",
                            weixin_delivery_thread: str | None = None,
+                           notify_weixin=True,
                            now: datetime | None = None) -> dict[str, Any]:
     action = payload.get("action", "list")
     moment = _local_time(now)
@@ -1002,7 +1003,7 @@ def manage_scheduled_tasks(team_store, payload: Mapping[str, Any], *, run_agent=
             raise LocalSandboxError("SANDBOX_TASK_RUNNER_UNAVAILABLE", "当前无法运行研判任务，请稍后再试。")
         if action == "run_now" and origin_channel == "weixin" and weixin_delivery_thread:
             queued = _claim_run(team_store, task_id, moment, action, origin_channel=origin_channel,
-                                weixin_delivery_thread=weixin_delivery_thread)
+                                weixin_delivery_thread=weixin_delivery_thread, notify_weixin=notify_weixin)
             if queued is not None:
                 task, run = queued
                 team_store.update_shared_context({
@@ -1011,8 +1012,10 @@ def manage_scheduled_tasks(team_store, payload: Mapping[str, Any], *, run_agent=
                 from aq_next.weixin_delivery import safe_weixin_run_text
 
                 name = safe_weixin_run_text(run["task_name"], "只读研究")
+                from aq_next.weixin_durable_queue import research_ack
+
                 return {**result, "task": task, "run": run,
-                        "summary": f"已受理定时任务 · {name}\n任务号 #{run['run_id']}，完成后推送结果。"}
+                        "summary": f"{research_ack(run)}\n定时任务 · {name}"}
         task, run = _run_task(
             team_store, task_id, run_agent, moment, mode=action,
             origin_channel=origin_channel,
@@ -1152,7 +1155,7 @@ def _run_record(task, moment, slot, status, *, origin_channel="background", orig
 
 
 def _claim_run(team_store, task_id, moment, mode, *, origin_channel="background",
-               weixin_delivery_thread=None):
+               weixin_delivery_thread=None, notify_weixin=True):
     with team_store._lock:
         state = team_store._load_unlocked()
         task = _find_task(state["scheduled_tasks"], task_id, required=mode != "scheduled")
@@ -1184,7 +1187,7 @@ def _claim_run(team_store, task_id, moment, mode, *, origin_channel="background"
         run = _run_record(task, moment, slot, phase, origin_channel=origin_channel, origin_mode=mode)
         if weixin_delivery_thread:
             run.update(weixin_delivery_thread=weixin_delivery_thread, task_revision=task["updated_at"],
-                       notify_weixin=True)
+                       notify_weixin=notify_weixin)
         for prior in state["scheduled_task_runs"]:
             if prior["task_id"] == task_id and prior["status"] == "RUNNING":
                 prior.update(status="INTERRUPTED", error_code="SANDBOX_TASK_INTERRUPTED",
@@ -1226,7 +1229,7 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
     started = clock.monotonic()
     # A claimed slot executes one turn. Within that turn, the model dispatcher
     # owns fallback; replay here would resend any completed reads and model calls.
-    answer = _attempt(run_agent, task)
+    answer = _attempt(run_agent, {**task, "run_id": run["run_id"]})
     code = _safe_text(str(answer.get("error_code") or answer.get("code") or ""), 96)
     if stop and stop():
         return None
@@ -1306,7 +1309,7 @@ def _run_task(team_store, task_id, run_agent, moment, *, mode="scheduled", stop=
         stage = diagnostic.get("stage")
         reason = diagnostic.get("error_code")
         http_status = diagnostic.get("http_status")
-        if stage in ("FINAL_SYNTHESIS", "TOOL_EXCHANGE") and reason in {e.value for e in ModelErrorCode}:
+        if stage in ("FINAL_SYNTHESIS", "TOOL_EXCHANGE", "PREPARE") and reason in {e.value for e in ModelErrorCode}:
             run["model_diagnostic"] = {
                 "stage": stage,
                 "error_code": reason,
@@ -1508,7 +1511,7 @@ def _claim_queued_weixin_run(team_store, moment):
             if run["status"] == "QUEUED" and pinned_task:
                 run.update(status="RUNNING", started_at=moment.isoformat(), executed_at=moment.isoformat())
                 task.update(last_status="RUNNING", last_run_at=run["executed_at"])
-                claim = ({**task, "read_only": True}, dict(run))
+                claim = ({**task, "read_only": True, "weixin_delivery_thread": run["weixin_delivery_thread"]}, dict(run))
             else:
                 run.update(status="INTERRUPTED", error_code="SANDBOX_TASK_INTERRUPTED",
                            summary="任务中断或设置已变化，未重新运行。可在核对后再次发起。")

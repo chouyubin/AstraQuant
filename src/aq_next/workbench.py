@@ -1106,11 +1106,12 @@ class Workbench:
         if not (kind := ad_hoc_research_kind(text)):
             return None
         if not existing_only and (not store.status()["active"] or
-                self.personal_weixin.notification_thread(store.account_id) != thread):
-            return "请先启用本地模拟沙盒和微信通知，这条只读任务尚未受理。"
+                self.personal_weixin.conversation_thread(store.account_id) != thread):
+            return "请先启用本地模拟沙盒并绑定微信，这条只读任务尚未受理。"
         team = SandboxMultiAgentStore(self.root, store.account_id)
         ack = enqueue_research(team, thread=thread, request_id=request_id, goal=text, kind=kind,
-                               now=datetime.now(timezone.utc), existing_only=existing_only)
+                               now=datetime.now(timezone.utc), existing_only=existing_only,
+                               notify_weixin=not existing_only and self.personal_weixin.notifications_ready(store.account_id))
         if ack and not existing_only:
             self._sync_local_sandbox_autopilot(store, team)
         return ack
@@ -1119,7 +1120,17 @@ class Workbench:
         from aq_next.research.weixin_report_archive import read_report
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
 
-        return read_report(SandboxMultiAgentStore(self.root, store.account_id), run_id, thread)
+        from aq_next.weixin_delivery import format_scheduled_receipt
+
+        team = SandboxMultiAgentStore(self.root, store.account_id)
+        report = read_report(team, run_id, thread)
+        if report:
+            return report
+        owned_runs = [run for run in team.status()["scheduled_task_runs"]
+                      if thread and run.get("weixin_delivery_thread") == thread]
+        if any(run["run_id"] == run_id and run.get("status") != "COMPLETED" for run in owned_runs):
+            return format_scheduled_receipt(("trace", run_id), owned_runs)
+        return None
 
     def _personal_weixin_events(self, store, *, fills=None):
         from aq_next.ashare_symbol_resolver import AshareSymbolResolver
@@ -1165,7 +1176,7 @@ class Workbench:
             if target_thread:
                 if run.get("status") not in {"COMPLETED", "FAILED", "INTERRUPTED"}:
                     continue
-                if target_thread != self.personal_weixin.notification_thread(store.account_id):
+                if not run["notify_weixin"] or target_thread != self.personal_weixin.notification_thread(store.account_id):
                     continue
                 name = safe_weixin_run_text(run["task_name"], "只读研究")
                 summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
@@ -1587,15 +1598,15 @@ class Workbench:
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
         from aq_next.sandbox_scheduled_tasks import tier_of_task
 
-        if task.get("ad_hoc_kind"):
-            if task["weixin_delivery_thread"] != self.personal_weixin.notification_thread(store.account_id):
-                return {"status": "FAILED", "error_code": "WEIXIN_BINDING_CHANGED",
-                        "reply": "微信绑定已变更，只读任务未继续。"}
-            if task["ad_hoc_kind"] == "close_review":
-                from aq_next.sandbox_dispatch_actions import post_close_brief
+        if ((thread := task.get("weixin_delivery_thread"))
+                and thread != self.personal_weixin.conversation_thread(store.account_id)):
+            return {"status": "FAILED", "error_code": "WEIXIN_BINDING_CHANGED",
+                    "reply": "微信绑定已变更，只读任务未继续。"}
+        if task.get("ad_hoc_kind") == "close_review":
+            from aq_next.sandbox_dispatch_actions import post_close_brief
 
-                result = post_close_brief(store, team_store)
-                return {"status": "SUCCESS", "reply": result["summary"]}
+            result = post_close_brief(store, team_store)
+            return {"status": "SUCCESS", "reply": result["summary"]}
         from aq_next.local_sandbox_paper import LocalSandboxError
 
         try:
@@ -1612,7 +1623,7 @@ class Workbench:
             task_mode="scheduled",
             runtime={
                 "profile_root": self.root, "profile_lease": self._profile_lease,
-                "settings_store": settings, "thread_context": route,
+                "settings_store": settings, "thread_context": route, "run_id": task.get("run_id"),
                 "code_first_screening": tier_of_task(task) == "research_only",
                 "resolver": AshareSymbolResolver(self.root, allow_network=True),
                 "market_terminal": terminal,
@@ -1630,7 +1641,7 @@ class Workbench:
         delivery_thread = None
         if (origin_channel == "weixin" and verified_weixin_thread and body.get("action") == "run_now"
                 and store.status()["active"]
-                and self.personal_weixin.notification_thread(store.account_id) == verified_weixin_thread):
+                and self.personal_weixin.conversation_thread(store.account_id) == verified_weixin_thread):
             delivery_thread = verified_weixin_thread
         result = manage_scheduled_tasks(
             team_store, body,
@@ -1639,6 +1650,7 @@ class Workbench:
             quote_fetcher=partial(read_profile_execution_quote, self.root),
             origin_channel=origin_channel,
             weixin_delivery_thread=delivery_thread,
+            notify_weixin=bool(delivery_thread and self.personal_weixin.notifications_ready(store.account_id)),
         )
         if result["action"] in {"create", "update", "pause", "resume", "delete", "run_now", "catch_up", "dismiss_missed"}:
             self._sync_local_sandbox_autopilot(store, team_store)

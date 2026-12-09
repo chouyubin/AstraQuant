@@ -543,9 +543,12 @@ class PersonalWeixin:
             return self._status(state, sandbox_account)
 
     def conversation_thread(self, sandbox_account):
-        with self._lease.operation(), self._lock:
+        # Read the atomically published binding without waiting for a chat turn.
+        with self._lease.operation():
             state = self._read()
-            return state.get("thread") if state.get("binding") and state.get("sandbox_account") == sandbox_account else None
+            if state.get("enabled") and state.get("binding") and state.get("sandbox_account") == sandbox_account:
+                return state.get("thread")
+            return None
 
     def notifications_ready(self, sandbox_account):
         # Atomic snapshot; desktop chat can already hold its conversation lock here.

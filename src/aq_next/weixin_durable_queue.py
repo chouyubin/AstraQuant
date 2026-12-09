@@ -56,7 +56,12 @@ def prune_transport_state(state, now):
     return True
 
 
-def enqueue_research(team, *, thread, request_id, goal, kind, now, existing_only=False):
+def research_ack(run):
+    suffix = "完成后推送微信。" if run["notify_weixin"] else f"可发送「详情 #{run['run_id']}」查询，不会推送。"
+    return f"已受理只读研究 #{run['run_id']}，{suffix}"
+
+
+def enqueue_research(team, *, thread, request_id, goal, kind, now, existing_only=False, notify_weixin=True):
     """Commit the work + stable ACK identity together in the existing scheduler store."""
     from aq_next.sandbox_scheduled_tasks import _run_record, _save, retain_task_runs
     from aq_next.home_conversation import contains_sensitive_home_text
@@ -69,16 +74,16 @@ def enqueue_research(team, *, thread, request_id, goal, kind, now, existing_only
         prior = next((row for row in reversed(runs) if row.get("weixin_request_id") == request_id
                       and row.get("weixin_delivery_thread") == thread), None)
         if prior is not None:
-            return f"已受理只读研究 #{prior['run_id']}，完成后推送微信。"
+            return research_ack(prior)
         if existing_only:
             return None
         if sum(bool(row.get("weixin_delivery_thread")) and row["status"] in {"QUEUED", "RUNNING"} for row in runs) >= 10:
             return "微信后台已有 10 项待处理，请稍后重新发送。"
         task = {"task_id": "WEIXIN-ONCE-" + request_id[3:19].upper(), "name": "微信只读研究",
-                "notify_weixin": True, "notify_desktop": False}
+                "notify_weixin": notify_weixin, "notify_desktop": False}
         run = _run_record(task, now, now, "QUEUED", origin_channel="weixin", origin_mode="ad_hoc")
         run.update(weixin_request_id=request_id, weixin_delivery_thread=thread, ad_hoc_goal=goal, ad_hoc_kind=kind,
                    tier_outcome={"tier": "research_only", "read_only": True})
         state["scheduled_task_runs"] = retain_task_runs(runs + [run])
         _save(team, state)
-        return f"已受理只读研究 #{run['run_id']}，完成后推送微信。"
+        return research_ack(run)

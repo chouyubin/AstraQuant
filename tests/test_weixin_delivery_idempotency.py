@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import time
 from threading import Event
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from datetime import datetime, timedelta
@@ -51,8 +52,8 @@ def test_weixin_trace_reads_persisted_diagnostics_without_dispatch(tmp_path):
     assert other["summary"] == "当前账户没有对应的定时任务回执。"
 
 
-@pytest.mark.parametrize("succeeded", [True, False])
-def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypatch, succeeded):
+@pytest.mark.parametrize(("succeeded", "notify"), [(True, True), (False, True), (True, False)])
+def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypatch, succeeded, notify):
     from test_personal_weixin import http_sandbox, post
 
     started, release = Event(), Event()
@@ -81,7 +82,7 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
                                            "run_time": "09:50"})["task"]
             # Pause the calendar task; manual run must still be serviced by the worker.
             manage_scheduled_tasks(team, {"action": "pause", "task_id": task["task_id"]})
-            status, enabled = post(url, prefix + "enable", {"notifications_enabled": True}, **{"X-AQN-CSRF": csrf})
+            status, enabled = post(url, prefix + "enable", {"notifications_enabled": notify}, **{"X-AQN-CSRF": csrf})
             assert status == 200, enabled
             token = json.loads(Path(enabled["connection_file"]).read_text())["token"]
             bearer = {"Authorization": "Bearer " + token}
@@ -102,7 +103,32 @@ def test_weixin_manual_research_returns_ack_then_one_terminal(tmp_path, monkeypa
             assert send("trigger", "立即运行定时任务") == ack
             assert started.wait(4)
             assert bridge("poll")["deliveries"] == []
+            if not notify:
+                assert "不会推送" in ack
+                assert "运行中" in send("running", f"详情 #{run_id}")
+
+                def read_positions(i):
+                    before = time.monotonic()
+                    reply = send(f"positions-{i}", "查询持仓")
+                    assert "持仓" in reply, reply
+                    return time.monotonic() - before
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    latencies = sorted(pool.map(read_positions, range(20)))
+                assert latencies[18] <= 2, latencies
+                assert len(attempts) == 1 and not release.is_set()
             release.set()
+            if not notify:
+                until = time.monotonic() + 5
+                while team.status()["scheduled_task_runs"][-1]["status"] != "COMPLETED" and time.monotonic() < until:
+                    time.sleep(.03)
+                assert not bridge("poll")["deliveries"]
+                assert "隔离研究报告" in send("completed", f"详情 #{run_id}")
+                assert wb.personal_weixin._read()["notifications_enabled"] is False
+                [only] = team.status()["scheduled_task_runs"]
+                assert only["run_id"] == run_id and only["status"] == "COMPLETED"
+                assert not store.status()["orders"]
+                return
             until = time.monotonic() + 5
             while not (deliveries := bridge("poll")["deliveries"]) and time.monotonic() < until:
                 time.sleep(.03)
@@ -178,3 +204,63 @@ def test_unverified_channel_label_cannot_enable_background_weixin_push(tmp_path)
         origin_channel="weixin",
     )
     assert out["summary"] == "同步结果" and not out["run"].get("weixin_delivery_thread")
+
+
+def test_weixin_outer_task_id_locates_real_prepare_receipt(tmp_path, monkeypatch):
+    from aq_next import sandbox_agent_runtime, sandbox_multi_agent
+    from aq_next.providers import configured_model
+    from aq_next.providers.openai_compatible import LLMProviderConfig
+    from test_personal_weixin import http_sandbox, post
+
+    secret = "synthetic-prepare-marker-not-for-receipt"
+    invocations = []
+
+    def fail_constructor(_config, key):
+        invocations.append(key)
+        raise configured_model.ConfiguredModelError("MODEL_ENDPOINT_INVALID", secret)
+
+    monkeypatch.setattr(configured_model, "ConfiguredModelCapability", fail_constructor)
+    monkeypatch.setattr(SandboxMultiAgentStore, "bind_research_context",
+                        lambda *_a, **_kw: {"model_route": {"model": "fixture"}})
+    monkeypatch.setattr(sandbox_multi_agent, "_resolve_model_route", lambda *_a, **_kw: (
+        LLMProviderConfig(timeout=30, provider_type="openai-compatible", protocol="openai-chat-completions"),
+        secret, {"model": "fixture", "service_id": "default", "remote": False},
+    ))
+    monkeypatch.setattr(sandbox_agent_runtime, "_business_callbacks", lambda *_a, **_kw: {})
+    monkeypatch.setattr(sandbox_agent_runtime, "_local_tools", lambda *_a, **_kw: {})
+
+    with http_sandbox(tmp_path) as (wb, url, csrf):
+        try:
+            wb.execute("local_sandbox_enable", {"initial_cash": "100000"})
+            store = wb._local_sandbox_store()
+            team = SandboxMultiAgentStore(tmp_path, store.account_id)
+            prefix = "/api/personal-weixin/"
+            code, enabled = post(url, prefix + "enable", {"notifications_enabled": False}, **{"X-AQN-CSRF": csrf})
+            assert code == 200, enabled
+            token = json.loads(Path(enabled["connection_file"]).read_text())["token"]
+
+            def send(mid, text):
+                status, response = post(url, prefix + "bridge/message", {
+                    "account_id": "isolated", "sender_id": "owner", "message_id": mid, "text": text,
+                }, Authorization="Bearer " + token)
+                assert status == 200, response
+                return response["text"]
+
+            send("bind", "绑定 " + enabled["pairing_code"])
+            run_id = re.search(r"#([A-F0-9]{16})", send("research", "帮我找3支适合短线买入的股票"))[1]
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                [row] = team.status()["scheduled_task_runs"]
+                if row["status"] == "FAILED":
+                    break
+                time.sleep(.02)
+            assert row["status"] == "FAILED"
+            [attempt] = row["model_attempts"]
+            assert attempt["run_id"] == run_id == row["run_id"]
+            assert attempt["stage"] == "PREPARE" and attempt["safe_code"] == "REQUEST_INVALID"
+            trace = send("trace", f"/trace #{run_id}")
+            assert f"#{run_id}" in trace and attempt["attempt_id"] in trace
+            assert secret not in json.dumps([row, trace], ensure_ascii=False)
+            assert invocations == [secret] and not store.status()["orders"]
+        finally:
+            wb.close()
