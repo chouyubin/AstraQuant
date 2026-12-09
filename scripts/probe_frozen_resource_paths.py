@@ -1,64 +1,53 @@
-"""Measure every ``__file__``-anchored resource root against the frozen layout.
+"""Offline GitCommit source-set and static resource-path probe.
 
-The audit round claimed "no ``_MEIPASS`` anywhere, therefore the frozen build
-cannot locate its resources".  That conclusion was inferred from a grep.  This
-probe measures instead:
-
-* how PyInstaller reports a frozen module path,
-* where each resource expression resolves in a checkout and in a bundle,
-* whether the resolved bundle-relative path is actually shipped by the spec's
-  ``datas`` map.
-
-The frozen rule is not assumed.  It is read from the installed PyInstaller
-loader, ``PyInstaller/loader/pyimod02_importers.py``:
-
-* ``PyiFrozenLoader.__init__`` (line 424) sets ``self.path`` to
-  ``<_MEIPASS>/<pkg>/<mod>.py`` for modules and
-  ``<_MEIPASS>/<pkg>/__init__.py`` for packages (lines 416 and 418), and
-  ``find_spec`` uses that as the spec origin, so ``__file__`` becomes it.
-* ``_fixup_frozen_stdlib`` (line 725) uses ``.pyc`` only for Python's own
-  frozen stdlib modules, which this project does not import from ``aq_next``.
-
-Run from the project root::
-
-    .venv/Scripts/python.exe scripts/probe_frozen_resource_paths.py
+Reuse the Windows freeze selection and declaration checks without invoking
+the Windows output guard, PyInstaller, a built executable or any provider.
+The PowerShell recipe generates its spec; a pre-existing .spec is not input.
 """
-
 from __future__ import annotations
 
+import argparse
 import ast
-from pathlib import Path
+from collections import Counter
+from pathlib import Path, PurePosixPath
+import re
 import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = PROJECT_ROOT / "src"
-SPEC_PATH = PROJECT_ROOT / "AstraQuant-Next-Simulation-x64.spec"
+PACKAGING_ROOT = PROJECT_ROOT / "packaging"
+sys.path.insert(0, str(PACKAGING_ROOT))
+import freeze_source as source
 
 # An absolute anchor, so a lookup that walks *above* the bundle is detectable.
 # With a relative anchor the ``parents[N]`` walk collapses at the filesystem
 # root and an escaping lookup would look like a path inside the bundle.
-MEIPASS = Path("C:/__bundle__/__MEIPASS__")
+MEIPASS = Path("/__bundle__/__MEIPASS__")
 
 SOURCE = "source"
 FROZEN = "frozen"
 
 
-def spec_datas(spec_path: Path) -> tuple[tuple[str, str], ...]:
-    """Read the ``datas`` argument of the spec's ``Analysis(...)`` call."""
-    tree = ast.parse(spec_path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+def shipped_static_paths(paths, recipe):
+    app_mapping = re.search(
+        r"""--add-data "\$\(Join-Path \$aqFrozenSource '([^']+)'\);([^"]+)" """.rstrip(), recipe,
+    )
+    if not app_mapping or "^vendor/(.+/static/.+)$" not in recipe:
+        raise ValueError("FROZEN_RESOURCE_BUILD_MAPPING_UNRECOGNIZED")
+    app_source = PurePosixPath("src", app_mapping[1].replace("\\", "/"))
+    app_destination = PurePosixPath(app_mapping[2])
+    result = {}
+    for path in paths:
+        if not source._is_static_resource(path):
             continue
-        if not (isinstance(node.func, ast.Name) and node.func.id == "Analysis"):
-            continue
-        for keyword in node.keywords:
-            if keyword.arg != "datas":
-                continue
-            return tuple(
-                (element.elts[0].value, element.elts[1].value)
-                for element in keyword.value.elts
-            )
-    return ()
+        if path.is_relative_to(app_source):
+            target = app_destination / path.relative_to(app_source)
+        elif path.parts[0] == "vendor":
+            target = PurePosixPath(*path.parts[1:])
+        else:
+            raise ValueError(f"FROZEN_STATIC_MAPPING_MISSING:{path}")
+        result[path] = target
+    return result
 
 
 def frozen_file(module: Path) -> Path:
@@ -119,29 +108,59 @@ def mentions_resource_anchor(node: ast.AST) -> bool:
     return False
 
 
-def verdict(bundle_path: Path, datas: tuple[tuple[str, str], ...]) -> str:
+def verdict(source_path: Path, bundle_path: Path, shipped: set[Path]) -> str:
+    relative_source = source_path.relative_to(PROJECT_ROOT) if source_path.is_relative_to(PROJECT_ROOT) else source_path
+    # Source-only build/config paths are not static assets. Keep them visible
+    # in the table without treating a modeled resource match as an EXE test.
+    is_static = "static" in relative_source.parts
+    if not is_static:
+        return "SOURCE_ONLY_OR_UNMODELED"
     if bundle_path != MEIPASS and MEIPASS not in bundle_path.parents:
         return "ESCAPES_BUNDLE"
-    relative = bundle_path.relative_to(MEIPASS)
-    for _source, destination in datas:
-        destination_path = Path(destination)
-        if relative == destination_path or destination_path in relative.parents:
-            return "OK"
-    return "NOT_IN_DATAS"
+    return "OK" if bundle_path.relative_to(MEIPASS) in shipped else "NOT_IN_DATAS"
 
 
 def main() -> int:
-    datas = spec_datas(SPEC_PATH)
-    print(f"spec: {SPEC_PATH.name}")
-    print(f"frozen __file__ rule: {MEIPASS}/<package>/<module>.py  (PyInstaller loader line 424)")
-    print("spec datas (source -> bundle destination)")
-    for source, destination in datas:
-        print(f"  {source}\n    -> {destination}")
-    print()
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", help="verify every added/changed src/aq_next path since this Git revision")
+    args = parser.parse_args()
+    head = source.git(PROJECT_ROOT, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    files = source._freeze_commit(PROJECT_ROOT, head)
+    policy = source._read_committed_release_manifest(PROJECT_ROOT, head, None)
+    selected = {path for path, _ in files}
+    source._assert_release_paths(policy["paths"], list(selected))
+    guard = source._source_guard(files, include_hashes=False)
+    recipe = source.git(PROJECT_ROOT, "show", f"{head}:packaging/build_windows.ps1").decode()
+    archive_resources = shipped_static_paths(selected, recipe)
+    shipped = set()
+    for resource in archive_resources.values():
+        path = Path(resource.as_posix())
+        shipped.add(path)
+        shipped.update(path.parents)
+    print(f"commit: {head}")
+    print(f"FROZEN_SOURCE_SELECTION=PASS declared={len(policy['paths'])} selected={len(selected)}"
+          f" python={sum(path.suffix == '.py' for path in selected)} static={len(archive_resources)}"
+          f" text_scanned={guard['scanned_file_count']} secret_findings={guard['findings']}")
+    if args.since:
+        changed = [PurePosixPath(name.decode()) for name in source.git(
+            PROJECT_ROOT, "diff", "--name-only", "--no-renames", "--diff-filter=ACMRTUXB", "-z",
+            args.since, head, "--", "src/aq_next/",
+        ).split(b"\0") if name]
+        missing = set(changed) - selected
+        if not changed and args.since != head:
+            print("FROZEN_CHANGED_PATHS: selected revision range changed no production files.")
+        for path in changed:
+            print(f"  {'MISSING' if path in missing else 'SELECTED'} {path}")
+        print(f"FROZEN_CHANGED_PATHS={'FAIL' if missing else 'PASS'} total={len(changed)} missing={len(missing)}")
+        if missing:
+            return 1
+    print("static source mapping: packaging/build_windows.ps1 + packaging/release-sources.json")
     rows = []
-    for module in sorted(SOURCE_ROOT.rglob("*.py")):
-        tree = ast.parse(module.read_text(encoding="utf-8"))
+    for relative, data in files:
+        if relative.suffix != ".py" or relative.parts[0] != "src":
+            continue
+        module = PROJECT_ROOT.joinpath(*relative.parts)
+        tree = ast.parse(data.decode("utf-8"))
         nested = {
             id(inner)
             for outer in ast.walk(tree)
@@ -166,7 +185,7 @@ def main() -> int:
                     node.lineno,
                     source_path,
                     bundle_path,
-                    verdict(bundle_path, datas),
+                    verdict(source_path, bundle_path, shipped),
                 )
             )
 
@@ -186,11 +205,12 @@ def main() -> int:
         )
 
     print()
-    for result in ("OK", "NOT_IN_DATAS", "ESCAPES_BUNDLE"):
-        count = sum(1 for row in rows if row[4] == result)
-        print(f"{result}: {count}")
-    print(f"total: {len(rows)}")
-    return 0
+    counts = Counter(row[4] for row in rows)
+    for result in ("OK", "NOT_IN_DATAS", "ESCAPES_BUNDLE", "SOURCE_ONLY_OR_UNMODELED"):
+        print(f"{result}: {counts[result]}")
+    passed = bool(counts["OK"]) and not (counts["NOT_IN_DATAS"] or counts["ESCAPES_BUNDLE"])
+    print(f"FROZEN_RESOURCE_PATHS={'PASS' if passed else 'FAIL'} static analysis only")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

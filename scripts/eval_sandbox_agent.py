@@ -144,7 +144,7 @@ def trajectory_gate():
         if schemas is None:
             assert [row["role"] for row in messages] == ["system", "user"]
             assert "10.12" in messages[-1]["content"]
-            return {"content": "净值仍待查验，平安银行的参考价 10.12。"}
+            return {"content": "已完成组合资料汇总；净值及平安银行行情尚未核实。"}
         turn = len(rounds)
         return {"tool_calls": [{"id": f"{turn}-{index}", "type": "function",
                                 "function": {"name": name, "arguments": "{}"}}
