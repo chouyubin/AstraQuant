@@ -556,3 +556,40 @@ def test_known_status_can_reduce_without_listing_age_but_new_buy_cannot():
     assert validate_submission(sell_ctx, "SELL", "REDUCE").side == "SELL"
     raises_code("RISK_STATUS_BUY_FORBIDDEN", validate_submission,
                 sell_ctx, "BUY", "INCREASE")
+
+
+@pytest.mark.parametrize("reason", [SpecialRegimeReason.IPO_FIRST_DAY, SpecialRegimeReason.IPO_FIRST_FIVE])
+def test_beijing_ipo_is_exempt_only_on_first_session(reason):
+    first = context("920001.BJ", age=1, listing_date=DAY, min_age=1)
+    assert daily_price_band(first, None, regime(first, PriceRegime.NO_DAILY_LIMIT, reason)).minimum is None
+    second = context("920001.BJ", age=2, listing_date=PREV_DAY, min_age=1)
+    prior = price(second, PriceKind.PREVIOUS_CLOSE, "10.00")
+    raises_code("PRICE_REGIME_REASON_MISMATCH", daily_price_band, second, prior,
+                regime(second, PriceRegime.NO_DAILY_LIMIT, reason))
+    band = daily_price_band(second, prior, regime(second))
+    assert (band.minimum, band.maximum) == (Decimal("7.00"), Decimal("13.00"))
+
+
+@pytest.mark.parametrize("symbol", ["600000.SH", "000001.SZ", "688001.SH", "300001.SZ"])
+def test_shanghai_and_shenzhen_ipo_exempt_fifth_but_not_sixth_session(symbol):
+    for age in (5, 6):
+        ctx = context(symbol, age=age, min_age=1)
+        exception = regime(ctx, PriceRegime.NO_DAILY_LIMIT, SpecialRegimeReason.IPO_FIRST_FIVE)
+        if age == 5:
+            assert daily_price_band(ctx, None, exception).maximum is None
+        else:
+            raises_code("PRICE_REGIME_REASON_MISMATCH", daily_price_band, ctx, None, exception)
+    first = context(symbol, age=1, listing_date=DAY, min_age=1)
+    raises_code("PRICE_REGIME_REASON_MISMATCH", daily_price_band, first, None,
+                regime(first, PriceRegime.NO_DAILY_LIMIT, SpecialRegimeReason.IPO_FIRST_DAY))
+
+
+def test_research_clock_only_phase_reuses_auction_boundaries():
+    from aq_next.execution.ashare_market_rules import regular_auction_phase_at
+
+    phases = [("09:20", MarketPhase.OPEN_AUCTION), ("09:30", MarketPhase.CONTINUOUS),
+              ("11:30", MarketPhase.CLOSED), ("13:00", MarketPhase.CONTINUOUS),
+              ("14:57", MarketPhase.CLOSE_AUCTION), ("15:00", MarketPhase.CLOSED)]
+    for moment, expected in phases:
+        assert regular_auction_phase_at(at(DAY, moment)) is expected
+        assert phase_for(context(low=moment)) is expected

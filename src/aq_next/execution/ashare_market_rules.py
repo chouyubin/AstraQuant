@@ -83,6 +83,7 @@ class PriceRegime(str, Enum):
 
 class SpecialRegimeReason(str, Enum):
     IPO_FIRST_FIVE = "IPO_FIRST_FIVE"
+    IPO_FIRST_DAY = "IPO_FIRST_DAY"
     RELISTING_FIRST_DAY = "RELISTING_FIRST_DAY"
     DELISTING_CONSOLIDATION_FIRST_DAY = "DELISTING_CONSOLIDATION_FIRST_DAY"
     OTHER_EXCHANGE_EXCEPTION = "OTHER_EXCHANGE_EXCEPTION"
@@ -230,6 +231,14 @@ class _Window:
     name: MarketPhase
     start: time
     end: time
+
+
+_REGULAR_AUCTION_WINDOWS = (
+    _Window(MarketPhase.OPEN_AUCTION, time(9, 15), time(9, 25)),
+    _Window(MarketPhase.CONTINUOUS, time(9, 30), time(11, 30)),
+    _Window(MarketPhase.CONTINUOUS, time(13, 0), time(14, 57)),
+    _Window(MarketPhase.CLOSE_AUCTION, time(14, 57), time(15, 0)),
+)
 
 
 @dataclass(frozen=True)
@@ -472,12 +481,16 @@ def _windows(context: MarketContext, kind: OrderKind) -> tuple[_Window, ...]:
         else:
             morning = (_Window(MarketPhase.FIXED_PRICE_ACCEPTANCE, time(9, 15), time(11, 30)),)
         return morning + (_Window(MarketPhase.FIXED_PRICE_ACCEPTANCE, time(13, 0), time(15, 30)),)
-    return (
-        _Window(MarketPhase.OPEN_AUCTION, time(9, 15), time(9, 25)),
-        _Window(MarketPhase.CONTINUOUS, time(9, 30), time(11, 30)),
-        _Window(MarketPhase.CONTINUOUS, time(13, 0), time(14, 57)),
-        _Window(MarketPhase.CLOSE_AUCTION, time(14, 57), time(15, 0)),
-    )
+    return _REGULAR_AUCTION_WINDOWS
+
+
+def regular_auction_phase_at(moment: datetime) -> MarketPhase:
+    """Classify the Shanghai clock time for research, not a trading-calendar grant."""
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("A timezone-aware market time is required")
+    local_time = moment.astimezone(CN_TZ).time()
+    return next((window.name for window in _REGULAR_AUCTION_WINDOWS
+                 if window.start <= local_time < window.end), MarketPhase.CLOSED)
 
 
 def _window_status(context: MarketContext, windows: tuple[_Window, ...]) -> tuple[MarketPhase, datetime, datetime]:
@@ -783,8 +796,22 @@ def _regime(context: MarketContext, evidence: PriceRegimeEvidence) -> tuple[str,
     if regime == PriceRegime.NO_DAILY_LIMIT.value:
         if reason is None:
             _fail("PRICE_REGIME_REASON_UNSUPPORTED")
-        if reason == SpecialRegimeReason.IPO_FIRST_FIVE.value:
-            if _listing_age(context) > 5:
+        if reason in {SpecialRegimeReason.IPO_FIRST_FIVE.value, SpecialRegimeReason.IPO_FIRST_DAY.value}:
+            # Resolve the certified board by target date; never infer it from a bare prefix.
+            # BSE 3.3.12: only the first public-offering session (both rule versions).
+            # SSE/SZSE: five sessions within the certified registration-era rules.
+            dated_rule = quantity_rule_for(context.instrument_id, target.isoformat(), allow_history=True)
+            if dated_rule.board == "BSE":
+                # Accept the legacy input tag on day 1 only; normalize the internal reason.
+                reason = SpecialRegimeReason.IPO_FIRST_DAY.value
+                allowed_sessions = 1
+            elif reason == SpecialRegimeReason.IPO_FIRST_FIVE.value and dated_rule.board in {
+                "SH_MAIN", "STAR", "SZ_MAIN", "CHINEXT",
+            }:
+                allowed_sessions = 5
+            else:
+                _fail("PRICE_REGIME_REASON_MISMATCH")
+            if _listing_age(context) > allowed_sessions:
                 _fail("PRICE_REGIME_REASON_MISMATCH")
         elif reason not in {
             SpecialRegimeReason.RELISTING_FIRST_DAY.value,
