@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 import uuid
 
+from aq_next.weixin_watchdog import PreopenCanary
+
 
 RECORD_SCHEMA = "AQN-PAPER-BACKGROUND-HOST/1"
 IDENTITY_PATH = "/api/desktop/background-host/identity"
@@ -718,6 +720,8 @@ class BackgroundHostPreferences:
         self._notification_dispatch_state = "STARTING"
         self._notification_dispatch_error: str | None = None
         self._review_thread: threading.Thread | None = None
+        self._preopen_thread: threading.Thread | None = None
+        self._preopen_canary = PreopenCanary()
         self._local_research_preparation = "LOCAL_RESEARCH_PREPARATION_PENDING"
         self._backup_thread: threading.Thread | None = None
         self._strategy_summary_thread: threading.Thread | None = None
@@ -822,6 +826,12 @@ class BackgroundHostPreferences:
             self._start_profile_backup_schedule()
             self._start_account_review_schedule()
             self._start_strategy_summary_schedule()
+            with self._guard:
+                if not (self._closing or self._closed):
+                    self._preopen_thread = threading.Thread(
+                        target=self._preopen_loop, name="aqn-weixin-preopen", daemon=True,
+                    )
+                    self._preopen_thread.start()
             try:
                 return self.status()
             except Exception:
@@ -923,6 +933,7 @@ class BackgroundHostPreferences:
                 backup_schedule, backup_schedule_error,
                 closed=closed,
             ),
+            "weixin_preopen": self._preopen_canary.status(datetime.now(timezone.utc)),
             "start_error": start_error,
             "apply_error": apply_error,
             "local_research_preparation": local_research_preparation,
@@ -1340,6 +1351,7 @@ class BackgroundHostPreferences:
             dispatch_thread = self._notification_dispatch_thread
             source_threads = tuple(self._notification_source_threads.items())
             review_thread = self._review_thread
+            preopen_thread = self._preopen_thread
             backup_thread = self._backup_thread
             strategy_summary_thread = self._strategy_summary_thread
             backup_schedule = self._backup_schedule
@@ -1365,6 +1377,7 @@ class BackgroundHostPreferences:
             (thread, "HOST_NOTIFICATION_WORKER_ACTIVE"),
             (dispatch_thread, "HOST_NOTIFICATION_DISPATCH_WORKER_ACTIVE"),
             (review_thread, "ACCOUNT_REVIEW_SCHEDULE_LOOP_ACTIVE"),
+            (preopen_thread, "WEIXIN_PREOPEN_WORKER_ACTIVE"),
             (backup_thread, "PROFILE_BACKUP_SCHEDULE_WORKER_ACTIVE"),
             (strategy_summary_thread, "STRATEGY_SUMMARY_SCHEDULE_WORKER_ACTIVE"),
         ):
@@ -1456,6 +1469,109 @@ class BackgroundHostPreferences:
             return {"state": "CLOSED", "runtime": runtime}
         finally:
             self._operation_lock.release()
+
+    def _preopen_loop(self):
+        while not self._stop.is_set():
+            self._preopen_canary.tick(datetime.now(timezone.utc), self._sample_weixin_preopen)
+            self._stop.wait(30)
+
+    def _sample_weixin_preopen(self, now):
+        from aq_next.local_sandbox_paper import LocalSandboxStore
+        from aq_next.paper_account import inspect_account_identity
+        from aq_next.personal_weixin import PersonalWeixin
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.weixin_watchdog import SOURCE_CIRCUIT, backup_tree_bytes, receipt_health, storage_totals
+
+        result = {"hosting": "not_observed", "bridge_poll": "not_observed", "login": "not_observed",
+                  "terminal": "not_observed", "delivery": "not_observed",
+                  "ledger": "not_observed", "model": "not_observed",
+                  "market": "not_observed", "backup": "not_observed"}
+        stamp = now.timestamp()
+        with self._lease.operation():
+            bootstrap = self._application._close_workbench
+            workbench = (getattr(bootstrap, "_delegated_workbench", None) or
+                         getattr(bootstrap, "_preset_workbench", None))
+            if workbench is None:
+                identity = inspect_account_identity(self._root) or {}
+                account = (identity.get("account") or {}) if identity.get("status") == "COMPLETE" else {}
+                store = LocalSandboxStore(self._root, account.get("account_id"))
+                bridge = PersonalWeixin(self._root, self._lease)
+            else:
+                store, bridge = workbench._local_sandbox_store(), workbench.personal_weixin
+            with self._lease.store_path_scope(store.path), store._lock:
+                if store._load_unlocked() is not None:
+                    result["ledger"] = receipt_health(stamp, stamp, live_probe=True)
+            with bridge._lock:
+                state = bridge._read()
+                gateway = bridge._gateway
+            bound = (state.get("enabled") and state.get("binding")
+                     and state.get("sandbox_account") == store.account_id)
+            if bound:
+                if gateway is not None:
+                    result["hosting"] = gateway.observed_hosting(stamp)
+                result["bridge_poll"] = receipt_health(state.get("last_bridge_poll_at"), stamp, fresh_seconds=120)
+                # Stored pairing is historical evidence; a local ACK is not a phone receipt.
+                result["login"] = "historical"
+                received = state.get("last_delivery") or {}
+                result["delivery"] = receipt_health(received.get("at"), stamp)
+                if result["delivery"] != "not_observed":
+                    result["delivery_scope"] = "LOCAL_BRIDGE_RECEIPT"
+                    result["delivery_ack_ok"] = received.get("ok") is True
+            team = SandboxMultiAgentStore(self._root, store.account_id)
+            with self._lease.store_path_scope(team.file_path), team._lock:
+                team_state = team._load_unlocked()
+            if SOURCE_CIRCUIT.open((str(self._root), store.account_id, "quote")):
+                result["market_detail"] = "CIRCUIT_OPEN"
+            for run in reversed(team_state["scheduled_task_runs"]):
+                if bound and state.get("thread") and run.get("weixin_delivery_thread") == state["thread"]:
+                    if run.get("status") in {"COMPLETED", "FAILED", "INTERRUPTED"} and result["terminal"] == "not_observed":
+                        result["terminal"] = self._local_receipt_health(run.get("executed_at"), stamp)
+                if run.get("model_attempts") and result["model"] == "not_observed":
+                    result["model"] = self._local_receipt_health(run.get("executed_at"), stamp)
+            with self._guard:
+                backup_schedule = self._backup_schedule
+                backup_service = self._backup_service
+            if backup_schedule is not None:
+                result["backup"] = self._local_receipt_health(backup_schedule.status().get("last_success_at"), stamp)
+            workspace_bytes = self._hot_workspace_bytes()
+        result["storage"] = storage_totals(team_state, state if bound else {}, workspace_bytes=workspace_bytes,
+            backup_bytes=backup_tree_bytes(backup_service.backup_root if backup_service is not None else None))
+        return result
+
+    @staticmethod
+    def _local_receipt_health(raw, now):
+        from aq_next.weixin_watchdog import receipt_health
+        try:
+            observed = datetime.fromisoformat(raw)
+            return receipt_health(observed.timestamp() if observed.tzinfo else None, now)
+        except (OSError, TypeError, ValueError, OverflowError):
+            return "not_observed"
+
+    def _hot_workspace_bytes(self):
+        from contextlib import closing
+        import sqlite3
+        from aq_next.strategy_workspace import StrategyWorkspaceStore
+
+        store = StrategyWorkspaceStore(self._root, profile_lease=self._lease)
+        if not store.path.is_file():
+            return 0
+        try:
+            with self._lease.store_path_scope(store.path), self._lease.sqlite_connection_scope(store.path):
+                with closing(store._connect(read_only=True)) as db:
+                    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+                    total = 0
+                    if {"strategy_messages", "home_threads"} <= tables:
+                        total += db.execute(
+                            "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB)) + LENGTH(CAST(evidence AS BLOB))), 0) "
+                            "FROM strategy_messages JOIN home_threads ON session_id=thread_id"
+                        ).fetchone()[0]
+                    if "home_thread_summaries" in tables:
+                        total += db.execute(
+                            "SELECT COALESCE(SUM(LENGTH(CAST(summary AS BLOB))), 0) FROM home_thread_summaries"
+                        ).fetchone()[0]
+                    return total
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            return None
 
     def _start_account_review_schedule(self) -> None:
         try:

@@ -40,6 +40,7 @@ class WeixinGateway:
         self._condition = threading.Condition()
         self._closed = threading.Event()
         self._worker = None
+        self._last_ready_at = None
         self._state = "IDLE"
         self._error = None
 
@@ -58,6 +59,14 @@ class WeixinGateway:
             if self._error:
                 result["error"] = "PERSONAL_WEIXIN_GATEWAY_" + self._error
             return result
+
+    def observed_hosting(self, now):
+        """Use the existing loopback probe; never restart or contact Weixin."""
+        from aq_next.weixin_watchdog import receipt_health
+
+        with self._condition:
+            return receipt_health(self._last_ready_at, now, live_probe=self._state == "READY",
+                                  fresh_seconds=3)
 
     def wait_ready(self, timeout):
         with self._condition:
@@ -122,6 +131,7 @@ class WeixinGateway:
                 if ready:
                     was_ready = True
                     reconnect_deadline = None
+                    self._last_ready_at = time.time()
                     self._set("READY")
                 elif was_ready:
                     if reconnect_deadline is None:

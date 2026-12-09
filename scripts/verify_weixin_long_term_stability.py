@@ -17,5 +17,5 @@ TESTS = [
 
 if __name__ == "__main__":
     print("Isolated fixtures only. Does not verify live Weixin, live provider credentials, or Windows setup.", flush=True)
-    raise SystemExit(subprocess.run([sys.executable, "-m", "pytest", "-q", "-o", "addopts=", *TESTS],
+    raise SystemExit(subprocess.run([sys.executable, "-m", "pytest", "-q", "-s", "-o", "addopts=", *TESTS],
                                     cwd=ROOT, check=False).returncode)

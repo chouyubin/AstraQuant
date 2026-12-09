@@ -247,8 +247,137 @@ def test_daily_model_canary_never_blocks_bridge_or_repeats_today(tmp_path, monke
         finally:
             release.set()
         deadline = monotonic() + 3
-        while not (view := wb.personal_weixin._read()["last_daily_canary"].get("model_directory")) and monotonic() < deadline:
+        while True:
+            # Same owner lock as the worker publishing the atomic receipt.
+            with wb.personal_weixin._lock:
+                view = wb.personal_weixin._read()["last_daily_canary"].get("model_directory")
+            if view or monotonic() >= deadline:
+                break
             sleep(.02)
         assert view == {"observed_at": int(today.timestamp()), "primary": "MODEL_LISTED",
                         "backup": "DIRECTORY_UNAVAILABLE"}
         wb.close()
+
+
+def test_preopen_host_reads_without_opening_a_channel_or_changing_account(tmp_path):
+    from threading import RLock
+    from types import SimpleNamespace
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.paper_background_host import BackgroundHostPreferences
+    from aq_next.persistence.profile_lease import ProfileLease
+    from aq_next.weixin_watchdog import PreopenCanary
+
+    now = datetime(2026, 12, 8, 0, 45, tzinfo=timezone.utc)
+    ledger = LocalSandboxStore(tmp_path)
+    ledger.enable(initial_cash="100000")
+    with ProfileLease.acquire(tmp_path) as lease:
+        host = BackgroundHostPreferences.__new__(BackgroundHostPreferences)
+        host._lease = lease
+        host._root = tmp_path
+        host._application = SimpleNamespace(_close_workbench=None)
+        host._guard = RLock()
+        host._backup_schedule = host._backup_service = None
+        before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        canary = PreopenCanary()
+        assert canary.tick(now, host._sample_weixin_preopen)
+        row = canary.status(now)["last"]
+        assert row["ledger"] == "live_ok"
+        assert row["login"] == row["delivery"] == row["market"] == row["model"] == "not_observed"
+        assert row["storage"] == {"hot_conversation_bytes": 0, "archive_bytes": 0, "backup_bytes": None}
+        assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_health_states_do_not_promote_a_local_ack_to_live_delivery():
+    from aq_next.weixin_watchdog import receipt_health
+
+    now = 10000
+    assert receipt_health(None, now) == "not_observed"
+    assert receipt_health(now + 1, now) == "not_observed"
+    assert receipt_health(now - 10, now) == "recent"
+    assert receipt_health(now - 1000, now, live_probe=True) == "historical"
+    assert receipt_health(now - 2, now, live_probe=True) == "live_ok"
+
+
+def test_isolated_soak_metrics_and_fake_local_calendar(tmp_path):
+    from math import ceil
+    from time import perf_counter_ns
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.sandbox_scheduled_tasks import run_due_scheduled_tasks
+    from aq_next.weixin_durable_queue import enqueue_research
+    from aq_next.weixin_watchdog import PreopenCanary, backup_tree_bytes, storage_totals
+
+    base = datetime(2026, 11, 2, 0, 45, tzinfo=timezone.utc)
+    team = SandboxMultiAgentStore(tmp_path, "soak-fixture")
+    ledger = LocalSandboxStore(tmp_path, "soak-fixture")
+    ledger.enable(initial_cash="100000")
+    before = ledger.path.read_bytes()
+    backup = tmp_path / "backups"
+    backup.mkdir()
+    bridge = {"messages": {}}
+    canary = PreopenCanary()
+    accepted, terminal, dispatch, latencies, samples, sampled_days = [], [], [], [], [], []
+    duplicate_acks = 0
+
+    def worker(task):
+        assert task["read_only"] is True
+        dispatch.append(task["run_id"])
+        return {"reply": "合成只读研究结果，不提供交易建议。", "verified_symbols": ["002023.SZ"]}
+
+    def observe(now):
+        sampled_days.append(now.date().isoformat())
+        return {"storage": storage_totals(team._load_unlocked(), bridge, backup_bytes=backup_tree_bytes(backup))}
+
+    for day in range(30):
+        tick = base + timedelta(days=day)
+        if day in (1, 9, 16):  # Host was off during these weekday windows.
+            assert not canary.tick(tick + timedelta(hours=3), observe)
+        else:
+            assert not canary.tick(tick - timedelta(seconds=1), observe)
+            assert canary.tick(tick, observe) is (tick.weekday() < 5)
+            assert not canary.tick(tick + timedelta(minutes=1), observe)
+        assert not canary.tick(tick + timedelta(minutes=15), observe)
+        for slot in range(4):
+            moment = tick + timedelta(minutes=slot + 60)
+            idx = day * 4 + slot + 1
+            request = {"thread": "synthetic-thread", "request_id": f"WX-{idx:064x}",
+                       "goal": "合成只读研究", "kind": "short_term", "now": moment, "notify_weixin": False}
+            start = perf_counter_ns()
+            ack = enqueue_research(team, **request)
+            latencies.append((perf_counter_ns() - start) / 1_000_000)
+            assert ack.startswith("已受理")
+            run_id = ack.split("#")[1][:16]
+            accepted.append(run_id)
+            assert enqueue_research(team, **request) == ack
+            duplicate_acks += 1
+            [run] = run_due_scheduled_tasks(team, run_agent=worker, now=moment)
+            assert run["status"] == "COMPLETED" and run["run_id"] == run_id
+            terminal.append(run["run_id"])
+            assert enqueue_research(team, **request) == ack
+            assert run_due_scheduled_tasks(team, run_agent=worker, now=moment) == []
+            bridge["messages"][str(idx)] = {"summary": "合成受理回执", "run_id": run_id}
+        if day in (0, 6, 13, 20, 29):
+            (backup / f"fixture-{day}.bin").write_bytes(b"B" * 1024)
+        with team._lock:
+            state = team._load_unlocked()
+        samples.append({"day": day + 1, "accepted": len(accepted),
+                        **storage_totals(state, bridge, backup_bytes=backup_tree_bytes(backup))})
+
+    latencies.sort()
+    dupe_terminal = len(terminal) - len(set(terminal))
+    unauthorized_write = int(ledger.path.read_bytes() != before)
+    assert len(accepted) == len(set(accepted)) == len(terminal) == 120
+    assert terminal == dispatch == accepted and not dupe_terminal and not unauthorized_write
+    assert len(sampled_days) == 19 and duplicate_acks == 120
+    assert latencies[ceil(.95 * len(latencies)) - 1] <= 2000
+    assert samples[-1]["archive_bytes"] > 0 and samples[-1]["backup_bytes"] == 5120
+    metrics = {
+        "clock": "SYNTHETIC_30_DAYS", "transport": "DIRECT_DURABLE_ADMISSION_NO_LIVE_CHANNEL",
+        "accepted": len(accepted), "duplicate_requests_same_ack": duplicate_acks,
+        "terminal": len(terminal), "duplicate_terminal": dupe_terminal,
+        "unauthorized_ledger_writes": unauthorized_write, "preopen_samples": len(sampled_days),
+        "missed_weekday_windows_not_replayed": 3,
+        "acceptance_ms": {**{f"p{p}": round(latencies[ceil(p / 100 * len(latencies)) - 1], 3)
+                              for p in (50, 95, 99)}, "max": round(latencies[-1], 3)},
+        "storage_growth": samples, "storage_scope": "logical hot ACK and report bytes; physical fixture backup file lengths",
+    }
+    print("WEIXIN_SYNTHETIC_SOAK_METRICS=" + json.dumps(metrics, sort_keys=True))

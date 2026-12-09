@@ -163,3 +163,100 @@ def probe_model_directories(team, settings):
             result["backup"] = "UNVERIFIED"
         break
     return result
+
+
+_PREOPEN_WINDOW = "08:45–09:00 Asia/Shanghai (weekdays)"
+_PREOPEN_RECENT_SECONDS = 15 * 60
+
+
+def receipt_health(observed_at, now, *, live_probe=False, fresh_seconds=_PREOPEN_RECENT_SECONDS):
+    """An ACK, login binding or cached observation can't prove a live delivery."""
+    from math import isfinite
+
+    if (type(observed_at) not in (int, float) or not isfinite(observed_at)
+            or not 0 < observed_at <= now):
+        return "not_observed"
+    if now - observed_at > fresh_seconds:
+        return "historical"
+    return "live_ok" if live_probe else "recent"
+
+
+class PreopenCanary:
+    """In-memory, read-only pre-open check; no replay of a missed host window."""
+
+    def __init__(self):
+        from threading import Lock
+
+        self._lock = Lock()
+        self._last_day = None
+        self._last = None
+
+    def tick(self, now, sample):
+        from zoneinfo import ZoneInfo
+
+        local = now.astimezone(ZoneInfo("Asia/Shanghai"))
+        minute = local.hour * 60 + local.minute
+        if local.weekday() >= 5 or not 525 <= minute < 540:
+            return False
+        with self._lock:
+            if self._last_day is not None and local.date() <= self._last_day:
+                return False
+            self._last_day = local.date()
+        try:
+            checks = sample(now)
+        except Exception:
+            checks = {"error_code": "PREOPEN_LOCAL_EVIDENCE_UNAVAILABLE"}
+        with self._lock:
+            self._last = {"observed_at": now.timestamp(), **checks}
+        return True
+
+    def status(self, now):
+        with self._lock:
+            last = self._last
+        return {"window": _PREOPEN_WINDOW, "missed_window": "skip",
+                "state": receipt_health(last["observed_at"] if last else None, now.timestamp()),
+                "last": last}
+
+
+def storage_totals(state, bridge, *, workspace_bytes=0, backup_bytes=None):
+    """Logical UTF-8 hot/archive bytes; filesystem bytes for the backup tree."""
+    import json
+
+    def size(items):
+        return sum(len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                   for value in items)
+
+    return {
+        "hot_conversation_bytes": (workspace_bytes + size(bridge.get("messages", {}).values())
+                                   if workspace_bytes is not None else None),
+        "archive_bytes": size(state.get("weixin_report_archive", ())),
+        "backup_bytes": backup_bytes,
+    }
+
+
+def backup_tree_bytes(root):
+    """Count regular backup files; never traverse symlinks or reparse points."""
+    import os
+    import stat
+
+    if root is None:
+        return None
+
+    def count(path):
+        info = os.stat(path, follow_symlinks=False)
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return 0
+        if stat.S_ISREG(info.st_mode):
+            return info.st_size
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(path) as entries:
+                return sum(count(entry.path) for entry in entries)
+        return 0
+
+    try:
+        return count(root)
+    except FileNotFoundError:
+        return 0 if not root.exists() else None
+    except OSError:
+        return None
