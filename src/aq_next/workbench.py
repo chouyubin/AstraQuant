@@ -1179,8 +1179,7 @@ class Workbench:
                 if not run["notify_weixin"] or target_thread != self.personal_weixin.notification_thread(store.account_id):
                     continue
                 name = safe_weixin_run_text(run["task_name"], "只读研究")
-                summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
-                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], summary)
+                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], run)
                 continue
             if run.get("origin_channel") == "weixin" and run.get("origin_mode") in {"run_now", "catch_up"}:
                 continue  # Already returned synchronously in the originating Weixin reply.
@@ -1199,8 +1198,7 @@ class Workbench:
                 continue
             if outcome.get("tier") == "research_only":
                 name = safe_weixin_run_text(run["task_name"], "只读研究")
-                summary = safe_weixin_run_text(run["summary"], "结果含不能在微信显示的内容。请在桌面核对。")
-                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], summary)
+                events["TASKRUN-" + run["run_id"]] = report_preview(name, run["run_id"], run)
             else:
                 events["TASKRUN-" + run["run_id"]] = f"定时任务 · {run['task_name']}\n{run['summary']}"
         for proposal in team["pending_proposals"]:
@@ -5056,6 +5054,18 @@ class Workbench:
     def execute(self, action, payload):
         if action in {"manual_order", "close_available"}:
             raise ManualOrderPreviewRequiredError()
+        if action == "local_sandbox_research_report_read":
+            from aq_next.research.weixin_report_archive import inspect_report
+            from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+            if self.validation_session is not None or self._profile_lease is None:
+                return {"status": "UNAVAILABLE"}
+            if type(payload) is not dict or set(payload) != {"account_id", "run_id"}:
+                return {"status": "INVALID_RUN_ID"}
+            with self._profile_lease.operation():
+                sandbox = self._local_sandbox_store()
+                team = SandboxMultiAgentStore(self.root, sandbox.account_id)
+                return inspect_report(team, payload["run_id"], requested_account_id=payload["account_id"])
         if action == "configured_history_fetch":
             # Provider I/O is intentionally outside the broad profile
             # admission scope. The settings read and cache commits acquire

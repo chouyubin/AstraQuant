@@ -725,6 +725,8 @@ function renderScheduledRunHistory(runs) {
     <strong>${esc(scheduledTaskStatusLabels[run.status] || run.status)}</strong>
     <p class="field-hint">${esc(when(run.executed_at))}${run.elapsed_ms != null ? ' · ' + esc(run.elapsed_ms) + ' ms' : ''}
       ${run.model ? ' · ' + esc(run.model) : ''}${run.error_code ? ' · ' + esc(run.error_code) : ''}</p>
+    ${/^[A-F0-9]{16}$/.test(run.run_id || '') && (run.tier_outcome?.tier === 'research_only' || run.weixin_delivery_thread)
+      ? `<a class="btn btn-sm" href="/history.html#sandbox-report-${run.run_id}">查看报告 #${run.run_id}</a>` : ''}
     ${sandboxPlainMarkdown(run.summary)}
     ${renderSandboxToolTrace(run.tool_trace)}
   </article>`).join('') || '<p class="field-hint">尚无运行历史。</p>';

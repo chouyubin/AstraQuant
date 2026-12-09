@@ -150,13 +150,97 @@ export function renderSandboxHistory(sandbox, items = null) {
   </div>`;
 }
 
+const WEIXIN_REPORT_STATUS = {
+  INVALID_RUN_ID: '请输入 16 位微信运行号，可带 #。',
+  ACCOUNT_MISMATCH: '当前账户已变更，请切回原沙盒账户。',
+  EXPIRED: '该报告已超过 30 天保留期。',
+  NOT_FOUND: '当前账户没有这份报告，可能已过期或属于其他账户。',
+  UNAVAILABLE: '当前无法读取沙盒报告。',
+};
+
+export async function lookupWeixinHistory(accountId, input, request = post) {
+  const run_id = String(input || '').trim().replace(/^#/, '').toUpperCase();
+  if (!/^[A-F0-9]{16}$/.test(run_id)) return { status: 'INVALID_RUN_ID' };
+  if (!accountId) return { status: 'UNAVAILABLE' };
+  const response = await request('/api/workbench/local_sandbox_research_report_read',
+    { account_id: accountId, run_id }, { timeoutMs: 5000 });
+  if (response?.status === 'FOUND' &&
+      (response.account_id !== accountId || response.run_id !== run_id || response.execution_authority !== false)) {
+    return { status: 'ACCOUNT_MISMATCH' };
+  }
+  return response;
+}
+
+export function renderWeixinReportLookup(result) {
+  if (result?.status !== 'FOUND') return `<p role="status">${WEIXIN_REPORT_STATUS[result?.status] || WEIXIN_REPORT_STATUS.UNAVAILABLE}</p>`;
+  const report = result.report || {};
+  const quoteRows = (report.observations || []).map(row => `<li>${escapeHtml(row.symbol)} · ${escapeHtml(row.field)}
+    ${escapeHtml(row.value)} 元 · ${escapeHtml(row.observed_at)} · ${escapeHtml(row.source)}</li>`).join('');
+  const tools = (report.evidence || []).map(row => `<li>${escapeHtml(row.tool)} · ${row.ok ? '已取得' : '未取得'}</li>`).join('');
+  return `<article class="ops-record"><h3>只读研究 #${escapeHtml(result.run_id)}</h3>
+    <p>账户 ${escapeHtml(result.account_id)} · 执行时点 ${escapeHtml(report.executed_at || '旧记录未保留')} · 不下单</p>
+    ${quoteRows ? `<h4>可追溯观察</h4><ul>${quoteRows}</ul>` : '<p>未留存可追溯报价，不作为当前价格。</p>'}
+    ${tools ? `<h4>工具证据</h4><ul>${tools}</ul>` : ''}
+    ${String(report.summary || '').split(/\r?\n/).map(line => `<p>${escapeHtml(line)}</p>`).join('')}</article>`;
+}
+
+function mountWeixinReportLookup(section, accountId, hash) {
+  let controls = section.querySelector('[data-weixin-report-lookup]');
+  if (!accountId) {
+    controls?.remove();
+    return;
+  }
+  if (!controls) {
+    section.insertAdjacentHTML('afterbegin', `<div class="stack-2" data-weixin-report-lookup>
+      <form class="toolbar-inline"><label>微信运行号 <input class="input" name="run_id"
+        maxlength="17" autocomplete="off" placeholder="# 运行号"></label>
+        <button class="btn btn-sm" type="submit">查询研究报告</button></form>
+      <div aria-live="polite" data-weixin-report-result></div></div>`);
+    controls = section.querySelector('[data-weixin-report-lookup]');
+    const form = controls.querySelector('form');
+    const result = controls.querySelector('[data-weixin-report-result]');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const account = controls.dataset.account;
+      const input = form.elements.namedItem('run_id').value;
+      const token = String(Number(controls.dataset.query || 0) + 1);
+      controls.dataset.query = token;
+      result.textContent = '正在查询只读研究报告…';
+      let response;
+      try {
+        response = await lookupWeixinHistory(account, input);
+      } catch {
+        response = { status: 'UNAVAILABLE' };
+      }
+      if (controls.isConnected && controls.dataset.account === account && controls.dataset.query === token) {
+        result.innerHTML = renderWeixinReportLookup(response);
+      }
+    });
+  }
+  if (controls.dataset.account !== accountId) {
+    controls.dataset.account = accountId;
+    controls.dataset.query = String(Number(controls.dataset.query || 0) + 1);
+    controls.querySelector('[data-weixin-report-result]').textContent = '';
+    controls.querySelector('[name=run_id]').value = '';
+    delete controls.dataset.link;
+  }
+  const run = /^#sandbox-report-([A-F0-9]{16})$/.exec(hash)?.[1];
+  if (run && controls.dataset.link !== run) {
+    controls.dataset.link = run;
+    controls.querySelector('[name=run_id]').value = '#' + run;
+    controls.querySelector('form').requestSubmit();
+  }
+}
+
 let sandboxHistoryMarkup = '';
 let sandboxHistoryFocusedHash = '';
 function updateSandboxHistory(state, error) {
   const section = $('sandbox-history');
   if (!section) return;
   const hash = globalThis.location?.hash || '';
-  const sandboxLink = hash === '#sandbox-history' || hash.startsWith('#sandbox-run-');
+  const sandboxLink = hash === '#sandbox-history' || /^#sandbox-(?:run|report)-/.test(hash);
+  const sandbox = state?.local_sandbox;
+  mountWeixinReportLookup(section, !error && sandbox?.enabled ? sandbox.account_id : null, hash);
   const markup = error ? '<p role="status">暂时无法读取沙盒记录，请刷新状态。</p>' : renderSandboxHistory(state?.local_sandbox, sandboxHistoryRows(state?.local_sandbox, currentSandboxHistoryFilters()))
     || (state && (sandboxLink || !developerMode()) ? '<p class="field-hint">当前账户的本地沙盒未开启。<a href="/app/?mode=paper#/home">前往工作台查看沙盒</a></p>' : '');
   section.hidden = !markup;

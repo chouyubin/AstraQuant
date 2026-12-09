@@ -374,3 +374,48 @@ test('mounted account uninitialized event index envelope from e3fbdf0 reports in
     );
   }
 });
+
+
+test('history queries the same Weixin run ID with account isolation and displays evidence read-only', async () => {
+  const previous = { document: globalThis.document, window: globalThis.window, location: globalThis.location,
+    setInterval: globalThis.setInterval, fetch: globalThis.fetch };
+  const node = () => ({ setAttribute() {}, append() {}, replaceChildren() {}, addEventListener() {} });
+  const populated = new Map(['history-role', 'history-result', 'history-severity', 'history-list', 'recovery-errors']
+    .map(id => [id, node()]));
+  globalThis.document = { body: { dataset: { page: 'history' } }, documentElement: node(),
+    createElement: node, getElementById: id => populated.get(id) || null, querySelector: () => null,
+    querySelectorAll: () => [], addEventListener: () => {} };
+  globalThis.location = { search: '', hash: '' };
+  globalThis.window = { location: globalThis.location, addEventListener() {}, dispatchEvent() {} };
+  globalThis.setInterval = () => 0;
+  globalThis.fetch = async (path) => {
+    assert.equal(path, '/api/workbench');
+    return Response.json({});
+  };
+  try {
+    const { lookupWeixinHistory, renderWeixinReportLookup } = await import('../src/aq_next/static/js/pages/history.js');
+    const run_id = 'DEADBEEFDEADBEEF';
+    const response = { status: 'FOUND', account_id: ACCOUNT, run_id, execution_authority: false,
+      report: { summary: '<fixture> 研究摘要', executed_at: '2026-12-08T15:30:00+08:00',
+        observations: [{ symbol: '002023.SZ', field: '参考价', value: '10.01',
+          observed_at: '2026-12-08T15:00:00+08:00', source: 'fixture' }],
+        evidence: [{ tool: 'get_quote', ok: true }] } };
+    const request = async (path, body) => {
+      assert.equal(path, '/api/workbench/local_sandbox_research_report_read');
+      assert.deepEqual(body, { account_id: ACCOUNT, run_id });
+      return response;
+    };
+    const result = await lookupWeixinHistory(ACCOUNT, '#' + run_id.toLowerCase(), request);
+    const markup = renderWeixinReportLookup(result);
+    for (const text of [run_id, ACCOUNT, '不下单', '002023.SZ', 'get_quote', '&lt;fixture&gt;']) {
+      assert.ok(markup.includes(text), markup);
+    }
+    assert.ok(!markup.includes('<fixture>'));
+    assert.equal((await lookupWeixinHistory(ACCOUNT, 'invalid', request)).status, 'INVALID_RUN_ID');
+    assert.equal((await lookupWeixinHistory(ACCOUNT, run_id, async () => ({ ...response, account_id: 'other' }))).status, 'ACCOUNT_MISMATCH');
+    assert.match(renderWeixinReportLookup({ status: 'EXPIRED' }), /超过 30 天/);
+  } finally {
+    await globalThis.window?.aqnRefreshWorkbench?.();
+    Object.assign(globalThis, previous);
+  }
+});
