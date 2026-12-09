@@ -74,6 +74,76 @@ def test_real_runtime_checks_budget_before_native_dispatch():
     assert result["status"] == "SUCCESS" and len(calls) == 2
 
 
+def test_final_synthesis_preserves_verbatim_goal_latest_quote_and_all_gaps():
+    import json
+    from aq_next.sandbox_agent_runtime import run_sandbox_agent_turn
+
+    goal = "逐项核对海特高新的持有风险。仅整理本轮已验证证据。"
+    stamp = "2026-12-08T14:59:00+08:00"
+    calls = [
+        ("get_intraday_kline", {"symbol": "002023.SZ", "interval": "5m"}),
+        ("search_research_documents", {"query": "旧资料一"}),
+        ("search_research_documents", {"query": "旧资料二"}),
+        ("get_stock_decision_brief", {"query": "002023.SZ"}),
+        ("get_intraday_kline", {"symbol": "002023.SZ", "interval": "15m"}),
+        ("search_research_documents", {"query": "缺失资料"}),
+    ]
+    observed = []
+
+    def native(messages, schemas, _remaining):
+        assert prompt_size(messages, schemas) <= 8000
+        if schemas is None:
+            assert [row["role"] for row in messages] == ["system", "user"]
+            assert len(render({"messages": messages}).encode()) <= 8000
+            text = messages[-1]["content"]
+            assert text.startswith(goal)
+            assert f"002023.SZ 最新参考价 10.21 元（fixture-new，{stamp}）" in text
+            assert "fixture-old" not in text
+            assert text.index(stamp) < text.index("全部数据缺口")
+            assert "search_research_documents: NO_DATA" in text
+            assert "002023.SZ/news: SOURCE_UNAVAILABLE" in text
+            assert "002023.SZ/daily: TOOL_TIMEOUT" in text
+            assert "报价时点未核实" in text and "601899.SH" in text
+            observed.append(text)
+            return {"content": "已取得研究证据，新闻及部分报价时点仍待核查。"}
+        return {"tool_calls": [{"id": f"fixture-{i}", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(calls)]}
+
+    def kline(symbol, interval):
+        fresh = interval == "15m"
+        return {"symbol": symbol, "source_id": "fixture-new" if fresh else "fixture-old",
+                "last_price": "10.21" if fresh else "9.87",
+                "observed_at": stamp if fresh else "2026-12-08T09:31:00+08:00"}
+
+    result = run_sandbox_agent_turn(
+        goal, native_invoker=native, llm_invoker=lambda _: None, weixin_context=True,
+        memory="旧记忆不可视为当前事实" * 2000,
+        tools={
+            "get_intraday_kline": kline,
+            "search_research_documents": lambda query: [] if query == "缺失资料" else {"snippet": query * 1300},
+            "get_stock_decision_brief": lambda **_: {"symbol": "002023.SZ",
+                "gaps": {"news": "SOURCE_UNAVAILABLE", "daily": "TOOL_TIMEOUT"},
+                "quote": [{"symbol": "601899.SH", "last_price": "21.50"}]},
+        },
+    )
+    assert result["status"] == "SUCCESS" and len(observed) == 1 and len(result["tool_trace"]) == 6
+
+
+def test_synthesis_reserves_all_gaps_even_when_verified_facts_exceed_budget():
+    from decimal import Decimal
+    from aq_next.sandbox_agent_runtime import _QuoteObservation, _weixin_synthesis_messages
+
+    entries = [_QuoteObservation(f"{600000+i}.SH", "last_price",
+                                 f"2026-12-08T14:{i % 60:02d}:00+08:00", "verified-fixture", Decimal(i + 1))
+               for i in range(300)]
+    messages = _weixin_synthesis_messages("只读研究", "原始意图", entries,
+                                          ["quote: TOOL_TIMEOUT", "news: NO_DATA"], ["旧重复证据" * 1600], [])
+    assert messages and len(render({"messages": messages}).encode()) <= prompt_size(messages) <= 8000
+    text = messages[-1]["content"]
+    assert text.startswith("原始意图") and "quote: TOOL_TIMEOUT" in text and "news: NO_DATA" in text
+    assert "600299.SH" in text and "部分报价因上下文预算未列出" in text and "旧重复证据" not in text
+
+
 def test_new_thread_does_not_execute_or_keep_old_context(tmp_path):
     import json
     from pathlib import Path

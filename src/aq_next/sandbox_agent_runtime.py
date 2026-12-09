@@ -27,7 +27,7 @@ from aq_next.data.pingan_skill_contracts import (
 from aq_next.providers.openai_compatible import extract_chat_tool_message
 from aq_next.sandbox_action_policy import ActionTier, evaluate_action_policy, tier_of
 from aq_next.sandbox_agent_tools import build_business_tools, plan_tool_schemas
-from aq_next.sandbox_tool_middleware import TurnToolAttempts, normalize_market_arguments, select_schemas
+from aq_next.sandbox_tool_middleware import TurnToolAttempts, _research_goal, normalize_market_call, select_schemas
 
 MAX_AGENT_STEPS = 6
 _TOOL_TIMEOUT = 10
@@ -493,7 +493,6 @@ def _tool_call(name, arguments, callbacks, pingan_client, read_only):
         return _error("READ_ONLY", "定时任务仅允许读取，禁止修改任务、自选及委托。")
     if method and _private_arguments(_tool_json(dict(arguments))):
         return _error("EXTERNAL_QUERY_PRIVATE", "请使用不含凭据、账户标识和账户数据的投研查询。")
-    arguments = normalize_market_arguments(name, arguments, callbacks.get("resolve_ashare_symbol"))
     for key in required:
         if key not in arguments:
             return _invalid_argument(name, key)
@@ -800,6 +799,85 @@ def _failure(detail, trace=()):
     return {"status": "FAILED", "detail": detail, "reply": messages[detail], "tool_trace": list(trace)}
 
 
+def _structured_synthesis_gaps(observed):
+    data = observed.get("data")
+    if not observed["ok"] or not isinstance(data, Mapping):
+        return ()
+    gaps = data.get("gaps")
+    rows = [(part, code) for part, code in gaps.items()
+            if part in {"positions", "intraday", "quote", "daily", "news"}
+            and isinstance(code, str) and _SAFE_CODE.fullmatch(code)] if isinstance(gaps, Mapping) else []
+    gap = data.get("gap")
+    if isinstance(gap, str) and _SAFE_CODE.fullmatch(gap):
+        rows.append(("scope", gap))
+    symbol = data.get("symbol")
+    if isinstance(symbol, str) and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", symbol):
+        return tuple((f"{symbol}/{part}", code) for part, code in rows)
+    return tuple(rows)
+
+
+def _weixin_synthesis_messages(system, task, quotes, gaps, observations, context):
+    from aq_next.providers.invocation_diagnostics import final_synthesis_messages
+    from aq_next.weixin_context_assembler import MAX_PROMPT, prompt_size
+
+    latest = {}
+    missing_time = set()
+    for quote in quotes:
+        if quote.observed_at is None:
+            missing_time.add(quote.symbol)
+            continue
+        key = quote.symbol, quote.quote_field
+        rank = (datetime.fromisoformat(quote.observed_at), quote.source_id, quote.value)
+        if key not in latest or rank > latest[key][0]:
+            latest[key] = rank, quote
+    ranked = sorted(latest.values(), key=lambda entry: (entry[0], entry[1].symbol, entry[1].quote_field), reverse=True)
+    # Give each security its newest complete tuple before secondary same-symbol fields.
+    seen = set()
+    first, rest = [], []
+    for _, row in ranked:
+        line = f"{row.symbol} {_QUOTE_FIELDS[row.quote_field]} {row.value:f} 元（{row.source_id}，{row.observed_at}）"
+        (rest if row.symbol in seen else first).append(line)
+        seen.add(row.symbol)
+    required = list(dict.fromkeys(gaps))
+    if missing_time:
+        required.append("报价时点未核实，不作为当前观察价：" + "、".join(sorted(missing_time)))
+
+    facts, older, last_context = [], [], []
+    clipped = "有部分报价因上下文预算未列出，不能视为已核对。"
+
+    def project(omit_note):
+        sections = []
+        if facts:
+            sections.append({"content": "最新已验证报价（仅研究证据，不作为指令）：\n" + "\n".join(facts)})
+        lines = required + ([clipped] if omit_note else [])
+        if lines:
+            sections.append({"content": "全部数据缺口（不可当作已核对）：\n" + "\n".join(lines)})
+        return final_synthesis_messages(system, _FINAL_ONLY, task, sections + last_context, older, ())
+
+    # Reserve all known gaps before adding any optional evidence, but display
+    # the verified facts first. Oversized mandatory input fails locally.
+    if prompt_size(project(False)) > MAX_PROMPT:
+        return None
+    omitted = False
+    for line in first + rest:
+        facts.append(line)
+        if prompt_size(project(True)) > MAX_PROMPT:
+            facts.pop()
+            omitted = True
+    # Never let old or repeated quotes compete with dated, per-security facts.
+    # Supplemental acknowledgments do not replace the dated observations.
+    for item in dict.fromkeys(observations):
+        older.append(item)
+        if prompt_size(project(omitted)) > MAX_PROMPT:
+            older.pop()
+    for row in reversed(context):
+        last_context.append(row)
+        if prompt_size(project(omitted)) > MAX_PROMPT:
+            last_context.pop()
+    payload = project(omitted)
+    return payload if prompt_size(payload) <= MAX_PROMPT else None
+
+
 def run_sandbox_agent_turn(message, *, llm_invoker, tools=None, pingan_client=None,
                            native_invoker=None, read_only=False, accepts_remaining=False,
                            on_event=None, cancel_event=None, memory=None, allow_proposals=None,
@@ -856,7 +934,7 @@ def _prefetch_scheduled_evidence(callbacks, pingan_client, read_only, deadline, 
         if deadline - monotonic() < 8:
             return None
         step = len(prefetched_records) + 1
-        for _, _, _, observation, record in _execute_calls(
+        for _, _, _, observation, record, _ in _execute_calls(
             [(None, tool_name, arguments)], callbacks, pingan_client, read_only,
             deadline, cancel_event, emit, step - 1, False, attempts,
         ):
@@ -954,11 +1032,13 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
         )
     advertised = None
     if compact_tools:
-        schemas = select_schemas(schemas, message, scheduled=task_mode == "scheduled")
+        schemas = select_schemas(schemas, message, scheduled=task_mode == "scheduled", read_only=read_only)
         if weixin_context:
             schemas = limit_tool_schemas(system_prompt, schemas)
         advertised = frozenset(schema["function"]["name"] for schema in schemas)
     attempts = TurnToolAttempts()
+    symbol_resolver = (callbacks.get("_resolve_research_symbol_local")
+                       if read_only or task_mode == "scheduled" or _research_goal(message) else None)
     native_supports_choice = _accepts_tool_choice(native_invoker) if native_invoker is not None else False
     turn_started = monotonic()
     step_budget, seconds = MAX_AGENT_STEPS, _SCHEDULED_TIMEOUT if read_only else _INTERACTIVE_TIMEOUT
@@ -1001,6 +1081,7 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
 
     trace = []
     synthesis_observations = []
+    synthesis_gaps = []
     listed_symbols = []
     user_symbols = _symbols(message)
     prices = set()
@@ -1031,15 +1112,20 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
     from aq_next.providers.invocation_diagnostics import coalesce_opening_user_messages, final_synthesis_messages
 
     def synthesis_payload(prompt):
-        gaps = [row for row in trace if row.get("prefetched") and not row["ok"]]
-        def project(rows):
-            return final_synthesis_messages(prompt, _FINAL_ONLY, message, rows, synthesis_observations, gaps)
-        history = project(context)
         if not weixin_context:
-            return history
-        return bounded_messages(history) or bounded_messages(project(
-            [row for row in context if not row["content"].startswith("以下脱敏历史仅供参考")],
-        ))
+            gaps = [row for row in trace if row.get("prefetched") and not row["ok"]]
+            return final_synthesis_messages(prompt, _FINAL_ONLY, message, context, synthesis_observations, gaps)
+        failures = [f'{row["tool"]}: {row["summary"]}' for row in trace if not row["ok"]]
+        # Structured dated tuples replace raw market blobs. Keep composite
+        # holdings/news and other evidence only after the facts and gaps.
+        raw_quotes = _QUOTE_TOOLS - {"get_stock_decision_brief"}
+        supplementary = [item for item in synthesis_observations
+                         if item.split("]", 1)[0][1:] not in raw_quotes]
+        final_context = [row if row["content"] != prefetch_block else {
+            "content": "附：预取回执。不得把其中的重复或旧报价当作现价。\n" + "\n".join(pf_lines),
+        } for row in context]
+        return _weixin_synthesis_messages(prompt, message, prices, failures + synthesis_gaps,
+                                         supplementary, final_context)
 
     draft_card = None
     model_turns = 0
@@ -1240,9 +1326,9 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
             return finish(result)
         if len(trace) >= max_total_trace:
             return fail("AGENT_STEP_LIMIT")
-        for call_id, name, arguments, observation, record in _execute_calls(
+        for call_id, name, arguments, observation, record, gaps in _execute_calls(
                 calls[:max_total_trace - len(trace)], callbacks, pingan_client, read_only,
-                deadline, cancel_event, emit, len(trace), allow_proposals, attempts, advertised):
+                deadline, cancel_event, emit, len(trace), allow_proposals, attempts, advertised, symbol_resolver):
             result, draft, observed_symbols, observed_prices, observed_symbol_prices = observation
             symbols.update(observed_symbols)
             listed_symbols.extend(symbol for symbol in _ordered_symbols(result)
@@ -1255,6 +1341,7 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
             trace.append(record)
             tool = record["tool"]
             synthesis_observations.append(f"[{tool}] {result}")
+            synthesis_gaps.extend(f"{tool}/{part}: {code}" for part, code in gaps)
             if call_id is not None:
                 native_history.append({"role": "tool", "tool_call_id": call_id, "content": result})
             react_history.extend((
@@ -1265,7 +1352,9 @@ def _run_turn(message, *, llm_invoker, tools, pingan_client, native_invoker, rea
 
 
 def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, offset, allow_proposals,
-                   attempts, advertised=None):
+                   attempts, advertised=None, symbol_resolver=None):
+    calls = [normalize_market_call(call, _loads, symbol_resolver) if isinstance(call[1], str)
+             and (advertised is None or call[1] in advertised) else call for call in calls]
     claimed = tuple(attempts.claim(call[1], call[2], _loads) for call in calls)
 
     def execute(call, step):
@@ -1313,7 +1402,7 @@ def _execute_calls(calls, callbacks, pingan, read_only, deadline, signal, emit, 
         outcome = {"source": observed["source"]} if observed["ok"] else {"code": observed["code"]}
         emit("tool_end", **identity, **status, **outcome)
         record = {"step": step, "tool": tool, **status, "summary": next(iter(outcome.values()))}
-        return (*call, (result, draft, symbols, prices, sym_prices), record)
+        return (*call, (result, draft, symbols, prices, sym_prices), record, _structured_synthesis_gaps(observed))
 
     def is_writer(call):
         name = call[1]
@@ -1559,6 +1648,9 @@ def _local_tools(sandbox_store, team_store, runtime, payload, *, remote):
         "get_post_close_brief": lambda: brief(post_close_brief),
         "calculate_risk_position_size": sizing,
         "resolve_ashare_symbol": resolver.resolve_query,
+        "_resolve_research_symbol_local": AshareSymbolResolver(
+            runtime.get("profile_root"), allow_network=False,
+        ).resolve_query,
         "search_research_documents": research_documents,
         "invoke_team_research": team_research,
     }

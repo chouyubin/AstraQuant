@@ -28,21 +28,59 @@ def test_compact_research_has_at_most_eight_tools_and_blocks_unadvertised_mutati
     assert [row["summary"] for row in result["tool_trace"][:2]] == ["TOOL_NOT_ADVERTISED", "TOOL_REPEAT_SUPPRESSED"]
 
 
-def test_normalizes_bare_code_and_alias_and_deduplicates_numeric_variants():
-    calls = []
+def test_compact_intent_limits_watchlist_mutation_and_read_tools():
+    from aq_next.sandbox_action_policy import tier_of, ActionTier
+    from aq_next.sandbox_tool_middleware import select_schemas
+
+    schemas = agent._schemas(dict.fromkeys(agent._TOOLS), False)
+
+    def names(goal):
+        return {row["function"]["name"] for row in select_schemas(schemas, goal, scheduled=False)}
+
+    watch = {"manage_watchlist", "resolve_ashare_symbol", "propose_watchlist_change", "get_account_overview"}
+    assert names("把紫金矿业加入自选") == names("自选管理") == watch
+    assert names("帮我把紫金矿业加到自选池") == watch
+    for message in ("查询自选和委托草稿", "看下持仓与盈亏", "查询盘中提醒", "核对公告新闻", "能清仓吗？"):
+        advertised = names(message)
+        assert advertised and all(name.startswith("pingan_") or name == "get_stock_decision_brief"
+                                  or name == "screen_short_term_candidates"
+                                  or tier_of(name) is ActionTier.READ_ONLY for name in advertised)
+    assert "manage_intraday_alerts" in names("设个提醒")
+    assert "pingan_quotes" in names("查询行情")
+
+
+def test_resolves_research_alias_before_claim_without_guessing_or_rewriting_writes():
+    from aq_next.ashare_symbol_resolver import AshareSymbolResolver
+
+    calls, writes = [], []
+    resolver = AshareSymbolResolver(allow_network=False)
+
     def kline(symbol, **_):
         calls.append(symbol)
         return {"symbol": symbol, "close": "10.12"}
 
-    actions = iter([call("get_intraday_kline", symbol="002023"), call("get_intraday_kline", symbol="SZ002023"),
-                    call("get_intraday_kline", symbol="紫金矿业"),
+    def local(query):
+        if query == "重复简称":
+            return {"status": "AMBIGUOUS", "match": None,
+                    "candidates": [{"symbol": "601899.SH"}, {"symbol": "002023.SZ"}]}
+        return resolver.resolve_query(query)
+
+    actions = iter([call("get_intraday_kline", symbol="紫金矿业"), call("get_intraday_kline", symbol="601899"),
+                    call("get_intraday_kline", symbol="SH601899"), call("get_intraday_kline", symbol="重复简称"),
+                    call("manage_watchlist", action="add", symbols=["紫金矿业"]),
                     {"action": "final", "reply": "已核对行情数据。"}])
     reply = agent.run_sandbox_agent_turn(
-        "核对两股行情", llm_invoker=lambda _: next(actions), tools={"get_intraday_kline": kline,
-              "resolve_ashare_symbol": lambda query: {"match": {"symbol": "601899.SH"}}},
+        "核对两股行情", llm_invoker=lambda _: next(actions),
+        tools={"get_intraday_kline": kline, "_resolve_research_symbol_local": local,
+               "resolve_ashare_symbol": lambda **_: (_ for _ in ()).throw(AssertionError("must not auto-resolve online")),
+               "manage_watchlist": lambda **kwargs: writes.append(kwargs) or {"applied": False}},
     )
-    assert calls == ["002023.SZ", "601899.SH"] and reply["status"] == "SUCCESS"
-    assert reply["tool_trace"][1]["summary"] == "TOOL_REPEAT_SUPPRESSED"
+    assert calls == ["601899.SH"] and reply["status"] == "SUCCESS"
+    assert [row["summary"] for row in reply["tool_trace"][1:4]] == [
+        "TOOL_REPEAT_SUPPRESSED", "TOOL_REPEAT_SUPPRESSED", "INVALID_ARGUMENT",
+    ]
+    # The watchlist schema still rejects a non-canonical write argument.
+    assert reply["tool_trace"][4]["summary"] == "INVALID_ARGUMENT" and writes == []
 
 
 def test_projects_large_market_payload_without_invalid_json():

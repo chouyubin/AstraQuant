@@ -31,6 +31,12 @@ def test_reference_explicit_reads_and_watchlist_do_not_rewrite_orders():
     assert resolve_reference("看下1,2行情", pool) == (pool, "行情")
     assert resolve_reference("把1,3加自选", pool) == ([], "watchlist")
     assert resolve_reference("买它100股", pool) is None
+    for text in ("它还能拿吗", "还能拿吗？", "能拿吗", "还能持有吗", "这只还能持有吗？"):
+        assert resolve_reference(text, pool[:1]) == (pool[:1], "持有风险")
+        assert resolve_reference(text, pool) == ([], "持有风险")
+        assert resolve_reference(text, []) == ([], "持有风险")
+    for text in ("把它卖了", "它还能拿吗？帮我加仓", "把它加仓到10%"):
+        assert resolve_reference(text, pool[:1]) is None
 
 
 def test_report_pages_are_bound_to_thread():
@@ -53,6 +59,7 @@ def test_report_pages_are_bound_to_thread():
 
 def test_authenticated_bridge_resolves_recent_watchlist_without_global_guess(tmp_path, monkeypatch):
     import json
+    from datetime import datetime, timedelta, timezone
     from pathlib import Path
 
     from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
@@ -83,6 +90,33 @@ def test_authenticated_bridge_resolves_recent_watchlist_without_global_guess(tmp
         team.remove_watchlist_items(["601899.SH"])
         assert "无法确定" not in send("add", "把第2只加自选")
         assert "601899.SH" in {row["symbol"] for row in team.status()["watchlist_items"]}
+        assert "无法确定" in send("ambiguous-holding", "还能拿吗？")
+        moment = [datetime.now(timezone.utc)]
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment[0].astimezone(tz) if tz else moment[0].replace(tzinfo=None)
+
+        monkeypatch.setattr("aq_next.workbench.datetime", Clock)
+        team.remove_watchlist_items(["601899.SH"])
+        assert "002023.SZ" in send("record-single", "查询自选")
+        actual = wb._execute_sandbox_console
+        queries = []
+
+        def console(action, body, *args, **kwargs):
+            if body["message"].endswith("持有风险"):
+                queries.append(body["message"])
+                return {"kind": "STATUS", "summary": "只读持有风险"}
+            return actual(action, body, *args, **kwargs)
+
+        monkeypatch.setattr(wb, "_execute_sandbox_console", console)
+        moment[0] += timedelta(minutes=29, seconds=59)
+        assert "只读持有风险" in send("fresh-holding", "它还能拿吗")
+        assert queries == ["查询002023.SZ的持有风险"]
+        moment[0] += timedelta(seconds=2)
+        assert "无法确定" in send("expired-holding", "还能持有吗")
+        assert len(queries) == 1
         assert store.status()["orders"] == []
         wb.close()
 
