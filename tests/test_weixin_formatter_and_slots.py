@@ -85,3 +85,32 @@ def test_authenticated_bridge_resolves_recent_watchlist_without_global_guess(tmp
         assert "601899.SH" in {row["symbol"] for row in team.status()["watchlist_items"]}
         assert store.status()["orders"] == []
         wb.close()
+
+
+def test_phone_card_prioritizes_time_scope_risk_and_read_only_even_for_long_report():
+    run_id = "DEADBEEFDEADBEEF"
+    report = ("长解释" * 600 + "\n未获全市场覆盖证明，本轮仅筛授权自选：有效行情覆盖 2/4 只。"
+              "\n1. 样本（002023.SZ）· 参考价 10.01 元 · 量价时点 2026-12-08T14:57:00+08:00 · 隔离样本"
+              "\n失效条件：来源资格未证，结论不可延用。")
+    for clock, label in (("14:58", "盘中观察参考"), ("15:30", "盘后收盘参考（非现价）")):
+        result = report_preview("短线研究", run_id, {
+            "summary": report, "status": "COMPLETED", "executed_at": f"2026-12-08T{clock}:00+08:00",
+        })
+        before_body = result.split("长解释")[0]
+        assert all(part in before_body for part in (
+            f"#{run_id}", "14:57", label, "授权自选，行情覆盖 2/4", "只读研究，不下单", "来源资格未证",
+        ))
+        assert "止损" not in result and len(result) <= MOBILE_LIMIT
+    no_evidence = report_preview("隔离报告", run_id, "无已确认数据。")
+    assert "数据时点：未核实" in no_evidence and "失效／未证风险" in no_evidence
+
+
+def test_phone_failure_card_is_one_action_without_debug_payload():
+    run_id = "DEADBEEFDEADBEEF"
+    result = report_preview(r"C:\Users\private", run_id, {
+        "status": "FAILED", "summary": "Traceback (most recent call last): synthetic-super-secret",
+        "model_diagnostic": {"error_code": "AUTH_INVALID"},
+    })
+    assert result.count("AUTH_INVALID") == 1 and result.count("核对该模型连接") == 1
+    assert all(part in result for part in (run_id, "只读研究", "数据时点", "失效／未证风险"))
+    assert not any(part in result for part in ("Traceback", "synthetic-super-secret", "private"))
