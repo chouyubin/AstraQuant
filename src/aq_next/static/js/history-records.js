@@ -1645,6 +1645,8 @@ async function prepareRecordDownload(request, payload, format, { signal, fetchIm
   }
 }
 
+export const LOCAL_ARCHIVE_STORAGE_WARNING = '明文档案，仅保存到自己控制的安全本地介质。';
+
 export async function exportPaperHistory(
   snapshot,
   format,
@@ -1661,7 +1663,7 @@ export async function exportPaperHistory(
   const extension = format === 'json' ? 'json' : 'csv';
   const handle = await picker.call(globalThis.window, {
     suggestedName: `aqn-event-history-${snapshot.through_event_id}.${extension}`,
-    types: [{ description: format.toUpperCase(), accept: { [mime]: [`.${extension}`] } }],
+    types: [{ description: `${format.toUpperCase()} · ${LOCAL_ARCHIVE_STORAGE_WARNING}`, accept: { [mime]: [`.${extension}`] } }],
   });
   throwIfAborted(signal);
   const writable = await handle.createWritable();

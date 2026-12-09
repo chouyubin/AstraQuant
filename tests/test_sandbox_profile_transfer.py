@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import zipfile
@@ -216,3 +217,29 @@ def test_frozen_cli_exports_sandbox_and_imports_to_cold_manual_target(tmp_path, 
     assert receipt["possible_dual_run_acknowledged"] is True
     assert LocalSandboxStore(target, "sandbox-default").status()["status"] == "PAUSED"
     assert SandboxMultiAgentStore(target, "sandbox-default").status()["autopilot"]["enabled"] is False
+
+
+def test_cold_restore_failure_does_not_publish_or_touch_original_archive(tmp_path, monkeypatch):
+    from aq_next.persistence import sandbox_profile_transfer as transfer
+
+    source, target, bundle = (tmp_path / name for name in ("source", "target", "local-copy.zip"))
+    _seed_profile(source)
+    exported = transfer.export_sandbox_profile(source, bundle)
+    assert exported["encrypted"] is False and "安全本地介质" in exported["storage_warning"]
+    assert exported["execution_exclusivity_established"] is False
+    if os.name != "nt":
+        assert bundle.stat().st_mode & 0o077 == 0
+    original = bundle.read_bytes()
+    source_ledger = (source / transfer.LEDGER).read_bytes()
+    checker = transfer._cold_manual_target
+
+    def refuse(stage, transfer_id):
+        assert not target.exists()
+        checker(stage, transfer_id)
+        raise transfer.SandboxTransferError("SANDBOX_TRANSFER_COLD_REOPEN_FAILED")
+
+    monkeypatch.setattr(transfer, "_cold_manual_target", refuse)
+    with pytest.raises(transfer.SandboxTransferError, match="COLD_REOPEN_FAILED"):
+        transfer.import_sandbox_profile(bundle, target)
+    assert not target.exists() and not list(tmp_path.glob(".sandbox-import-*"))
+    assert bundle.read_bytes() == original and (source / transfer.LEDGER).read_bytes() == source_ledger

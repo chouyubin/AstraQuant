@@ -149,6 +149,9 @@ def _projection(control: dict | None) -> dict:
         "reason_code": _PHASE_ERRORS[control["phase"]] if control else None,
         "target_request_sha256": control["request_sha256"] if control else None,
         "package_sha256": control["package_sha256"] if control else None,
+        "activation_evidence": ("VERIFIED_LOCAL_RESTORE_COMPLETION" if control and control["phase"] == "TARGET_READY"
+                                else "NOT_ESTABLISHED" if control else "NOT_A_TRANSFER"),
+        "offline_copy_exclusivity_established": False,
     }
 
 

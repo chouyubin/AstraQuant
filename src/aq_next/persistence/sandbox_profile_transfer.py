@@ -39,6 +39,7 @@ _PAPER_ONLY = frozenset({
 })
 _MAX_FILE = 192 * 1024 * 1024
 _MAX_BUNDLE = 512 * 1024 * 1024
+_STORAGE_WARNING = "明文档案：仅保存在自己控制的安全本地介质。勿放进网盘、共享位置或发送给他人。"
 _REF = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 
 
@@ -251,18 +252,29 @@ def _validate_files(profile: Path, files: dict[str, bytes]) -> dict:
     return facts
 
 
+def _portable_team(raw):
+    team = _json(raw, "TEAM_INVALID")
+    # Grants are local authorization, not research history. Older bundles
+    # cannot carry authorization into the destination either.
+    team.pop("cloud_grant", None)
+    team["cloud_grants"] = []
+    return team
+
+
 def _read_source(profile: Path, lease: ProfileLease) -> dict[str, bytes]:
     files = {}
     for name in (LEDGER, TEAM):
         path = _path(profile, name)
         if name == TEAM and not os.path.lexists(path):
             from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
-            files[name] = json.dumps(SandboxMultiAgentStore(profile, ACCOUNT)._load_unlocked()).encode("utf-8")
+            raw = json.dumps(SandboxMultiAgentStore(profile, ACCOUNT)._load_unlocked()).encode("utf-8")
+            files[name] = json.dumps(_portable_team(raw), ensure_ascii=False).encode("utf-8")
             continue
         assert_regular_owned_file(path)
         if path.stat().st_size > _MAX_FILE:
             _fail("SIZE_LIMIT")
-        files[name] = path.read_bytes()
+        raw = path.read_bytes()
+        files[name] = json.dumps(_portable_team(raw), ensure_ascii=False).encode("utf-8") if name == TEAM else raw
     for name in (WORKSPACE, DOCUMENTS):
         raw = _sqlite_snapshot(_path(profile, name))
         if raw:
@@ -302,16 +314,19 @@ def export_sandbox_profile(profile_root: str | os.PathLike[str], bundle_path: st
         manifest = {
             "schema": SCHEMA, "account_id": ACCOUNT, "transfer_id": transfer_id, "captured_at": exported_at,
             "target_state": "PAUSED_MANUAL", "wechat": "REBIND_REQUIRED",
-            "contains_unencrypted_conversations": True, "files": records, "facts": facts,
+            "contains_unencrypted_conversations": True, "storage_use": "PRIVATE_LOCAL_MEDIA",
+            "execution_exclusivity_established": False, "files": records, "facts": facts,
         }
         if sum(len(raw) for raw in files.values()) > _MAX_BUNDLE:
             _fail("SIZE_LIMIT")
         temporary = bundle.with_name(bundle.name + "." + secrets_token() + ".tmp")
         try:
-            with zipfile.ZipFile(temporary, "x", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-                for name, raw in sorted(files.items()):
-                    archive.writestr(name, raw)
-                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+                    for name, raw in sorted(files.items()):
+                        archive.writestr(name, raw)
+                    archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8"))
             assert_regular_owned_file(temporary)
             if temporary.stat().st_size > _MAX_BUNDLE:
                 _fail("SIZE_LIMIT")
@@ -327,7 +342,8 @@ def export_sandbox_profile(profile_root: str | os.PathLike[str], bundle_path: st
     return {"status": "EXPORTED", "bundle": str(bundle), "facts": manifest["facts"],
             "transfer_id": manifest["transfer_id"], "exported_at": manifest["captured_at"],
             "target_state": "PAUSED_MANUAL", "wechat": "REBIND_REQUIRED",
-            "encrypted": False, "old_source": "PAUSED_AUTOPILOT_OFF_WECHAT_DISABLED"}
+            "encrypted": False, "storage_warning": _STORAGE_WARNING,
+            "execution_exclusivity_established": False, "old_source": "PAUSED_AUTOPILOT_OFF_WECHAT_DISABLED"}
 
 
 def secrets_token() -> str:
@@ -380,7 +396,7 @@ def import_sandbox_profile(bundle_path: str | os.PathLike[str], target_root: str
     if target == bundle or target == bundle.parent:
         _fail("TARGET_INVALID")
     stage = parent / (".sandbox-import-" + uuid.uuid4().hex)
-    stage.mkdir()
+    stage.mkdir(mode=0o700)
     lease = None
     published = False
     try:
@@ -398,7 +414,7 @@ def import_sandbox_profile(bundle_path: str | os.PathLike[str], target_root: str
         ledger["version"] = int(ledger.get("version", 1)) + (not was_paused)
         path = _path(stage, LEDGER)
         path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        team = _json(files[TEAM], "TEAM_INVALID")
+        team = _portable_team(files[TEAM])
         team["autopilot"]["enabled"] = False
         team["autopilot"]["execution_mode"] = "SEMI_AUTO"
         team["transfer_control"] = {
@@ -417,6 +433,7 @@ def import_sandbox_profile(bundle_path: str | os.PathLike[str], target_root: str
             _fail("HISTORY_MISMATCH")
         lease.close()
         lease = None
+        _cold_manual_target(stage, manifest["transfer_id"])
         if os.path.lexists(target):
             _fail("TARGET_OCCUPIED")
         from aq_next.persistence.profile_restore_stage import _publish_no_replace
@@ -428,21 +445,32 @@ def import_sandbox_profile(bundle_path: str | os.PathLike[str], target_root: str
         if not published and os.path.lexists(stage):
             import shutil
             shutil.rmtree(stage)
-    # Cold reopen through application stores after publication, with the target lease released.
-    from aq_next.local_sandbox_paper import LocalSandboxStore
-    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
-
-    cold_ledger = LocalSandboxStore(target, ACCOUNT).status()
-    cold_team = SandboxMultiAgentStore(target, ACCOUNT).status()
-    if (cold_ledger["status"] != "PAUSED" or cold_team["autopilot"]["enabled"]
-            or cold_team["autopilot"]["execution_mode"] != "SEMI_AUTO"
-            or cold_team.get("transfer_control", {}).get("state") != "RECEIVED_MANUAL"):
-        _fail("COLD_REOPEN_FAILED")
     return {"status": "IMPORTED", "target": str(target), "facts": facts,
             "transfer_id": manifest["transfer_id"],
             "target_state": "PAUSED_MANUAL", "wechat": "REBIND_REQUIRED",
+            "encrypted": False, "storage_warning": _STORAGE_WARNING,
+            "execution_exclusivity_established": False, "activation_decision": "COLD_VALIDATED_PAUSED",
             "old_source_may_still_run": True,
             "requires_explicit_reacquire": True}
+
+
+def _cold_manual_target(stage, transfer_id):
+    """Cold-open before making any target directory visible."""
+    from aq_next.local_sandbox_paper import LocalSandboxStore, chat_projection
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+    if (stage / "personal-weixin").exists():
+        _fail("WEIXIN_MUST_REBIND")
+    with ProfileLease.acquire(stage), chat_projection():
+        cold_ledger = LocalSandboxStore(stage, ACCOUNT).status()
+        cold_team = SandboxMultiAgentStore(stage, ACCOUNT).status()
+        control = cold_team.get("transfer_control") or {}
+        if (cold_ledger["status"] != "PAUSED" or cold_team["autopilot"]["enabled"]
+                or cold_team["autopilot"]["execution_mode"] != "SEMI_AUTO"
+                or control.get("state") != "RECEIVED_MANUAL" or control.get("transfer_id") != transfer_id
+                or control.get("old_device_may_still_run") is not True
+                or control.get("requires_explicit_reacquire") is not True):
+            _fail("COLD_REOPEN_FAILED")
 
 
 def reacquire_sandbox_execution(profile_root: str | os.PathLike[str], transfer_id: str) -> dict:
@@ -467,7 +495,8 @@ def reacquire_sandbox_execution(profile_root: str | os.PathLike[str], transfer_i
         _fail("REACQUIRE_VERIFY_FAILED")
     return {"status": "REACQUIRED_MANUAL", "transfer_id": transfer_id,
             "account_id": ACCOUNT, "autopilot_enabled": False,
-            "possible_dual_run_acknowledged": True}
+            "possible_dual_run_acknowledged": True, "execution_exclusivity_established": False,
+            "activation_decision": "REACQUIRED_MANUAL_ONLY"}
 
 
 def cli_main(argv=None) -> int:

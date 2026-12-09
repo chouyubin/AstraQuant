@@ -108,7 +108,7 @@ def test_authority_failure_is_not_treated_as_no_transfer(retired, monkeypatch, c
     assert all(len(item["frames"]) <= 5 for item in payload["chain"])
 
 
-def test_open_failure_logs_bounded_metadata_without_exception_text(retired, capsys):
+def test_open_failure_logs_bounded_metadata_without_exception_text(retired, capsys, tmp_path):
     app, _ = retired
     app._require_restore_clear = lambda: None
     app._lock = nullcontext()
@@ -117,7 +117,8 @@ def test_open_failure_logs_bounded_metadata_without_exception_text(retired, caps
     app._assert_profile = lambda: None
     app._require_transfer_execution = lambda: None
     app._paper_application = None
-    app._profile_dir = "."
+    app._profile_dir = tmp_path
+    app._config6_data_source_settings_instance = None
     app._partial_resource_close_cursor = None
     app.account_configuration = lambda: {
         "status": "CONFIGURED",
