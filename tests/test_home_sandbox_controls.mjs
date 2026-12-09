@@ -227,3 +227,49 @@ test('sandbox Home unlocks 1m minute chart and renders Ping An priority daily + 
     __resetHomeRuntimeForTest();
   }
 });
+
+
+test('SSE terminal business error precedes identity checks and remains in its originating conversation', async () => {
+  const { streamHomeSandboxChat } = await import('../src/aq_next/static/js/views/home.js');
+  const { executeSandboxUnifiedChat, renderSandboxMultiAgentStream, resetLocalSandboxUiState } =
+    await import('../src/aq_next/static/js/views/local-sandbox.js');
+  const state = sandboxUiState();
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let mode = 'business';
+  globalThis.fetch = async (path, options) => {
+    if (path === '/api/workbench') return Response.json(state);
+    assert.equal(path, '/api/local-sandbox/chat/stream');
+    const payload = JSON.parse(options.body);
+    calls.push(payload);
+    const result = mode === 'business' ? { error_code: 'SANDBOX_NOT_ENABLED' }
+      : { thread_id: mode === 'thread' ? 'another-thread' : payload.thread_id,
+          command_key: mode === 'command' ? 'another-command' : payload.command_key,
+          kind: 'STATUS', summary: '隔离成功回显' };
+    return new Response('event: final\ndata: ' + JSON.stringify({ type: 'final', result }) + '\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  };
+  const send = () => executeSandboxUnifiedChat({ threadId: 'origin', message: '查询持仓', transport: streamHomeSandboxChat });
+  const view = (threadId) => renderSandboxMultiAgentStream(state, { threadId, threadMessages: [] });
+  try {
+    assert.equal(await send(), null);
+    assert.match(view('origin'), /SANDBOX_NOT_ENABLED/);
+    assert.doesNotMatch(view('origin'), /SANDBOX_THREAD_RESPONSE_INVALID/);
+    assert.doesNotMatch(view('another-thread'), /SANDBOX_NOT_ENABLED/);
+    assert.doesNotMatch(view(undefined), /SANDBOX_NOT_ENABLED/);
+    for (const mismatch of ['thread', 'command']) {
+      mode = mismatch;
+      assert.equal(await send(), null);
+      assert.match(view('origin'), /SANDBOX_THREAD_RESPONSE_INVALID/);
+      assert.doesNotMatch(view('origin'), /隔离成功回显/);
+    }
+    mode = 'success';
+    const response = await send();
+    assert.equal(response.summary, '隔离成功回显');
+    assert.equal(calls.length, 4); // One transport call per explicit send.
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetLocalSandboxUiState();
+  }
+});

@@ -1712,7 +1712,7 @@ export function renderSandboxMultiAgentStream(state, { renderMarkdown, threadId,
 
   const canRetryChat = Boolean(sandboxLastFailedRequest && !sandboxGrantRetry
     && (!threaded || sandboxLastFailedRequest.thread_id === threadId));
-  const errMarkup = sandboxTeamError && (!threaded || sandboxErrorThreadId === threadId)
+  const errMarkup = sandboxTeamError && sandboxErrorThreadId === threadId
     ? `<div class="lock-hint sandbox-retry-row" role="status"><span>${esc(sandboxTeamError)}</span>${sandboxGrantRetry
       ? `<button class="btn btn-sm" type="button" data-act="sandbox-authorize-retry">授权并重发</button><span class="field-hint">允许 ${esc(sandboxGrantRetry.model)} 读取沙盒脱敏上下文（桌面与已绑定微信共享）。</span>`
       : canRetryChat ? `<button class="btn btn-sm" type="button" data-act="sandbox-retry-last-chat">一键重试</button>` : ''}</div>`
@@ -1847,6 +1847,14 @@ async function dispatchSandboxRequest(payload, { onStateChange, sourceCard, succ
     const originSymbol = sandboxLastMarketContext.symbol;
     const result = await (transport || dispatchSandboxChat)(payload);
     if (result === null) return null;
+    // A terminal error belongs to this transport call, not to a response card.
+    // Only successful cards may assert a conversation or command identity.
+    if (result && (Object.hasOwn(result, 'error_code') || (!result.kind && Object.hasOwn(result, 'error')))) {
+      const rawCode = result.error_code ?? result.code ?? result.error;
+      const code = typeof rawCode === 'string' && /^[A-Z][A-Z0-9_]{2,95}$/.test(rawCode)
+        ? rawCode : 'SANDBOX_CHAT_STREAM_FAILED';
+      throw Object.assign(new Error(code), { code, sandboxTerminal: true });
+    }
     if (payload.thread_id && (result?.thread_id !== payload.thread_id || result.command_key !== payload.command_key)) {
       throw new Error('SANDBOX_THREAD_RESPONSE_INVALID');
     }
@@ -1872,9 +1880,13 @@ async function dispatchSandboxRequest(payload, { onStateChange, sourceCard, succ
     }
     return result;
   } catch (error) {
-    if (sourceCard) sourceCard.error = sandboxErrorMessage(error);
+    const label = sandboxErrorMessage(error);
+    const code = error?.body?.error_code || (error?.sandboxTerminal ? error.code : null);
+    const message = code && label !== code && /^[A-Z][A-Z0-9_]{2,95}$/.test(code)
+      ? `${label}（${code}）` : label;
+    if (sourceCard) sourceCard.error = message;
     else {
-      sandboxTeamError = sandboxErrorMessage(error);
+      sandboxTeamError = message;
       if ((error.code || error.body?.error) === 'SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED' && payload.model && payload.connection_id && payload.service_id) {
         const { model, connection_id, service_id } = payload;
         sandboxGrantRetry = { model, connection_id, service_id, request: payload };

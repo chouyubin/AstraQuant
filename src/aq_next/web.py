@@ -930,6 +930,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    @staticmethod
+    def _sandbox_chat_error(exc):
+        code = getattr(exc, "code", None)
+        if code is None and isinstance(exc, ValueError):
+            code = str(exc)
+        if not (isinstance(code, str) and re.fullmatch(
+            r"(?:SANDBOX|HOME|MODEL|DISPATCH|PROFILE|PAPER|ACCOUNT|STRATEGY_MESSAGES)_[A-Z0-9_]{1,80}", code,
+        )):
+            code = "SANDBOX_CHAT_REQUEST_INVALID" if isinstance(exc, ValueError) else "SANDBOX_CHAT_STREAM_FAILED"
+        status = (404 if code in {"SANDBOX_ORDER_NOT_FOUND", "SANDBOX_POSITION_NOT_FOUND", "HOME_THREAD_NOT_FOUND"}
+                  else 409 if code in {"SANDBOX_NOT_ACTIVE", "SANDBOX_NOT_ENABLED", "SANDBOX_T1_LOCKED",
+                                      "SANDBOX_INSUFFICIENT_CASH", "SANDBOX_INSUFFICIENT_POSITION",
+                                      "SANDBOX_ORDER_NOT_CANCELLABLE"} or code.endswith("_CONFLICT")
+                  else 400 if code.endswith(("_INVALID", "_REQUIRED"))
+                  else 503 if code == "SANDBOX_CHAT_STREAM_FAILED" else 422)
+        return status, {"error_code": code, "error": code, "code": code}
+
+    def _sandbox_chat_post(self):
+        try:
+            return self._send(200, encode(self.workbench.execute("local_sandbox_dispatch", self._payload)))
+        except Exception as exc:
+            return self._send(*self._sandbox_chat_error(exc))
+
     def _sandbox_chat_stream(self):
         from aq_next.providers.budgeted import RequestCancellation
         from aq_next.sandbox_agent_runtime import AgentCancelled, agent_stream
@@ -958,13 +981,9 @@ class Handler(BaseHTTPRequestHandler):
                 events.put({"type": "final", "result": result})
             except AgentCancelled:
                 events.put({"type": "cancelled"})
-            except (LocalSandboxError, ValueError) as exc:
-                code = getattr(exc, "code", str(exc))
-                if not isinstance(code, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", code) is None:
-                    code = "SANDBOX_CHAT_REQUEST_INVALID"
-                events.put({"type": "final", "result": {"error": code, "code": code}})
-            except Exception:
-                events.put({"type": "final", "result": {"error": "SANDBOX_CHAT_STREAM_FAILED"}})
+            except Exception as exc:
+                _, envelope = self._sandbox_chat_error(exc)
+                events.put({"type": "final", "result": envelope})
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -3082,11 +3101,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._risk_policy_confirm()
         if path == "/api/local-sandbox/chat/stream":
             return self._sandbox_chat_stream()
+        if path in {"/api/local-sandbox/chat/dispatch", "/api/workbench/local_sandbox_dispatch"}:
+            return self._sandbox_chat_post()
         workbench_routes = {
             "/api/workbench/manual_order/preview": "manual_order_preview",
             "/api/workbench/manual_order/confirm": "manual_order_preview_confirm",
             "/api/local-sandbox/cloud-grant": "local_sandbox_cloud_grant",
-            "/api/local-sandbox/chat/dispatch": "local_sandbox_dispatch",
             "/api/local-sandbox/symbols/resolve": "local_sandbox_symbols_resolve",
             "/api/local-sandbox/watchlist": "local_sandbox_watchlist",
             "/api/local-sandbox/strategies": "local_sandbox_strategies",

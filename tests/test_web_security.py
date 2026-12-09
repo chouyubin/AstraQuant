@@ -44,11 +44,13 @@ def test_cross_site_posts_dns_rebinding_and_invalid_json_are_rejected(tmp_path, 
         denied({"Content-Type": "application/json", "X-AQN-CSRF": web._CSRF_TOKEN, "Host": "attacker.example"}, 403)
         denied({"Content-Type": "application/json", "X-AQN-CSRF": web._CSRF_TOKEN}, 400, b'[')
         denied({"Content-Type": "text/plain", "X-AQN-CSRF": web._CSRF_TOKEN}, 415)
-        with urlopen(root + "/", timeout=2) as response:
-            assert "connect-src 'none'" in response.headers["Content-Security-Policy"]
-            assert "form-action 'none'" in response.headers["Content-Security-Policy"]
-        with urlopen(root + "/?mode=paper", timeout=2) as response:
-            assert "script-src 'self'" in response.headers["Content-Security-Policy"]
+        # The retired offline entry now redirects to the same protected desktop.
+        for entry in ("/", "/?mode=offline"):
+            with urlopen(root + entry, timeout=2) as response:
+                assert response.geturl() == root + "/app/?mode=paper"
+                policy = response.headers["Content-Security-Policy"]
+                assert "connect-src 'self'" in policy and "frame-ancestors 'none'" in policy
+                assert "script-src 'self'" in policy and "base-uri 'none'" in policy
         assert web.SERVICE.llm_settings.config().provider_type == "offline-demo"
     finally:
         server.shutdown(); server.server_close(); thread.join()
@@ -409,3 +411,62 @@ def test_profile_bound_http_restore_routes_defer_safety_actions_to_original_owne
         thread.join()
         app.close()
         lease.close()
+
+
+@pytest.mark.parametrize(("failure_kind", "expected_status", "code"), [
+    ("business", 409, "SANDBOX_NOT_ENABLED"),
+    ("validation", 400, "SANDBOX_CHAT_MESSAGE_INVALID"),
+    ("unexpected", 503, "SANDBOX_CHAT_STREAM_FAILED"),
+    ("success", 200, None),
+])
+def test_sandbox_stream_and_post_share_safe_terminal_contract(monkeypatch, failure_kind, expected_status, code):
+    from aq_next import web
+    from aq_next.local_sandbox_paper import LocalSandboxError
+    from aq_next.desktop import start_backend
+
+    calls = []
+    payload = {"thread_id": "thread-fixture", "command_key": "command-fixture", "message": "查询持仓"}
+    success = {"thread_id": payload["thread_id"], "command_key": payload["command_key"],
+               "kind": "STATUS", "summary": "隔离结果"}
+    marker = r"C:\Users\private\model key=fixture"
+
+    class Controlled:
+        def execute(self, action, body):
+            assert action == "local_sandbox_dispatch" and body == payload
+            calls.append(action)
+            if failure_kind == "business":
+                raise LocalSandboxError(code, marker)
+            if failure_kind == "validation":
+                raise ValueError(code)
+            if failure_kind == "unexpected":
+                raise RuntimeError(marker)
+            return success
+
+    monkeypatch.setattr(web, "WORKBENCH", Controlled())
+    backend = start_backend(handler=web.Handler)
+    try:
+        def post(path):
+            try:
+                return urlopen(Request(backend.url.rstrip("/") + path, data=json.dumps(payload).encode(), headers={
+                    "Content-Type": "application/json", "X-AQN-CSRF": web._CSRF_TOKEN,
+                }), timeout=4)
+            except HTTPError as error:
+                return error
+
+        with post("/api/local-sandbox/chat/dispatch") as response:
+            assert response.status == expected_status
+            body = json.load(response)
+        with post("/api/local-sandbox/chat/stream") as response:
+            assert response.status == 200 and response.headers["Content-Type"].startswith("text/event-stream")
+            frames = [json.loads(line.removeprefix("data: ")) for line in response.read().decode().splitlines()
+                      if line.startswith("data: ")]
+        [final] = [frame for frame in frames if frame["type"] == "final"]
+        assert final["result"] == body
+        if code:
+            assert body == {"error_code": code, "error": code, "code": code}
+            assert marker not in repr(frames)
+        else:
+            assert body == success
+        assert calls == ["local_sandbox_dispatch"] * 2
+    finally:
+        backend.close()
