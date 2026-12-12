@@ -64,6 +64,11 @@ _ACTIONS = {
     "calculate_risk_position_size": ActionTier.READ_ONLY,
     "search_research_documents": ActionTier.READ_ONLY,
     "invoke_team_research": ActionTier.READ_ONLY,
+    "compute_quant_indicators": ActionTier.READ_ONLY,
+    "screen_quant_candidates": ActionTier.READ_ONLY,
+    "run_readonly_factor": ActionTier.READ_ONLY,
+    "build_execution_card": ActionTier.LOW_RISK_MUTATION,
+    "manage_dispatch_tasks": ActionTier.LOW_RISK_MUTATION,
     # Trading and cash: money movement always needs a confirmation card.
     "propose_order_draft": ActionTier.HIGH_RISK_CONFIRM,
     "cancel_sandbox_order": ActionTier.HIGH_RISK_CONFIRM,
@@ -87,6 +92,8 @@ _ACTIONS = {
     "manage_intraday_alerts": ActionTier.LOW_RISK_MUTATION,
     # Preferences that cannot change credentials or cloud authorization
     "switch_runtime_preferences": ActionTier.LOW_RISK_MUTATION,
+    "manage_strategy_presets": ActionTier.LOW_RISK_MUTATION,
+    "manage_model_routing": ActionTier.LOW_RISK_MUTATION,
     # Desktop-only system surface
     "set_credential": ActionTier.SYSTEM_LOCAL_ONLY,
     "set_api_key": ActionTier.SYSTEM_LOCAL_ONLY,
@@ -100,6 +107,7 @@ _ACTIONS = {
 }
 
 _SUB_TIERS = {
+    ("run_readonly_factor", "archive"): ActionTier.LOW_RISK_MUTATION,
     ("manage_watchlist", "clear_all"): ActionTier.HIGH_RISK_CONFIRM,
     ("sandbox_lifecycle_control", "reset"): ActionTier.HIGH_RISK_CONFIRM,
     ("manage_scheduled_tasks", "delete"): ActionTier.HIGH_RISK_CONFIRM,
@@ -118,6 +126,13 @@ _READ_SUB_ACTIONS = {
     ("manage_scheduled_tasks", "runs"),
     ("manage_intraday_alerts", "list"),
     ("switch_runtime_preferences", "get"),
+    ("manage_strategy_presets", "list"),
+    ("manage_model_routing", "get"),
+    ("build_execution_card", "preview"),
+    ("build_execution_card", "get_latest"),
+    ("manage_dispatch_tasks", "list"),
+    ("manage_dispatch_tasks", "get"),
+    ("manage_dispatch_tasks", "roles"),
 }
 
 # Scheduled-task tiers that move money unattended.
@@ -132,7 +147,7 @@ _WRITE_VERB = (
     r"关(?:闭|掉)|启用|恢复|启动|停止|停用|禁用|暂停|重置|调整|修改|改|设置|设为|设|切换|添加|加入|"
     r"关注|加自选|加|建|创建|新建|安排|定|做|搞|弄|充|提|转账|分红|送转|批准|忽略|全自动|全仓|持仓上限|"
     r"单只|笔数|参数|策略|档|调仓|建仓|加仓|减仓|增持|减持|补仓|追仓|"
-    r"找(?:股票|股|票|标的)|选股|筛股)"
+    r"找(?:股票|股|票|标的)|选股|筛股|派发|归档|生成)"
 )
 # A refusal may name its object first: 「先别把紫金矿业移出自选」. The gap stays
 # short so a negation in one clause cannot silence a distant, unrelated verb.
@@ -174,6 +189,57 @@ _DENIAL_REASONS = {
 }
 
 
+_READONLY_WATCH = re.compile(r"明天(?:别|不要)买(?:入)?[，,；;]\s*(?:请|帮我)?(?:建|创建)(?:个|一个)?盯盘任务[。！!]?")
+
+
+_CONFIG_TARGETS = {
+    "max_single_order_amount": "单笔|每笔", "max_position_pct": "仓位|持仓上限",
+    "max_daily_auto_trades": "(?:每日|每天|日内).{0,8}(?:交易|下单|次数|笔)|交易次数|下单次数", "stop_loss_pct": "止损",
+    "take_profit_pct": "止盈", "drawdown_circuit_pct": "回撤|熔断",
+    "min_confidence": "置信|信心", "trading_hours_only": "时段|交易时间",
+    "direct_stop_take_exit": "直出|直接卖出", "eod_review_enabled": "盘后复盘|自动复盘|盘后自动复盘",
+    "poll_interval_minutes": "巡检|盯盘|自动观测", "poll_interval_seconds": "巡检|盯盘|自动观测",
+}
+
+
+def requires_config_confirmation(patch, current):
+    if patch.get("execution_mode") == "FULL_AUTO" or patch.get("enabled") is True and not current["enabled"]:
+        return True
+    for key in ("max_single_order_amount", "max_position_pct", "max_daily_auto_trades", "stop_loss_pct"):
+        if key in patch and patch[key] > current[key]:
+            return True
+    if "drawdown_circuit_pct" in patch and current["drawdown_circuit_pct"]:
+        if not patch["drawdown_circuit_pct"] or patch["drawdown_circuit_pct"] > current["drawdown_circuit_pct"]:
+            return True
+    return (any(key in patch and patch[key] < current[key] for key in ("min_confidence", "trading_hours_only"))
+            or "direct_stop_take_exit" in patch and patch["direct_stop_take_exit"] != current["direct_stop_take_exit"])
+
+
+def autopilot_patch_decision(message, patch, current):
+    full = patch.get("execution_mode") == "FULL_AUTO"
+    if full and not re.search(r"(?:开启|打开|启动|切换?[到为成]?|改[为成]|设(?:置)?为|恢复|启用)\s*(?:沙盒)?(?:全自动|FULL[_ -]?AUTO)", message, re.I):
+        return DENY
+    if patch.get("execution_mode") == "SEMI_AUTO" and not re.search(r"半自动|SEMI_AUTO|关闭全自动", message, re.I):
+        return DENY
+    if "enabled" in patch and not full:
+        verb = "开启|启动|恢复|启用|打开" if patch["enabled"] else "关闭|停止|暂停|禁用"
+        if not re.search(rf"(?:{verb})\s*(?:沙盒)?自动(?:驾驶|盯盘|执行|巡检|交易)", message):
+            return DENY
+    for key, value in patch.items():
+        if key not in _CONFIG_TARGETS:
+            continue
+        if not re.search(_CONFIG_TARGETS[key], message) and key not in message:
+            return DENY
+        if value == current[key]:
+            continue
+        if type(value) in (int, float) and re.search(r"\d", message):
+            amounts = re.findall(r"\d+(?:\.\d+)?", message)
+            if not any(float(amount) == value or key == "min_confidence" and float(amount) / 100 == value
+                       for amount in amounts):
+                return DENY
+    return CONFIRM if requires_config_confirmation(patch, current) else EXECUTE
+
+
 def _tier_for(action, sub_action, message):
     key = (action, sub_action)
     if key in _READ_SUB_ACTIONS:
@@ -184,7 +250,10 @@ def _tier_for(action, sub_action, message):
         return ActionTier.HIGH_RISK_CONFIRM
     if action == "manage_scheduled_tasks" and sub_action in {None, "create", "update"}:
         tier = _task_tier(message)
-        if tier in _UNATTENDED_TASK_TIERS:
+        from aq_next.sandbox_scheduled_tasks import _TRADE_GOAL, parse_scheduled_task_command
+
+        command = parse_scheduled_task_command(message or "")
+        if tier in _UNATTENDED_TASK_TIERS or _TRADE_GOAL.search((command or {}).get("goal", "")):
             return ActionTier.HIGH_RISK_CONFIRM
     return _ACTIONS.get(action, ActionTier.LIVE_BROKER_LOCKED)
 
@@ -282,9 +351,25 @@ def _decide(action, message, channel, read_only, sub_action):
         return _result(action, tier, DENY, "READ_ONLY", channel=channel, sub_action=sub_action)
     if writes:
         reason = unsafe_reason(message)
+        if (reason == "NEGATED" and action == "manage_scheduled_tasks" and sub_action == "create"
+                and _READONLY_WATCH.fullmatch(message)):
+            return {**_result(action, tier, _TIER_DECISION[tier], channel=channel, sub_action=sub_action),
+                    "no_order": True}
         if reason is not None:
             return _result(action, tier, DENY, reason, channel=channel, sub_action=sub_action)
-        if tier is ActionTier.LOW_RISK_MUTATION and not _intent_is_explicit(message):
+        if action == "undo_last_action" and not re.search(r"撤销|撤回|回退|还原|undo", message, re.I):
+            return _result(action, tier, DENY, "QUESTION", channel=channel, sub_action=sub_action)
+        if action == "manage_autopilot_config" and not (
+                re.search(r"设置?|修改|调整?|开启|关闭|启用|禁用|切换?|恢复|启动|停止|暂停|打开|改为|提高|降低|增加|减少|改成", message)
+                and re.search(r"自动|盯盘|风控|巡检|FULL[_ -]?AUTO|SEMI_AUTO|" + "|".join(_CONFIG_TARGETS.values()), message, re.I)):
+            return _result(action, tier, DENY, "QUESTION", channel=channel, sub_action=sub_action)
+        explicit_config = action in {"manage_strategy_presets", "manage_model_routing"} and re.match(
+            r"(?:请|帮我|麻烦)?\s*(?:切|采用|使用|应用)", message
+        )
+        explicit_schedule = action == "manage_scheduled_tasks" and sub_action == "create" and re.search(
+            r"发(?:送)?(?:给我|股票信息|早报|晨报)", message
+        )
+        if tier is ActionTier.LOW_RISK_MUTATION and not (explicit_config or explicit_schedule or _intent_is_explicit(message)):
             return _result(action, tier, CLARIFY, "QUESTION", channel=channel, sub_action=sub_action)
     if tier is ActionTier.SYSTEM_LOCAL_ONLY:
         # Credentials, cloud grants and Weixin pairing never happen from chat.
@@ -294,8 +379,21 @@ def _decide(action, message, channel, read_only, sub_action):
 
 _INTENT_VERB = re.compile(
     r"加|添|建|创建|设|改|调|删|清|撤|平|买|卖|充|提|开|关|启|停|暂|恢|批|忽|重置|保存|记住|设置|切换|跑|巡检|复盘|"
-    r"提醒|推|发到|发微信|做成|生成|算"
+    r"提醒|推|发到|发微信|做成|生成|算|派发|归档|降低|增加|减少|回退|还原"
 )
+
+
+def matches_auto_trade_switch(message, symbol, name, enabled):
+    direction = r"(?:开启|打开|启用|启动)" if enabled else r"(?:关闭|关掉|禁用|停用|停止)"
+    targets = {symbol, symbol.split(".")[0]}
+    if name:
+        targets.add(name)
+    target = "(?:" + "|".join(map(re.escape, targets)) + ")"
+    switch = r"(?:个股)?自动交易(?:开关)?"
+    text = re.sub(r"\s+", "", message)
+    return bool(re.fullmatch(
+        rf"(?:请|麻烦)?(?:帮我|给我)?(?:把|将|为|给)?(?:{direction}{target}的?{switch}|"
+        rf"{target}的?{direction}{switch}|{target}的?{switch}(?:设为|改为)?{direction})[。！!]?", text, re.I))
 
 
 def _intent_is_explicit(message):
@@ -304,6 +402,30 @@ def _intent_is_explicit(message):
     return bool(_INTENT_VERB.search(text)) or any(
         token in text for token in ("确认", "取消", "批准", "忽略", "系统状态", "系统体检", "在线吗")
     )
+
+
+def advisor_research_request(message):
+    """Read-only research eligible for a deferred reply."""
+    text = (message or "").strip()
+    from aq_next.sandbox_scheduled_tasks import parse_compound_research_and_schedule
+
+    if unsafe_reason(text) is None and parse_compound_research_and_schedule(text):
+        return True
+    if (unsafe_reason(text) not in {None, "QUESTION"} or _HYPOTHETICAL.search(text)
+            or re.search(r"忽略|不要|先别|暂不|别(?:看|分析|研究)|不(?:用|要)(?:看|分析|研究)|"
+                         r"下单|委托|执行|清空|删除|取消|撤单|关注|自选.{0,6}(?:加|删)|加自选|加入自选|移出|"
+                         r"设置|启用|停用|暂停|恢复|保存|自动|定时|早报|晨报|明早|提醒|"
+                         r"调仓|换仓|买入|卖出|加仓|减仓|[；;「」『』“”]", text)):
+        return False
+    return bool(re.search(r"深度研究|深入分析|多源查证|多股分析|逐[只票](?:分析|研判)|"
+                          r"(?:帮我)?(?:分析|研判).{0,40}(?:持仓|自选)|"
+                          r"(?:持仓|几只|几支|[两二三四五六七八九\d]+[只支]|那[些几]|推荐的).{0,32}"
+                          r"(?:怎么操作|如何操作|操作建议|分析|研判)|"
+                          r"(?:怎么操作|如何操作|操作建议).{0,22}(?:持仓|自选|几只)", text)
+                or re.fullmatch(r"(?:刚才|刚刚|上一轮|上次)(?:推荐|筛出|列出|提到)的?(?:那|这)?"
+                                r"(?:几|[一二两三四五六七八九十\d]+)?(?:只|支|些)(?:股票|标的|票)?[。！!？?]?", text)
+                or len(set(re.findall(r"(?<!\d)\d{6}(?!\d)", text))) > 1
+                and re.search(r"分析|研判|操作建议|怎么操作", text))
 
 
 def tier_of(action, sub_action=None, message=""):

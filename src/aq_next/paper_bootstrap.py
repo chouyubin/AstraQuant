@@ -1851,6 +1851,19 @@ class BootstrapApplication:
             )
         return self.close_attempt_status(close_id=close_id)
 
+    def _drain_profile_dispatch(self, timeout: float) -> bool:
+        from aq_next.agent_task_dispatch import drain_owned_dispatch_center
+        from aq_next.sandbox_scheduled_tasks import cancel_all_delivery_fallbacks
+
+        deadline = monotonic() + timeout
+        dispatch_drained = drain_owned_dispatch_center(
+            self._profile_dir, timeout=timeout, profile_lease=self._profile_lease,
+        )
+        fallbacks_drained = cancel_all_delivery_fallbacks(
+            profile_root=self._profile_dir, timeout=max(0.0, deadline - monotonic()),
+        )
+        return dispatch_drained and fallbacks_drained
+
     def _run_close_driver(self, generation: BootstrapCloseGeneration, deadline: CloseDeadline) -> None:
         def busy(reason, phase, pending=None):
             self._publish_close(
@@ -1858,11 +1871,29 @@ class BootstrapApplication:
                 deadline=deadline, generation=generation, worker_alive=True,
             )
 
+        def drain_workbench():
+            service = self._close_workbench
+            workbench = getattr(service, "_delegated_workbench", None) if service is not None else None
+            if workbench is None:
+                if not self._drain_profile_dispatch(min(15.0, deadline.remaining_seconds())):
+                    return "PAPER_CLOSE_DEADLINE"
+                from aq_next.sandbox_analytics import close_profile_risk_scans
+
+                if not close_profile_risk_scans(self._profile_dir, deadline.remaining_seconds()):
+                    return "PAPER_CLOSE_DEADLINE"
+                return None
+            drained = workbench.drain_workers_bounded(close_generation=generation, deadline=deadline)
+            if drained.state != "DRAINED":
+                return drained.reason_code or "BACKTEST_WORKERS_ACTIVE"
+            return None
+
         try:
             self._publish_close(
                 state="BUSY", phase="DRAINING_CALLS", reason=None,
                 deadline=deadline, generation=generation, worker_alive=True,
             )
+            # Cancel dispatch before waiting for its admitted Workbench calls to exit.
+            self._drain_profile_dispatch(0.0)
             if not self._close_admission.wait_for_external_quiescence(deadline, generation):
                 busy("BOOTSTRAP_CALLS_ACTIVE", "DRAINING_CALLS")
                 return
@@ -1873,15 +1904,10 @@ class BootstrapApplication:
                     busy(reason or "PAPER_PENDING_STATE_UNKNOWN", "PRECONDITION", pending)
                     return
 
-                service = self._close_workbench
-                workbench = getattr(service, "_delegated_workbench", None) if service is not None else None
-                if workbench is not None:
-                    drained = workbench.drain_workers_bounded(
-                        close_generation=generation, deadline=deadline
-                    )
-                    if drained.state != "DRAINED":
-                        busy(drained.reason_code or "BACKTEST_WORKERS_ACTIVE", "DRAINING_WORKBENCH")
-                        return
+                drain_reason = drain_workbench()
+                if drain_reason:
+                    busy(drain_reason, "DRAINING_WORKBENCH")
+                    return
 
                 safe, reason, pending = self._unopened_runtime_close_precondition()
                 if not safe:
@@ -1936,15 +1962,10 @@ class BootstrapApplication:
                 busy(progress.reason_code or "PAPER_ORDERS_PENDING", "DRAINING_PAPER", progress.pending_paper_orders)
                 return
 
-            service = self._close_workbench
-            workbench = getattr(service, "_delegated_workbench", None) if service is not None else None
-            if workbench is not None:
-                drained = workbench.drain_workers_bounded(
-                    close_generation=generation, deadline=deadline
-                )
-                if drained.state != "DRAINED":
-                    busy(drained.reason_code or "BACKTEST_WORKERS_ACTIVE", "DRAINING_WORKBENCH")
-                    return
+            drain_reason = drain_workbench()
+            if drain_reason:
+                busy(drain_reason, "DRAINING_WORKBENCH")
+                return
             progress = app.close_bounded(close_generation=generation, deadline=deadline)
             if progress.state != "CLOSED":
                 busy(progress.reason_code or "PAPER_CLOSE_DEADLINE", progress.phase, progress.pending_paper_orders)
@@ -6403,12 +6424,8 @@ class BootstrapApplication:
         return result
 
     def close(self) -> None:
-        try:
-            from aq_next.sandbox_multi_agent import stop_autopilot_workers
+        from aq_next.sandbox_analytics import close_profile_risk_scans
 
-            stop_autopilot_workers(self.profile_dir)
-        except Exception:
-            pass
         try:
             with self._close_admission.legacy_close(), self._profile_cut_authority_lock:
                 with self._lock:
@@ -6416,6 +6433,10 @@ class BootstrapApplication:
                         return
                     app = self._paper_application
                     resources = self._paper_resources
+                if not self._drain_profile_dispatch(15.0):
+                    raise RuntimeError("AGENT_TASK_DISPATCH_SHUTDOWN_BUSY")
+                if not close_profile_risk_scans(self._profile_dir, 15.0):
+                    raise RuntimeError("RISK_SCAN_SHUTDOWN_BUSY")
                 if app is not None:
                     app.close()
                 elif resources is not None:

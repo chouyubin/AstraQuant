@@ -262,45 +262,6 @@ class TeamRoleCompletion:
     logical_request_id: str
 
 
-DEFAULT_ROLE_SPECS: tuple[ResearchRoleSpec, ...] = (
-    ResearchRoleSpec(
-        "evidence_service", "程序证据服务", PROGRAM_SERVICE,
-        "确定性构造反证检查清单与缺数据局限，不发起模型调用",
-        (), 0, False, False,
-        ("INSTRUMENT", "RAW_PRICE", "RESEARCH_PRICE", "FINANCIAL", "EQUITY_EVENT", "CALENDAR", "POSITION_STATE"),
-        SCHEMA_NONE,
-    ),
-    ResearchRoleSpec(
-        "market_analyst", "行情分析师", MODEL,
-        "依据行情/日历/持仓只读视图给出方向性判断",
-        ("evidence_service",), 1, True, False,
-        ("INSTRUMENT", "RAW_PRICE", "RESEARCH_PRICE", "CALENDAR", "POSITION_STATE"),
-        SCHEMA_ROLE_ANALYSIS,
-    ),
-    ResearchRoleSpec(
-        "fundamental_analyst", "基本面分析师", MODEL,
-        "依据已披露财务证据评估基本面；缺财务证据时降级为 DATA_UNAVAILABLE",
-        ("evidence_service",), 2, False, True,
-        ("INSTRUMENT", "FINANCIAL"),
-        SCHEMA_ROLE_ANALYSIS,
-    ),
-    ResearchRoleSpec(
-        "counter_reviewer", "反证评审", MODEL,
-        "对前序证据与清单提出可证伪的反证条目",
-        ("evidence_service",), 3, True, False,
-        ("INSTRUMENT", "RAW_PRICE", "RESEARCH_PRICE", "FINANCIAL", "EQUITY_EVENT", "CALENDAR", "POSITION_STATE"),
-        SCHEMA_ROLE_COUNTER,
-    ),
-    ResearchRoleSpec(
-        "synthesizer", "综合", MODEL,
-        "在前序结论与反证条目之上给出最终意图，并显式引用反证条目",
-        ("market_analyst", "fundamental_analyst", "counter_reviewer"), 4, True, False,
-        ("INSTRUMENT", "RAW_PRICE", "POSITION_STATE"),
-        SCHEMA_ROLE_SYNTHESIS,
-    ),
-)
-
-
 V2_ROLE_SPECS: tuple[ResearchRoleSpec, ...] = (
     ResearchRoleSpec(
         "evidence_service", "程序证据服务", PROGRAM_SERVICE,
@@ -1088,19 +1049,21 @@ def _v2_role_usage(usages: list[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 class ResearchTeamRunner:
-    """Run the five-step research team against one immutable evidence snapshot."""
+    """Run the six-role research team against one immutable evidence snapshot."""
 
     def __init__(
         self,
         *,
         roles: tuple[ResearchRoleSpec, ...] | None = None,
         record_store: Any | None = None,
-        role_spec_version: str = "research-team-roles@1",
+        role_spec_version: str = ROLE_SPEC_VERSION,
         role_router: Any | None = None,
         news_dispatch_capability: Any | None = None,
         personal_research_context: Any | None = None,
         current_vintage_guard: Callable[[], None] | None = None,
     ) -> None:
+        if role_spec_version != ROLE_SPEC_VERSION:
+            raise ResearchTeamError(TEAM_ROLE_SPEC_INVALID, "retired or unsupported role specification")
         if current_vintage_guard is not None and (
             not callable(current_vintage_guard) or personal_research_context is not None
             or role_spec_version != ROLE_SPEC_VERSION or news_dispatch_capability is None
@@ -1108,7 +1071,7 @@ class ResearchTeamRunner:
             raise ResearchTeamError(TEAM_REQUIRED_EVIDENCE_UNAVAILABLE, "current-vintage authority is invalid")
         self._current_vintage_guard = current_vintage_guard
         if roles is None:
-            roles = V2_ROLE_SPECS if role_spec_version == ROLE_SPEC_VERSION else DEFAULT_ROLE_SPECS
+            roles = V2_ROLE_SPECS
         self._roles = tuple(roles)
         self._record_store = record_store
         self._role_spec_version = role_spec_version
@@ -1165,7 +1128,7 @@ class ResearchTeamRunner:
         return by_id
 
     @staticmethod
-    def _run_id(task: ResearchTask, role_spec_version: str = "research-team-roles@1") -> str:
+    def _run_id(task: ResearchTask, role_spec_version: str = ROLE_SPEC_VERSION) -> str:
         payload = {"task_id": task.task_id, "snapshot_ref": task.snapshot_id,
                    "strategy_version": task.strategy_version}
         if role_spec_version == ROLE_SPEC_VERSION:
@@ -3016,6 +2979,6 @@ __all__ = [
     "TeamRunRecord",
     "CounterEvidenceChecklist",
     "TeamRunResult",
-    "DEFAULT_ROLE_SPECS",
+    "V2_ROLE_SPECS",
     "ResearchTeamRunner",
 ]

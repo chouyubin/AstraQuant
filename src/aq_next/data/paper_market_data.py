@@ -238,6 +238,7 @@ if _MINUTE_SOURCE_RELOAD_ACTIVE:
     )
 
 from aq_next.data.akshare_free_market_data import AkshareAshareProvider, MinuteQuote
+from aq_next.data.freshness import assess_market_freshness
 from aq_next.data.free_market_data import (
     DailyQuote,
     EfinanceAshareProvider,
@@ -5886,7 +5887,10 @@ class ObservedPaperMarketData:
             if value is None:
                 raise PaperMarketDataError("PAPER_VALUATION_MARK_MISSING")
             event_time, mark = value
-            age = reading_after.upper - event_time
+            freshness = assess_market_freshness(
+                source=provider_id, observed_at=event_time, now=reading_after.upper,
+                max_age_seconds=300,
+            )
             try:
                 mark_price = Decimal(mark["price"])
             except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
@@ -5899,8 +5903,10 @@ class ObservedPaperMarketData:
                 raise PaperMarketDataError("PAPER_VALUATION_PRICE_INVALID")
             if event_time > reading_after.lower:
                 raise PaperMarketDataError("PAPER_VALUATION_MARK_FROM_FUTURE")
-            if age < timedelta(0) or age >= timedelta(seconds=300):
+            # Valuation expires at 300s exactly, retaining its stricter boundary.
+            if freshness["freshness_status"] != "FRESH" or freshness["age_seconds"] >= 300:
                 raise PaperMarketDataError("PAPER_VALUATION_MARK_STALE")
+            mark["freshness"] = freshness
             mark_rows.append(mark)
         body: dict[str, Any] = {
             "schema": "AQN-PAPER-VALUATION-MARKS/1",

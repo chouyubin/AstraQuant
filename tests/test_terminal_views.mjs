@@ -74,18 +74,34 @@ const { renderStrategy } = await import(new URL('views/strategy.js', root));
 const { renderTeam } = await import(new URL('views/team.js', root));
 const { renderLedger } = await import(new URL('views/ledger.js', root));
 const { renderSetup } = await import(new URL('views/setup.js', root));
+const { renderSandboxDispatchCard } = await import(new URL('views/local-sandbox.js', root));
+for (const action of ['update_config', 'undo_config']) {
+  const card = { kind: 'ACTION_CONFIRM', action, clientId: 'fixture', autopilot: { enabled: true }, summary: '<unsafe>' };
+  const markup = renderSandboxDispatchCard(card);
+  assert.match(markup, /确认(更新|撤销)模拟配置/);
+  assert.match(markup, /sandbox-action-confirm/);
+  assert.match(markup, /sandbox-dispatch-dismiss/);
+  assert.doesNotMatch(markup, /<unsafe>|确认沙盒模拟下单/);
+  assert.doesNotMatch(renderSandboxDispatchCard({ ...card, handled: '已取消' }), /sandbox-action-confirm/);
+}
 const { canAssembleAccount, canConfigureAccount, canControlRuntime, canSubmitResearch, isCreditAccount, normalizeState } = await import(new URL('workbench-state.js', root));
 const { when, stageBadge, marketErrorText } = await import(new URL('terminal/format.js', root));
 const terminalShell = fs.readFileSync(new URL('../src/aq_next/static/ui/terminal.html', import.meta.url), 'utf8');
-const mainNav = terminalShell.match(/<nav class="pillnav" id="nav"[\s\S]*?<\/nav>/)?.[0] || '';
-const primaryLinks = [...mainNav.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>([^<]+)<\/a>/g)]
-  .map(([, path, label]) => [label.trim(), path]);
-assert.deepEqual(primaryLinks, [
-  ['工作台', '/app/?mode=paper#/home'],
-  ['账本', '/app/?mode=paper#/ledger'],
-  ['历史', '/history.html'],
-  ['设置', '/app/?mode=paper#/quick'],
-], 'the primary navigation exposes the four current user entry points');
+assert.match(terminalShell, /<div\b[^>]*\bid="v3-app"/);
+assert.match(terminalShell, /<link\b[^>]*\bhref="\/design-system\/v3\.css"/);
+assert.match(terminalShell, /<script\b[^>]*\bsrc="\/js\/terminal\.js"/);
+assert.match(terminalShell, /<script\b[^>]*\bsrc="\/assets\/account-context\.js"/);
+const v3Shell = fs.readFileSync(new URL('v3/app_shell.js', root), 'utf8');
+const routeDefinitions = v3Shell.match(/const ROUTES = \{([\s\S]*?)\n\};/)?.[1] || '';
+const primaryRoutes = [...routeDefinitions.matchAll(/^\s*(\w+):\s*\['([^']+)'/gm)]
+  .map(([, id, label]) => [id, label]);
+assert.deepEqual(primaryRoutes, [
+  ['portfolio', '模拟盘总览'],
+  ['workspace', '投研工作台'],
+  ['strategies', '策略与因子库'],
+  ['automation', '自动化与派发中心'],
+  ['settings', '设置与连接'],
+], 'the v3 primary navigation defines the five current user entry points');
 const terminalRouter = fs.readFileSync(new URL('../src/aq_next/static/js/terminal.js', import.meta.url), 'utf8');
 assert.match(terminalRouter, /window\.location\.hash = `#\/\$\{viewId\}`/,
   'navigation retains hash routing');

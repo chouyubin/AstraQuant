@@ -54,6 +54,366 @@ def sandbox_market_clock(monkeypatch):
     return clock
 
 
+@pytest.fixture
+def batch2(tmp_path, monkeypatch, sandbox_market_clock):
+    from aq_next import ashare_symbol_resolver, sandbox_chat_router as router
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+    from aq_next.sandbox_execution_quote import SandboxExecutionLevel, SandboxExecutionQuote
+
+    monkeypatch.setattr(ashare_symbol_resolver, "_fetch_directory", lambda _: [])
+    root = tmp_path / "profile"
+    store = LocalSandboxStore(root)
+    store.enable(initial_cash="100000.00")
+    team = SandboxMultiAgentStore(root, store.account_id)
+    items = [{"symbol": symbol, "name": name} for symbol, name in zip(
+        ("002023.SZ", "601899.SH", "000001.SZ"), ("海特高新", "紫金矿业", "平安银行"))]
+    team.add_watchlist_items(items)
+    clock = sandbox_market_clock
+
+    def quote(_root, symbol, *, now, **kwargs):
+        return SandboxExecutionQuote(
+            symbol, "TEST_ORDER_BOOK", now, now.date(), "CONTINUOUS_AM", f"{symbol}-{now.isoformat()}",
+            ask=SandboxExecutionLevel(Decimal("10.00"), 2000), bid=SandboxExecutionLevel(Decimal("9.99"), 2000),
+            prev_close=Decimal({"601899.SH": "9.8", "000001.SZ": "9.9"}.get(symbol, "10")))
+
+    monkeypatch.setattr("aq_next.sandbox_execution_quote.select_execution_quote", quote)
+
+    def fill(symbol, quantity=1200):
+        receipt = store.submit_order({"command_key": f"seed-{symbol}", "symbol": symbol, "side": "BUY",
+                                      "quantity": quantity, "limit_price": "10.00", "reference_price": "10.00",
+                                      "execution_mode": "IMMEDIATE_OR_PENDING"})
+        clock[0] += timedelta(seconds=2)
+        store.update_price_and_match(symbol=symbol, price="10.00", quote_source="TEST_ORDER_BOOK",
+                                     execution_quote=quote(root, symbol, now=clock[0]), now_dt=clock[0])
+        return store.order_receipt(receipt["order"]["order_id"])
+
+    def chat(message, *, llm_invoker=None, **payload):
+        return router.dispatch_sandbox_chat(sandbox_store=store, team_store=team, profile_root=root,
+            allow_network_quotes=False, llm_invoker=llm_invoker, payload={"message": message, **payload},
+            thread_context={"dispatch_context": {"last_listed_items": items, "channel": "weixin"}},
+            quote_fetcher=lambda symbol: {"last_price": "10.00", "source": "TEST"})
+
+    return chat, store, team, items, fill, clock
+
+
+def test_r2_quantity_separator():
+    from aq_next.sandbox_chat_router import invalid_share_quantity
+
+    assert not invalid_share_quantity("买入海特高新，100股限价10元")
+    assert invalid_share_quantity("买入海特高新1,100股限价10元")
+
+
+@pytest.mark.parametrize("text,quantity", [
+    ("买入海特高新-100股限价10元", None), ("买入海特高新１100股限价10元", 1100),
+    ("买入海特高新-，100股限价10元", None),
+    *((f"买入海特高新{prefix}100股限价10元", None) for prefix in ("﹣", "➖", "–", "—", "-\u200b", "×", "\u200b")),
+    ("买入海特高新１2手限价10元", 1200), ("买入海特高新１００股！", 100),
+    ("买入海特高新－１００股限价10元", None), ("买入海特高新负100股限价10元", None),
+    ("买入海特高新１．100股限价10元", None), ("买入海特高新０股限价10元", None),
+    ("买入平安银行一百点五手", None), ("买入海特高新1e100股限价10元", None),
+])
+def test_wave_c_weixin_complete_quantity(batch2, text, quantity):
+    from aq_next.personal_weixin import PersonalWeixin
+
+    chat, store, *_ = batch2
+    result = chat(text)
+    if quantity is not None:
+        assert result["order"]["quantity"] == quantity
+        return
+    assert result["kind"] == "CLARIFY" and "order" not in result
+    bridge = object.__new__(PersonalWeixin)
+    bridge._save = lambda state: None
+    state = {"binding": {"account_id": "wx", "sender_id": "owner"}, "thread": "thread",
+             "orders": {}, "messages": {}, "deliveries": {}}
+    reply = bridge._message(state, {**state["binding"], "message_id": "invalid", "text": text},
+        lambda: {}, lambda thread, text, command, **kwargs: (thread, chat(text)),
+        lambda thread, card, command, order: store.submit_order({**order, "command_key": command}),
+        lambda: "thread", lambda *args, **kwargs: None, None)["text"]
+    assert "正整数" in reply and store.status()["orders"] == []
+
+
+@pytest.mark.parametrize("text,budgets", [
+    ("把3万按50%、30%、20%买海特高新、紫金矿业、平安银行", [15000, 9000, 6000]),
+    ("第1只和第2只一共买1万自己分配", [5000, 5000]),
+    ("把第1和第3只各买5000", [5000, 5000]),
+    ("1万平分买全部自选", [3333.33] * 3), ("把1万平均分给我的全部自选买", [3333.33] * 3),
+])
+def test_batch2_ordered_budgets(batch2, text, budgets):
+    chat, store, team, items, *_ = batch2
+    result = chat(text)
+    assert result.get("order"), result["summary"]
+    steps = json.loads(result["resume"]["continuation"]["body"])["steps"]
+    assert [float(row["allocation_budget"]) for row in [result["order"], *steps]] == budgets
+    if "自选" in text:
+        assert {result["order"]["symbol"], *(step["watchlist_item"]["symbol"] for step in steps)} == {item["symbol"] for item in items}
+    else:
+        assert result["order"]["symbol"] == items[0]["symbol"]
+    if "第3" in text:
+        assert steps[0]["watchlist_item"]["symbol"] == items[2]["symbol"]
+    assert not store.status()["orders"]
+
+
+def test_batch2_scope_and_ratios(batch2):
+    chat, store, team, items, *_ = batch2
+    for text, hint in [("把3万按50%、30%、20%买三只股票", "股票"),
+                       ("把3万按50%、30%、20%买两只股票", "不符"),
+                       ("把3万按50%、30%、20%买海特高新、紫金矿业", "比例"),
+                       ("把3万按50%、30%、10%买海特高新、紫金矿业、平安银行", "100%"),
+                       ("全部自选买200股", "每只")]:
+        reply = chat(text)
+        assert not reply.get("order") and hint in reply["summary"], reply["summary"]
+    assert not chat("第0只买入5000元").get("order")
+    assert chat("第1只买入5000元")["order"]["quantity"] == 400
+    team.remove_watchlist_items([row["symbol"] for row in items[1:]])
+    for text, quantity in [("全部自选各买100股", 100), ("全部自选都买100股", 100), ("全部自选买200股", 200)]:
+        card = chat(text)
+        assert card["requires_explicit_confirmation"] and card["order"]["quantity"] == quantity
+
+
+def test_batch2_scoped_targets_and_invalid_ordinals(batch2):
+    chat, store, team, items, *_ = batch2
+    for target in ("第1只和第3只", "海特高新和平安银行"):
+        reply = chat("用1万平分买自选中的" + target)
+        assert reply.get("order"), reply["summary"]
+        steps = json.loads(reply["resume"]["continuation"]["body"])["steps"]
+        assert [reply["order"]["symbol"], *(row["watchlist_item"]["symbol"] for row in steps)] == ["002023.SZ", "000001.SZ"]
+        assert Decimal(reply["order"]["allocation_budget"]) == Decimal(steps[0]["allocation_budget"]) == 5000
+    for invalid in (0, 4):
+        for text in (f"用1万平分买自选中的第1只和第{invalid}只", f"把第1和第{invalid}只移出自选"):
+            reply = chat(text)
+            assert not reply.get("order") and "序号" in reply["summary"], reply
+            assert {row["symbol"] for row in team.status()["watchlist_items"]} == {row["symbol"] for row in items}
+    assert not chat("用1万平分买自选中的海特高新和不存在的票").get("order")
+    assert not chat("第1只和第2只各买5000元平分").get("order")
+    assert not store.status()["orders"]
+
+
+def test_batch2_conflicting_budget_and_signed_percentages(batch2):
+    chat, *_ = batch2
+    reply = chat("总预算3000元，拿5000挑两只自选平分买")
+    assert not reply.get("order") and "唯一" in reply["summary"], reply
+    for ratio in ("-50%/30%/20%", "负50%/30%/20%", "50%/30%/19.99999999%", "50%/30%/19.999999999999999999999999999999%"):
+        reply = chat(f"把3万按{ratio}买海特高新、紫金矿业、平安银行")
+        assert not reply.get("order") and "100%" in reply["summary"], reply
+    assert Decimal(chat("把3万按2:1买海特高新、紫金矿业")["order"]["allocation_budget"]) == 20000
+
+
+def test_batch2_star_market_quantity_steps(batch2):
+    from aq_next.sandbox_chat_router import _batch_quantities
+
+    chat, store, team, items, fill, clock = batch2
+    assert _batch_quantities([items[0], {"symbol": "688981.SH"}], 301, store.status(), "BUY", True) == [100, 201]
+    items[:] = [{"symbol": "688981.SH", "name": "中芯国际"}, {"symbol": "688111.SH", "name": "金山办公"}]
+    for item in items:
+        assert fill(item["symbol"], 500)["status"] == "FILLED"
+    assert not chat("两只各卖250股").get("order")
+    clock[0] += timedelta(days=3)
+    for text in ("持仓减仓一半", "两只各卖250股"):
+        card = chat(text)
+        assert card.get("order"), card["summary"]
+        assert card["requires_explicit_confirmation"] and card["order"]["quantity"] == 250
+    assert not chat("两只各卖199股").get("order")
+
+
+def test_batch2_read_before_write(batch2):
+    chat, store, team, items, *_ = batch2
+    reply = chat("看看我账户和自选，顺便把最弱的那只删出自选")
+    assert reply["read_only"] and "点名" in reply["summary"] and "资金" in reply["summary"]
+    assert len(team.status()["watchlist_items"]) == 3 and all(row["symbol"] in reply["summary"] for row in items)
+
+    def model(role, *_):
+        if role == "synthesizer":
+            return {"content": '{"action":"HOLD","confidence":0.8,"rationale":"走势偏弱","target_position_pct":5}'}
+        return {"content": "盘面观察"}
+
+    for condition in ("合适的话用1万买", "可以的话卖", "值得买的话买", "看着行就买", "没问题再买"):
+        result = chat("先查下紫金矿业走势，" + condition, llm_invoker=model)
+        assert result["run"]["symbol"] == "601899.SH" and not result["run"]["proposal_id"]
+        assert "走势偏弱" in result["summary"] and "是否下单" in result["summary"] and not result.get("order")
+    unavailable = chat("先查下紫金矿业走势，合适的话用1万买")
+    assert "依据不足" in unavailable["summary"] and not unavailable.get("order")
+
+
+def test_batch2_portfolio_scope_and_cap(batch2, monkeypatch):
+    from aq_next import sandbox_chat_router as router
+
+    chat, store, team, items, fill, clock = batch2
+    screened = []
+
+    def meeting(store, team, targets, request, runtime, *, buy_budget):
+        screened.append(([row["symbol"] for row in targets], buy_budget))
+        return {"run": {"synth_failed": False, "allocations": [
+            {"symbol": row["symbol"], "buy_budget": "1200.00", "reason": "组合建议"} for row in targets]}}
+
+    monkeypatch.setattr(router, "run_portfolio_team_meeting", meeting)
+    assert not chat("-30%资金买自选").get("order") and not screened
+    for text, budget in [("半仓买自选", 50000), ("用可用资金一半买自选", 50000),
+                         ("三成仓买自选", 30000), ("30%资金买自选", 30000), ("2.5成仓买自选", 25000)]:
+        result = chat(text)
+        assert result.get("order") and f"¥{budget}.00" in result["summary"], result["summary"]
+        assert screened[-1][1] == budget and "可用资金" in result["summary"]
+    for text, budget in [("拿5000挑两只好自选买", 5000), ("1万买自选，只买表现最好的两只", 10000)]:
+        result = chat(text)
+        assert "昨收" in result["summary"] and len(result["per_symbol_results"]) == 2
+        assert screened[-1] == (["601899.SH", "000001.SZ"], budget)
+    for text, budget in [("用1万买自选中的海特高新和紫金矿业，自己分配", 10000),
+                         ("半仓买自选中的第1只和第2只", 50000), ("30%资金买自选中的海特高新和紫金矿业", 30000),
+                         ("用可用资金一半买自选中的海特高新和紫金矿业", 50000)]:
+        assert chat(text).get("order") and screened[-1] == (["601899.SH", "002023.SZ"], budget)
+    assert chat("半仓买自选中的第1只和第4只")["kind"] == "CLARIFY"
+    assert chat("用1万买自选中的海特高新和不存在的票，自己分配")["kind"] == "CLARIFY"
+    subset = chat("用1万从自选中的海特高新和紫金矿业挑一只买")
+    assert subset["order"]["symbol"] == "601899.SH" and "平安银行" not in subset["summary"]
+    assert chat("用1万从自选中的海特高新和平安银行挑一只买")["order"]["symbol"] == "000001.SZ"
+    split = chat("用1万元买自选，选前两只平分")
+    assert split["order"]["allocation_budget"] == "5000.00" and split["order"]["symbol"] == "601899.SH"
+    fill("002023.SZ")
+    team.remove_watchlist_items(["002023.SZ"])
+    reply = chat("给你1万从持仓自己分配加仓")
+    assert reply["order"]["symbol"] == "002023.SZ" and screened[-1] == (["002023.SZ"], 10000)
+    monkeypatch.setattr("aq_next.sandbox_execution_quote.select_execution_quote", lambda *args, **kwargs: None)
+    assert "排名数据不足" in chat("1万买自选，只买表现最好的两只")["summary"]
+    result = chat("看看我账户和自选，顺便把跌得最多的那只删出自选")
+    assert result["read_only"] and "点名" in result["summary"] and len(team.status()["watchlist_items"]) == 2
+
+
+def test_batch2_group_sells_and_conflicting_rank(batch2):
+    chat, store, team, items, fill, clock = batch2
+    items.pop()
+    fill("002023.SZ")
+    fill("601899.SH", quantity=600)
+    clock[0] += timedelta(days=3)
+    assert chat("卖出5000元紫金矿业")["order"]["quantity"] == 500
+    rows = chat("两只各卖100股")["per_symbol_results"]
+    assert [(row["side"], row["quantity"]) for row in rows] == [("SELL", 100)] * 2
+    result = chat("清仓亏损最多的那只")
+    assert not result.get("order") and "点名" in result["summary"] and "浮动盈亏" in result["summary"]
+
+
+def test_batch2_monitor_and_price_rule(batch2):
+    chat, store, team, *_ = batch2
+    result = chat("明天别买，帮我建个盯盘任务")
+    assert result["no_order"] and team.status()["scheduled_tasks"][0]["execution_tier"] == "research_only"
+    result = chat("紫金矿业跌到15元买1万")
+    assert "规则" in result["summary"] and not result.get("order")
+
+
+def test_batch2_sales_and_proceeds(batch2):
+    from aq_next.sandbox_execution_quote import SandboxExecutionLevel, SandboxExecutionQuote
+    from aq_next.sandbox_chat_router import _chat_continuation, bind_sandbox_thread_followup
+
+    chat, store, team, items, fill, clock = batch2
+    source = items[0]["symbol"]
+    assert not chat("清仓亏损最多的那只").get("order")
+    fill(source)
+    assert not chat("卖掉1万元的海特高新").get("order")
+    clock[0] += timedelta(days=3)
+    assert chat("卖掉1万元的海特高新")["order"]["quantity"] == 1000
+    for text in ("全部持仓减仓一半", "持仓减仓一半"):
+        assert chat(text)["order"]["quantity"] == 600
+    assert chat("清仓亏损最多的那只")["order"]["symbol"] == source
+    assert "全部可卖" in chat("把海特高新换成紫金矿业")["summary"]
+    partial = chat("先卖出海特高新100股再用卖出的钱买紫金矿业")
+    assert partial.get("requires_explicit_confirmation"), partial
+    assert partial["order"]["quantity"] == 100 and partial["order"]["side"] == "SELL"
+    assert json.loads(partial["resume"]["continuation"]["body"])["proceeds_from"] == source
+    for text in ("清仓海特高新换成紫金矿业", "海特高新卖完后，再买紫金矿业", "先卖掉海特高新再用卖出的钱买紫金矿业"):
+        card = chat(text)
+        assert card["requires_explicit_confirmation"] and card["order"]["side"] == "SELL" and card["order"]["quantity"] == 1200
+        assert not chat(**card["resume"]).get("order")
+    receipt = store.submit_order({**card["order"], "command_key": "sale", "execution_mode": "IMMEDIATE_OR_PENDING"})
+    rows = [{"evidence": {"sandbox_chat_result": row}} for row in (
+        {**card, "command_key": "sale"}, {**receipt, "kind": "ACTION_RECEIPT", "action": "order_submitted", "chat_command_key": "sale"})]
+    bound = bind_sandbox_thread_followup(card["resume"], rows, store.account_id)
+    assert not chat(**bound, actual_net_proceeds="99999").get("order")
+    clock[0] += timedelta(seconds=2)
+    book = SandboxExecutionQuote(source, "TEST_ORDER_BOOK", clock[0], clock[0].date(), "CONTINUOUS_AM", "sell-match",
+        ask=SandboxExecutionLevel(Decimal("10.01"), 2000), bid=SandboxExecutionLevel(Decimal("10.00"), 2000),
+        prev_close=Decimal("10.00"))
+    store.update_price_and_match(symbol=source, price="10.00", quote_source="TEST_ORDER_BOOK", execution_quote=book, now_dt=clock[0])
+    receipt = store.order_receipt(receipt["order"]["order_id"])
+    result = chat(**bound)
+    assert result["requires_explicit_confirmation"]
+    buy = result["order"]
+    assert buy["symbol"] == "601899.SH" and buy["side"] == "BUY"
+    assert Decimal(buy["allocation_budget"]) == Decimal(receipt["filled_notional"]) - Decimal(receipt["filled_fees"]) < 12000
+    edited = json.loads(bound["continuation"]["body"])
+    edited["steps"][0]["quantity"] = 5000
+    assert chat(**{**bound, "continuation": _chat_continuation(edited)})["order"] == buy
+
+
+def test_batch2_dispatch_single_quantity_allows_direct_order(batch2, monkeypatch):
+    from aq_next.personal_weixin import PersonalWeixin
+    from test_local_sandbox_paper import _dispatch_fixture, _dispatch_model
+
+    chat, store, *_ = batch2
+    calls = []
+    plan = _dispatch_fixture("ACTION", ("stage_order", {"symbols": ["002023.SZ"], "side": "buy", "quantity": 200}, []))
+    service = object.__new__(PersonalWeixin)
+    monkeypatch.setattr(PersonalWeixin, "_save", lambda *_: None)
+    state = {"binding": {"account_id": "weixin-test", "sender_id": "owner"}, "thread": "thread",
+             "orders": {}, "messages": {}, "deliveries": {}}
+    reply = service._message(state, {**state["binding"], "message_id": "direct", "text": "把海特高新多拿两手"},
+        lambda: {}, lambda thread, text, command, **kwargs: (thread, chat(text, llm_invoker=_dispatch_model(plan, calls))),
+        lambda thread, card, command, order: store.submit_order({**order, "command_key": command, "execution_mode": "IMMEDIATE_OR_PENDING"}),
+        lambda: "thread", lambda *args, **kwargs: None, None)["text"]
+    assert calls == ["session_dispatcher"] and "回复：确认 " not in reply and "买入 200 股" in reply, reply
+    assert [(row["symbol"], row["quantity"]) for row in store.status()["orders"]] == [("002023.SZ", 200)]
+
+
+def test_batch2_weixin_swap_requires_confirmation_and_settlement(batch2, monkeypatch):
+    from aq_next.personal_weixin import PersonalWeixin
+    from aq_next.sandbox_chat_router import bind_sandbox_thread_followup
+    from aq_next.sandbox_execution_quote import SandboxExecutionLevel, SandboxExecutionQuote
+
+    chat, store, team, items, fill, clock = batch2
+    source = items[0]["symbol"]
+    fill(source)
+    clock[0] += timedelta(days=3)
+    service = object.__new__(PersonalWeixin)
+    monkeypatch.setattr(PersonalWeixin, "_save", lambda *_: None)
+    state = {"binding": {"account_id": "weixin-test", "sender_id": "owner"}, "thread": "thread",
+             "orders": {}, "messages": {}, "deliveries": {}}
+    rows, submissions = [], []
+
+    def bridge(thread, message, command, *, resume=None, pending_confirmations):
+        result = chat(**bind_sandbox_thread_followup(resume, rows, store.account_id)) if resume else chat(message)
+        rows.append({"evidence": {"sandbox_chat_result": {**result, "command_key": command}}})
+        return thread, result
+
+    def submit(thread, card_command, command, payload):
+        submissions.append(payload)
+        sale = store.submit_order({**payload, "command_key": command, "execution_mode": "IMMEDIATE_OR_PENDING"})
+        clock[0] += timedelta(seconds=2)
+        book = SandboxExecutionQuote(source, "TEST_ORDER_BOOK", clock[0], clock[0].date(), "CONTINUOUS_AM", "wx-match",
+            ask=SandboxExecutionLevel(Decimal("10.01"), 2000), bid=SandboxExecutionLevel(Decimal("10.00"), 2000),
+            prev_close=Decimal("10.00"))
+        store.update_price_and_match(symbol=source, price="10.00", quote_source="TEST_ORDER_BOOK", execution_quote=book, now_dt=clock[0])
+        receipt = store.order_receipt(sale["order"]["order_id"])
+        rows.append({"evidence": {"sandbox_chat_result": {**receipt, "kind": "ACTION_RECEIPT", "action": "order_submitted",
+                                                        "chat_command_key": card_command}}})
+        return receipt
+
+    def send(identifier, text):
+        return service._message(state, {**state["binding"], "message_id": identifier, "text": text},
+                                lambda: {}, bridge, submit, lambda: "thread", lambda *args, **kwargs: None, None)["text"]
+
+    reply = send("m1", "先清仓海特高新然后用卖出的钱买紫金矿业")
+    assert not submissions and len(state["orders"]) == 1, reply
+    code = next(iter(state["orders"]))
+    assert code in reply and state["orders"][code]["payload"]["side"] == "SELL"
+    reply = send("m2", "确认 " + code)
+    assert len(submissions) == 1 and submissions[0]["symbol"] == source and len(rows) == 3, reply
+    receipt, buy = [row["evidence"]["sandbox_chat_result"] for row in rows[1:]]
+    assert receipt["status"] == "FILLED" and buy["requires_explicit_confirmation"]
+    net = Decimal(receipt["filled_notional"]) - Decimal(receipt["filled_fees"])
+    assert Decimal(buy["order"]["allocation_budget"]) == net < 12000 < Decimal(store.status()["available_cash"])
+    assert Decimal(buy["order"]["limit_price"]) * buy["order"]["quantity"] <= net
+    assert buy["order"]["symbol"] == "601899.SH" and buy["order"]["side"] == "BUY"
+    assert any(row["payload"] == buy["order"] for row in state["orders"].values())
+
+
 def match_confirmed_buy(store, clock, symbol):
     from aq_next.sandbox_execution_quote import SandboxExecutionLevel, SandboxExecutionQuote
 
@@ -96,6 +456,190 @@ def test_weixin_bound_account_queries_positions_without_model_grant(tmp_path, qu
         assert "当前无挂单" in reply["text"] and "策略卡 0 张" in reply["text"]
         assert "公开五档演练（PUBLIC_L1_PRACTICE）" in reply["text"]
         assert "请带上选定的证券代码" not in reply["text"]
+
+
+def test_delivered_research_reopens_exact_report_without_dispatch(tmp_path, monkeypatch):
+    from aq_next.execution_card import archive_execution_card, build_execution_card, render_weixin_brief
+    from aq_next.local_sandbox_paper import LocalSandboxError
+
+    calls = []
+    profile = tmp_path / "profile"
+    prefix = "/api/personal-weixin/"
+    card = build_execution_card(
+        symbol="601899.SH", name="紫金矿业", direction="WATCH", rationale="原卡观察逻辑",
+        trigger_price="10.50", counter_evidence=["原研报最长反证结尾"], invalidation_conditions=["跌破前低"],
+        role_views={"market_analyst": {"direction": "HOLD", "rationale": "已经归档的前置观点"}},
+    )
+    other = build_execution_card(symbol="002023.SZ", name="海特高新", direction="WATCH")
+
+    def run(bench, task, _cancel, _report):
+        calls.append(task["task_id"])
+        if "限流" in task["goal"]:
+            raise LocalSandboxError("DISPATCH_MODEL_RATE_LIMITED", "当前模型请求受到限流，请稍后重试。")
+        cards = (card, other)
+        for value in cards:
+            archive_execution_card(bench.root, value)
+        return {"research_status": "COMPLETED", "execution_cards": [{"card": value} for value in cards],
+                "weixin_brief": "\n\n".join(render_weixin_brief(value) for value in cards)}
+
+    monkeypatch.setattr(Workbench, "_run_sandbox_dispatch_task", run)
+    monkeypatch.setattr(Workbench, "_personal_weixin_chat", lambda *_a, **_k: pytest.fail("unexpected chat"))
+
+    def send(base, bearer, message_id, text):
+        status, reply = post(base, prefix + "bridge/message", {
+            "account_id": "wx-fixture", "sender_id": "owner", "message_id": message_id, "text": text,
+        }, **bearer)
+        assert status == 200, reply
+        return reply["text"]
+
+    def draft(base, bearer, bench, message_id, text):
+        queued = send(base, bearer, message_id, text)
+        task_id = re.search(r"DISP-[A-F0-9]{8}", queued)[0]
+        bench._sandbox_dispatch_center().wait_task(task_id, timeout=5)
+        status, payload = post(base, prefix + "bridge/poll", **bearer)
+        assert status == 200
+        delivery, = payload["deliveries"]
+        assert task_id in delivery["text"]
+        return delivery
+
+    def connect(bench):
+        connection = json.loads(bench.personal_weixin.connection_file.read_text(encoding="utf-8"))
+        return {"Authorization": "Bearer " + connection["token"]}
+
+    with http_sandbox(profile) as (bench, base, csrf):
+        bench.execute("local_sandbox_enable", {"start_automatic": False})
+        status, enabled = post(base, prefix + "enable", {"notifications_enabled": False}, **{"X-AQN-CSRF": csrf})
+        assert status == 200
+        bearer = connect(bench)
+        send(base, bearer, "pair", "绑定 " + enabled["pairing_code"])
+        failed = draft(base, bearer, bench, "failure", "深度研究 601899.SH 模型限流")
+        assert "当前模型请求受到限流，请稍后重试" in failed["text"] and "重新发送" in failed["text"]
+        assert post(base, prefix + "bridge/ack", {"id": failed["id"], "ok": True}, **bearer)[0] == 200
+        delivered = draft(base, bearer, bench, "research", "深度研究 601899.SH、002023.SZ")
+        assert "原研报最长反证结尾" in delivered["text"]
+        assert post(base, prefix + "bridge/ack", {"id": delivered["id"], "ok": False}, **bearer)[0] == 200
+        assert "还没有成功送达" in send(base, bearer, "unacked", "详报")
+        assert post(base, prefix + "bridge/ack", {"id": delivered["id"], "ok": True}, **bearer)[0] == 200
+        archive_execution_card(profile, build_execution_card(
+            symbol=card["symbol"], direction="WATCH", rationale="后来覆盖最新索引的另一轮",
+        ))
+
+    with http_sandbox(profile) as (bench, base, _csrf):
+        bearer = connect(bench)
+        choices = send(base, bearer, "choices", "展开看看")
+        assert "1．紫金矿业" in choices and "2．海特高新" in choices
+        detail = send(base, bearer, "detail", "详报 1")
+        assert all(fragment in detail for fragment in (
+            card["card_id"], "已经归档的前置观点", "原研报最长反证结尾", "跌破前低", "10.50",
+        ))
+        assert "后来覆盖" not in detail
+        for index, alias in enumerate(("详细说说", "详细看看", "看完整报告")):
+            assert choices == send(base, bearer, f"detail-{index}", alias)
+        assert detail == send(base, bearer, "named", "详细说说紫金矿业")
+        assert len(calls) == 2 and not bench._local_sandbox_store().status()["orders"]
+
+
+def test_batch3_report_aliases_use_archive(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from aq_next import personal_weixin
+    from aq_next.execution_card import archive_execution_card, build_execution_card
+    from aq_next.personal_weixin import PersonalWeixin
+
+    bridge = object.__new__(PersonalWeixin)
+    bridge._profile_root = tmp_path
+    bridge._save = lambda state: None
+    card = build_execution_card(symbol="601899.SH", name="紫金矿业", direction="WATCH")
+    archive_execution_card(tmp_path, card)
+    monkeypatch.setattr(personal_weixin, "time", SimpleNamespace(time=lambda: 123, monotonic=lambda: 123))
+    state = {"binding": {"account_id": "local", "sender_id": "test"}, "messages": {}, "deliveries": {},
+             "last_research_report": bridge._archived_report_refs([card]), "last_scheduled_task_id": "TASK-00000001"}
+    replies = [bridge._message(state, {**state["binding"], "message_id": str(index), "text": text},
+                               None, None, None, None, None, None)["text"]
+               for index, text in enumerate(("详报", "详细说说", "详细看看", "看完整报告", "详细说说紫金矿业"))]
+    assert len(set(replies)) == 1 and "紫金矿业" in replies[0]
+    assert state["last_scheduled_task_id"] == "TASK-00000001"
+    state["thread"] = "test"
+    bridge._execute = lambda state, text, *args, **kwargs: ("正常路由：" + text, None, False)
+    for text in ("详细看看账户余额", "详细说说今天赚了多少", "详细看看紫金矿业近期走势"):
+        reply = bridge._message(state, {**state["binding"], "message_id": str(state["round_seq"]), "text": text},
+                                None, None, None, None, None, None)
+        assert reply["text"] == "正常路由：" + text
+    assert [row["round_seq"] for row in state["messages"].values()] == list(range(1, 9))
+    origin = next(reversed(state["messages"]))
+    bridge._chat_reply(state, "followup", {"summary": "研报", "weixin_brief": "简报", "card": card}, origin=origin)
+    assert state["deliveries"]["ASYNC-followup-report"]["report_refs"][0]["round_seq"] == 8
+
+
+def test_batch3_late_async_result_cannot_rewind_focus():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from aq_next.personal_weixin import PersonalWeixin
+
+    bridge = object.__new__(PersonalWeixin)
+    bridge._lease = SimpleNamespace(operation=nullcontext)
+    bridge._lock = nullcontext()
+    state = {"enabled": True, "binding": {"sender_id": "test"}, "orders": {}, "deliveries": {},
+             "messages": {key: {"round_seq": number, "claim_id": key} for number, key in enumerate("AB", 1)}}
+    bridge._read = lambda: state
+    bridge._save = lambda state: None
+    for key in ("B", "A"):
+        result = {"summary": key, "task_id": "TASK-" + key, "dispatch_id": "DISP-" + key,
+                  "rule_id": "ALERT-" + key, "order_id": "ORDER-" + key,
+                  "last_research_symbol": "601899.SH" if key == "B" else "600000.SH"}
+        bridge._deliver_async_result(key, state["binding"], key, "查询", {"value": ("thread", result)},
+                                     [], None, None, lambda *args, **kwargs: None)
+        assert state["messages"][key]["reply"] == key
+    assert state["last_scheduled_task_id"] == "TASK-B" and state["last_dispatch_id"] == "DISP-B"
+    assert state["last_alert_id"] == "ALERT-B" and state["last_order_id"] == "ORDER-B"
+    assert state["last_research_symbol"] == "601899.SH"
+
+
+def test_batch3_late_ack_does_not_replace_newer_report():
+    from aq_next.personal_weixin import PersonalWeixin
+
+    bridge = object.__new__(PersonalWeixin)
+    bridge._save = lambda state: None
+    state = {"deliveries": {}, "last_scheduled_task_id": "TASK-00000001"}
+    for number in (2, 1, 4, 3, 5):
+        identifier = f"ASYNC-{number}"
+        field = "round_seq" if number in (3, 4) else "round_ns"
+        refs = [{field: number, "symbol": f"00000{number}.SZ"}]
+        state["deliveries"][identifier] = {"report_delivery_id": identifier, "report_refs": refs}
+        bridge._ack(state, {"id": identifier, "ok": True})
+        assert state["last_research_symbol"] == ("000002.SZ" if number <= 2 else "000004.SZ")
+    assert state["last_scheduled_task_id"] == "TASK-00000001"
+
+
+def test_unstructured_chief_reply_leads_with_observation(tmp_path):
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.personal_weixin import _research_reply_text
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore, run_multi_agent_meeting
+
+    raw = "强烈建议马上买入五百股。"
+    calls = []
+
+    def invoke(role, system, prompt, *_):
+        if role == "synthesizer":
+            calls.append(prompt)
+            return {"content": raw}
+        return {"content": "上游观察"}
+
+    with ProfileLease.acquire(tmp_path) as lease:
+        sandbox = LocalSandboxStore(tmp_path)
+        sandbox.enable()
+        team = SandboxMultiAgentStore(tmp_path, sandbox.account_id)
+        result = run_multi_agent_meeting(
+            sandbox_store=sandbox, team_store=team, profile_root=tmp_path, profile_lease=lease,
+            payload={"symbol": "601899.SH", "message": "研究紫金矿业", "suppress_proposals": True},
+            llm_invoker=invoke, allow_network_quotes=False,
+        )
+    decision = result["run"]["decision"]
+    assert len(calls) == 2 and raw in calls[1]
+    assert result["run"]["roles"][-1]["content"] == raw
+    assert result["run"]["roles"][-1]["json_repair_status"] == "UNRESOLVED"
+    assert decision["action"] == "HOLD" and decision["structured_parsed"] is False
+    assert decision["narrative"] == "本次未生成有效策略，先观望不下单。"
+    assert _research_reply_text({"summary": raw, "kind": "TEAM", "run": {"decision": decision}}) == decision["narrative"]
 
 
 def test_weixin_reads_new_briefs_and_sizes_without_order(tmp_path, sandbox_market_clock):
@@ -443,12 +987,8 @@ def test_weixin_pairing_orders_notifications_and_revoke(tmp_path, monkeypatch, s
         assert rc == 200 and composite["text"] == "已提交委托回执"
         assert workbench.personal_weixin._read()["orders"][composite_code]["resume"] == {"message": "剩余买入指令"}
         assert len(workbench._local_sandbox_store().status()["fills"]) == 1
-        rc, rule_card = message("rule-draft", "今天 002023.SZ 跌破 8 元时提醒我一次")
-        assert rc == 200 and "规则草稿" in rule_card["text"]
-        rule_confirmation = re.search(r"确认创建规则 [A-F0-9]{8}", rule_card["text"])
-        assert rule_confirmation, rule_card
-        rc, rule_receipt = message("rule-confirm", rule_confirmation.group())
-        assert rc == 200 and "已登记并启用" in rule_receipt["text"]
+        rc, alert = message("price-alert", "今天 002023.SZ 跌破 8 元时提醒我一次")
+        assert rc == 200 and "已创建盘中提醒" in alert["text"]
         rc, status = message("status", "看看我的持仓和自选")
         assert rc == 200
         holding = sandbox.status()["positions"][0]
@@ -502,11 +1042,17 @@ def test_weixin_pairing_orders_notifications_and_revoke(tmp_path, monkeypatch, s
             "execution_mode": "PENDING_LIMIT",
         })
         order_id = pending["order"]["order_id"]
+        for index, abandon in enumerate(("取消", "算了不撤了", "取消 {code}")):
+            rc, cancel = message(f"cancel-{index}", f"撤单 {order_id}")
+            assert rc == 200 and order_id in cancel["text"]
+            code = re.search(r"确认 ([0-9]{6})", cancel["text"])[1]
+            rc, abandoned = message(f"abandon-{index}", abandon.format(code=code))
+            assert rc == 200 and "已放弃" in abandoned["text"]
+            assert sandbox.order_receipt(order_id)["status"] == "PENDING"
+            assert message(f"old-code-{index}", f"确认 {code}")[1] == abandoned
         rc, cancel = message("cancel", f"撤单 {order_id}")
-        assert rc == 200 and order_id in cancel["text"]
-        cancel_code = re.search(r"回复：确认 ([0-9]{6})$", cancel["text"])[1]
-        assert next(row["state"] for row in sandbox.status()["orders"] if row["order_id"] == order_id) == "PENDING"
-        rc, receipt = message("confirm-cancel", "确认 " + cancel_code)
+        cancel_code = re.search(r"确认 ([0-9]{6})", cancel["text"])[1]
+        rc, receipt = message("confirm-cancel", "继续撤单")
         assert rc == 200 and order_id in receipt["text"] and "已撤单" in receipt["text"]
         assert message("repeat-cancel", "撤单确认 " + cancel_code)[1] == receipt
         assert next(row["state"] for row in sandbox.status()["orders"] if row["order_id"] == order_id) == "CANCELLED"
@@ -530,6 +1076,242 @@ def test_weixin_dispatches_non_code_confirmation(text):
         return thread, {"kind": "STATUS", "summary": "已送达会话路由"}
     reply, _, _ = service._execute({"orders": {}, "thread": "t"}, text, "msg", chat, None, None)
     assert reply == "已送达会话路由"
+
+
+@pytest.mark.parametrize("change", ["disabled", "rebound", "reclaimed", "read_error", "async_disabled"])
+def test_late_weixin_model_result_never_saves_an_unverified_claim(tmp_path, monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import time
+
+    from aq_next.personal_weixin import PersonalWeixin, _digest
+
+    token = "x" * 43
+    binding = {"account_id": "weixin-test", "sender_id": "owner"}
+    started, release, delivered = Event(), Event(), Event()
+    asynchronous = change == "async_disabled"
+
+    with ProfileLease.acquire(tmp_path) as lease:
+        service = PersonalWeixin(tmp_path, lease, async_timeout=0.05 if asynchronous else 4.0)
+        service._save({"enabled": True, "binding": binding, "token_digest": _digest(token),
+                       "sandbox_account": "sandbox-test", "messages": {}, "orders": {},
+                       "deliveries": {}, "thread": "thread"})
+        read_state = service._read
+        deliver = service._deliver_async_result
+
+        def read():
+            if change == "read_error" and release.is_set():
+                raise OSError("test state read failure")
+            return read_state()
+
+        def deliver_then_signal(*args):
+            try:
+                deliver(*args)
+            finally:
+                delivered.set()
+
+        def chat(thread, *_args, **_kwargs):
+            started.set()
+            assert release.wait(5)
+            return thread, {"kind": "STATUS", "summary": "迟到的模型回复"}
+
+        monkeypatch.setattr(service, "_read", read)
+        monkeypatch.setattr(service, "_deliver_async_result", deliver_then_signal)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            request = pool.submit(
+                service.bridge, "message", {**binding, "message_id": "slow", "text": "看看持仓"},
+                f"Bearer {token}", sandbox_account="sandbox-test", events=dict, chat=chat, submit=None,
+                open_thread=None, record_reply=lambda *_a, **_kw: pytest.fail("recorded a revoked reply"),
+            )
+            try:
+                assert started.wait(2)
+                if asynchronous:
+                    assert request.result(timeout=2)["text"] == "已收到，处理完马上发给你。"
+                with service._lock:
+                    current = read_state()
+                    if change in {"disabled", "async_disabled"}:
+                        current = {"enabled": False}
+                    elif change == "rebound":
+                        current["binding"] = {**binding, "sender_id": "new-owner"}
+                    elif change == "reclaimed":
+                        claim, = current["messages"].values()
+                        claim["claim_id"] = "new-claim"
+                    else:
+                        current["orders"]["123456"] = {"action": "cooldown_cancel", "receipt": "已拦截",
+                                                       "expires_at": time() + 60}
+                    service._save(current)
+                    expected = read_state()
+            finally:
+                release.set()
+            if asynchronous:
+                assert delivered.wait(2)
+            else:
+                reply = request.result(timeout=2)["text"]
+                assert ("暂时无法核对" if change == "read_error" else "微信绑定已变更") in reply
+            assert read_state() == expected
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_weixin_buy_receipt_and_contextual_task_flow(tmp_path, monkeypatch, sandbox_market_clock, slow):
+    from threading import Event
+    from time import monotonic, sleep, time
+    from aq_next import sandbox_chat_router
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+    monkeypatch.setattr(sandbox_chat_router, "fetch_market_context", lambda *_args, **_kwargs: {
+        "last_price": "10.00", "source": "LOCAL_RETAINED_DAILY",
+    })
+    with http_sandbox(tmp_path) as (wb, base, csrf):
+        wb.execute("local_sandbox_enable", {"start_automatic": False})
+        prefix = "/api/personal-weixin/"
+        enabled = post(base, prefix + "enable", {"notifications_enabled": False}, **{"X-AQN-CSRF": csrf})[1]
+        token = json.loads(Path(enabled["connection_file"]).read_text())["token"]
+
+        def bridge(action, payload=None):
+            status, reply = post(base, prefix + "bridge/" + action, payload, Authorization="Bearer " + token)
+            assert status == 200, reply
+            return reply
+
+        def send(mid, text):
+            return bridge("message", {"account_id": "wave1", "sender_id": "owner",
+                                      "message_id": mid, "text": text})["text"]
+
+        send("pair", "绑定 " + enabled["pairing_code"])
+        assert "看看持仓" in send("hello", "在吗")
+        store = wb._local_sandbox_store()
+        team = SandboxMultiAgentStore(tmp_path, store.account_id)
+        release = Event()
+        real_chat = wb._personal_weixin_chat
+        real_submit = wb._personal_weixin_submit
+        real_record = wb._record_personal_weixin_reply
+        submissions, writes = [], []
+        message = "买入 紫金矿业 100 股 限价10元"
+
+        def chat(store, thread, text, command, **kwargs):
+            if slow and text == message:
+                assert release.wait(4)
+            return real_chat(store, thread, text, command, **kwargs)
+
+        def submit(store, thread, card_command, message_command, order):
+            submissions.append(card_command)
+            return real_submit(store, thread, card_command, message_command, order)
+
+        def record(store, thread, command, **kwargs):
+            if kwargs.get("receipt") and not writes:
+                writes.append(command)
+                raise OSError("controlled conversation write failure")
+            return real_record(store, thread, command, **kwargs)
+
+        monkeypatch.setattr(wb, "_personal_weixin_chat", chat)
+        monkeypatch.setattr(wb, "_personal_weixin_submit", submit)
+        monkeypatch.setattr(wb, "_record_personal_weixin_reply", record)
+        wb.personal_weixin._async_timeout = 0.02 if slow else None
+        try:
+            receipt = send("buy", message)
+            if slow:
+                assert receipt == "已收到，处理完马上发给你。"
+                assert not store.status()["orders"]
+                release.set()
+                deadline = monotonic() + 5
+                while not (deliveries := bridge("poll")["deliveries"]) and monotonic() < deadline:
+                    sleep(0.02)
+                assert len(deliveries) == 1 and deliveries[0]["id"].startswith("ASYNC-")
+                receipt = deliveries[0]["text"]
+        finally:
+            release.set()
+            wb.personal_weixin._async_timeout = None
+
+        orders = store.status()["orders"]
+        assert len(orders) == len(submissions) == len(writes) == 1
+        assert orders[0]["state"] == "PENDING"
+        assert orders[0]["order_id"] in receipt and "紫金矿业（601899.SH）" in receipt
+        assert "确认 " not in receipt and "限价 ¥10.00" in receipt
+        assert send("buy", message) == receipt
+        assert not wb.personal_weixin._read()["messages"][writes[0]].get("reply_history")
+        assert len(submissions) == 1
+        history = wb.strategy_store.open_home_thread(
+            account_id=f"sandbox:{store.account_id}", thread_id=wb.personal_weixin._read()["thread"], limit=20,
+        )
+        dto = next(row["evidence"]["sandbox_chat_result"] for row in history["items"]
+                   if row["evidence"].get("sandbox_chat_result", {}).get("action") == "order_submitted")
+        assert dto["kind"] == "ACTION_RECEIPT" and "receipt_id" in dto
+        assert dto["targets"] == [{"symbol": "601899.SH", "name": "紫金矿业"}]
+        assert dto["business_receipt_ref"] == orders[0]["order_id"]
+        assert dto["per_item_status"][0]["status"] == "PENDING"
+        assert {"quote_source", "quote_time", "reason_code", "next_steps"} <= dto.keys()
+        assert orders[0]["order_id"] in send("cancel-after-submission", "取消")
+        state = wb.personal_weixin._read()
+        state["orders"]["654321"] = {"command": submissions[0], "name": "紫金矿业",
+                                    "expires_at": time() + 60,
+                                    "payload": {"symbol": "601899.SH", "side": "BUY", "quantity": 100, "limit_price": "10"}}
+        wb.personal_weixin._save(state)
+        late_cancel = send("stale-ticket-cancel", "取消 654321")
+        assert orders[0]["order_id"] in late_cancel and "未下单" not in late_cancel
+        assert store.order_receipt(orders[0]["order_id"])["status"] == "PENDING"
+
+        strategy_targets = []
+
+        def research(items, *_args):
+            strategy_targets.extend(row["symbol"] for row in items)
+            return {"kind": "STATUS", "summary": "紫金矿业（601899.SH）先观察，不急着加仓。"}
+
+        monkeypatch.setattr(sandbox_chat_router, "_run_research", research)
+        assert "先观察" in send("strategy", "刚才买的那只怎么操作")
+        assert strategy_targets == ["601899.SH"]
+        created = send("schedule", "每个交易日09:50仅研判这只股票")
+        assert "已安排" in created and "紫金矿业（601899.SH）" in created
+        task, = team.status()["scheduled_tasks"]
+        assert task["symbols"] == ["601899.SH"] and task["run_time"] == "09:50"
+        updated = send("move", "改成14:30")
+        assert "09:50 → 14:30" in updated and task["task_id"] in updated
+        assert team.status()["scheduled_tasks"][0]["run_time"] == "14:30"
+        paused = send("pause", "停掉刚才那个任务")
+        assert "已暂停" in paused and "恢复任务" in paused and "暂停任务" not in paused
+        assert team.status()["scheduled_tasks"][0]["status"] == "PAUSED"
+
+        match_confirmed_buy(store, sandbox_market_clock, "601899.SH")
+        status = send("status", "刚才那笔成交了吗")
+        assert orders[0]["order_id"] in status and "已全部成交" in status
+        assert "成交价 ¥10.00" in status and "TEST_ORDER_BOOK" in status
+        assert "紫金矿业" in send("holdings", "看看持仓")
+        assert len(store.status()["orders"]) == len(store.status()["fills"]) == len(submissions) == 1
+        assert all(term not in receipt + created + updated + status for term in (
+            "per_role", "Read-Back", "读回校验", "PAPER", "FRESH", "pending_order",
+        ))
+        wb.close()
+
+
+def test_batch1_weixin_first_alert_starts_monitor_and_pause_stops_it(tmp_path, monkeypatch):
+    from aq_next.market_terminal import MarketTerminal
+    from aq_next.sandbox_multi_agent import is_autopilot_worker_running
+
+    monkeypatch.setattr(MarketTerminal, "read", lambda *_args, **_kwargs: {"quote": {"freshness_status": "STALE"}})
+    prefix = "/api/personal-weixin/"
+    with http_sandbox(tmp_path) as (wb, base, csrf):
+        wb.execute("local_sandbox_enable", {})
+        store = wb._local_sandbox_store()
+        assert not is_autopilot_worker_running(tmp_path, store.account_id)
+        _, enabled = post(base, prefix + "enable", {"notifications_enabled": False}, **{"X-AQN-CSRF": csrf})
+        token = json.loads(Path(enabled["connection_file"]).read_text())["token"]
+
+        def send(mid, text):
+            code, reply = post(base, prefix + "bridge/message", {
+                "account_id": "wechat-account", "sender_id": "owner", "message_id": mid, "text": text,
+            }, Authorization=f"Bearer {token}")
+            assert code == 200, reply
+            return reply["text"]
+
+        send("pair", "绑定 " + enabled["pairing_code"])
+        result = send("create", "如果紫金矿业跌到9元就提醒我")
+        alert = re.search(r"ALERT-[0-9A-F]{8}", result)[0]
+        assert is_autopilot_worker_running(tmp_path, store.account_id)
+        assert "已暂停" in send("pause", f"暂停盘中提醒 {alert}")
+        assert not is_autopilot_worker_running(tmp_path, store.account_id)
+        assert "已恢复" in send("resume", f"恢复盘中提醒 {alert}")
+        assert is_autopilot_worker_running(tmp_path, store.account_id)
+        assert "¥8.00" in send("update", f"把提醒 {alert} 的价格下限改成8元")
+        assert "已删除" in send("delete", "把刚才那个提醒删掉")
+        assert not is_autopilot_worker_running(tmp_path, store.account_id)
 
 
 def test_weixin_pending_proposals_push_decide_and_replay(tmp_path, sandbox_market_clock):
@@ -560,9 +1342,9 @@ def test_weixin_pending_proposals_push_decide_and_replay(tmp_path, sandbox_marke
         codes = {row["id"]: re.search(r"回复：批准 ([0-9]{6}) 或 忽略 \1", row["text"])[1] for row in deliveries}
         assert codes.keys() == {"approve", "dismiss"} and len(set(codes.values())) == 2
         assert not store.status()["orders"]
-        assert "请核对" in send("wrong-verb", "确认 " + codes["approve"])
+        assert "请核对" in send("wrong-verb", "拦截 " + codes["approve"])
         assert "已忽略提案" in send("ignore", "忽略 " + codes["dismiss"])
-        receipt = send("approve", "批准 " + codes["approve"])
+        receipt = send("approve", "确认 " + codes["approve"])
         assert "已批准提案" in receipt and "SBX-O-" in receipt
         assert receipt == send("replay", "批准 " + codes["approve"])
         assert len(store.status()["orders"]) == 1
@@ -600,7 +1382,7 @@ def test_weixin_partial_watchlist_order_rejects_one_then_retries_only_that_ticke
         assert message("list", "看看我的自选")[0] == 200
         rc, batch = message("batch", "这两只分别买入100股，限价10元")
         assert rc == 200 and "601899.SH" in batch["text"], batch
-        assert "SANDBOX_INSUFFICIENT_CASH" in batch["text"]
+        assert "资金" in batch["text"] and "SANDBOX_INSUFFICIENT_CASH" not in batch["text"]
         assert "603992.SH" in batch["text"] and "被拒绝" in batch["text"]
         assert "重试失败项" in batch["text"]
         match_confirmed_buy(workbench._local_sandbox_store(), sandbox_market_clock, "601899.SH")
@@ -678,7 +1460,7 @@ def test_weixin_reserves_closed_orders_waits_for_session_quote_and_reports_ledge
         store.path.write_bytes(corrupt)
         for message_id in ("recover-confirm", "recover-confirm"):
             recovery = send(message_id, "买入 海特高新 100 股 限价10元")
-            assert "SANDBOX_LEDGER_RECOVERY_REQUIRED" in recovery and "账本" in recovery
+            assert "账本需要恢复" in recovery and "Expecting value" not in recovery
             assert "已成交" not in recovery and store.path.read_bytes() == corrupt
 
 
@@ -782,6 +1564,106 @@ def test_weixin_confirms_each_watchlist_order_once(tmp_path, monkeypatch, sandbo
         assert all(enabled["pairing_code"] not in text and connection["token"] not in text for _, text in transcript)
 
 
+@pytest.mark.parametrize("slow", [False, True], ids=["fast", "slow"])
+def test_weixin_watchlist_allocation_requires_each_confirmation(tmp_path, monkeypatch, sandbox_market_clock, slow):
+    from threading import Event
+    from time import monotonic, sleep
+
+    from aq_next import ashare_symbol_resolver, sandbox_chat_router
+    from aq_next.sandbox_execution_quote import SandboxExecutionLevel, SandboxExecutionQuote
+
+    monkeypatch.setattr(ashare_symbol_resolver, "_fetch_directory", lambda _: [])
+    first, second = "601899.SH", "603992.SH"
+    message = "读取当前持仓并给你1万金额对我的全部自选进行自己分配购买"
+    release = Event()
+
+    def execution_quote(_root, symbol, *, now, **_):
+        return SandboxExecutionQuote(
+            symbol, "TEST_ORDER_BOOK", now, now.date(), "CONTINUOUS_AM", f"{symbol}-{now.isoformat()}",
+            ask=SandboxExecutionLevel(Decimal("10.00"), 100),
+        )
+
+    def model(role, *_):
+        if role == "portfolio_synthesizer":
+            assert release.wait(8)
+            return {"content": json.dumps({"summary": "自选组合", "allocations": [
+                {"symbol": first, "target_position_pct": 1.1, "reason": "优先考虑"},
+                {"symbol": second, "target_position_pct": 1.1, "reason": "随后考虑"},
+            ]})}
+        if role == "synthesizer":
+            return {"content": '{"action":"HOLD","confidence":0.8,"rationale":"保留现有敞口","target_position_pct":5}'}
+        return {"content": "盘面观察"}
+
+    meeting = sandbox_chat_router.run_portfolio_team_meeting
+
+    def controlled_meeting(sandbox, team, items, request, runtime, **kwargs):
+        return meeting(sandbox, team, items, request,
+                       {**runtime, "llm_invoker": model, "allow_network_quotes": False}, **kwargs)
+
+    monkeypatch.setattr("aq_next.sandbox_execution_quote.select_execution_quote", execution_quote)
+    monkeypatch.setattr(sandbox_chat_router, "run_portfolio_team_meeting", controlled_meeting)
+    profile = tmp_path / "profile"
+    prefix = "/api/personal-weixin/"
+    with http_sandbox(profile) as (workbench, base, csrf):
+        workbench.execute("local_sandbox_enable", {})
+        status, enabled = post(base, prefix + "enable", {"notifications_enabled": False}, **{"X-AQN-CSRF": csrf})
+        assert status == 200, enabled
+        connection = json.loads(Path(enabled["connection_file"]).read_text())
+        bearer = {"Authorization": f"Bearer {connection['token']}"}
+
+        def send(message_id, text):
+            status, reply = post(base, prefix + "bridge/message", {
+                "account_id": "wechat-account", "sender_id": "personal", "message_id": message_id, "text": text,
+            }, **bearer)
+            assert status == 200, reply
+            return reply["text"]
+
+        assert "已绑定" in send("pair", "绑定 " + enabled["pairing_code"])
+        assert first in send("add-first", "把紫金矿业加入自选")
+        assert second in send("add-second", "把松霖科技加入自选")
+        sandbox = workbench._local_sandbox_store()
+        weixin = workbench.personal_weixin
+        if slow:
+            monkeypatch.setattr(weixin, "_async_timeout", 0.02)
+        else:
+            release.set()
+        try:
+            card = send("allocation", message)
+            assert sandbox.status()["orders"] == []
+            if slow:
+                assert card == "已收到，处理完马上发给你。"
+                release.set()
+                deadline = monotonic() + 8
+                deliveries = []
+                while monotonic() < deadline:
+                    status, response = post(base, prefix + "bridge/poll", **bearer)
+                    assert status == 200, response
+                    deliveries = response["deliveries"]
+                    if deliveries:
+                        break
+                    sleep(0.02)
+                card = "\n".join(row["text"] for row in deliveries)
+            assert "提交第 1 笔模拟买单" in card and "回复：确认 " in card, card
+            assert sandbox.status()["orders"] == []
+
+            confirmed = send("confirm-first", "确认")
+            assert "提交第 2 笔模拟买单" in confirmed, confirmed
+            assert [(row["symbol"], row["state"]) for row in sandbox.status()["orders"]] == [(first, "PENDING")]
+            assert send("confirm-first", "确认") == confirmed
+            assert len(sandbox.status()["orders"]) == 1
+            match_confirmed_buy(sandbox, sandbox_market_clock, first)
+
+            confirmed = send("confirm-second", "确认")
+            assert second in confirmed
+            assert [row["symbol"] for row in sandbox.status()["orders"]] == [first, second]
+            match_confirmed_buy(sandbox, sandbox_market_clock, second)
+            assert send("confirm-second", "确认")
+            assert [row["symbol"] for row in sandbox.status()["fills"]] == [first, second]
+            assert len(sandbox.status()["orders"]) == 2
+        finally:
+            release.set()
+
+
 def test_desktop_then_weixin_confirmation_replays_one_fill(tmp_path, monkeypatch, sandbox_market_clock):
     from aq_next import sandbox_chat_router
     from aq_next.providers.settings import LLMSettingsStore
@@ -835,7 +1717,8 @@ def test_weixin_staged_action_waits_for_sell_fill_and_uses_net_proceeds(monkeypa
     now = __import__("time").time()
     code = "WX-0123456789ABCDEF"
     state = {"orders": {code: {
-        "command": "WX-CARD", "payload": {}, "expires_at": now + 600,
+        "command": "WX-CARD", "expires_at": now + 600,
+        "payload": {"symbol": "601899.SH", "side": "SELL", "quantity": 200, "limit_price": "10.00"},
         "resume": {"message": "用全部实际到账买入海特高新"},
     }}, "thread": "thread"}
     service = object.__new__(PersonalWeixin)
@@ -871,6 +1754,8 @@ def test_weixin_staged_action_waits_for_sell_fill_and_uses_net_proceeds(monkeypa
     state["orders"][code]["expires_at"] = now - 1
     second, _, _ = service._execute(state, "确认 " + code, "WX-M2", chat, submit, lambda *_a, **_k: None)
     assert "已成交 100 股，余 100 股" in second and not calls["chat"]
+    cancelled, _, _ = service._execute(state, "取消 " + code, "WX-CANCEL", chat, submit, None)
+    assert cancelled == second and calls["submit"] == 2
     third, _, _ = service._execute(state, "确认 " + code, "WX-M3", chat, submit, lambda *_a, **_k: None)
     assert "已成交" in third and "续做预览已生成" in third
     assert calls["chat"][0][1]["actual_net_proceeds"] == "2000.00"
@@ -973,8 +1858,14 @@ def test_weixin_restart_rotates_connection_and_preserves_binding(tmp_path, monke
 
 
 def test_weixin_target_holding_add_and_omitted_unit_direct_orders(tmp_path, monkeypatch, sandbox_market_clock):
-    from aq_next import sandbox_chat_router
+    from aq_next import ashare_symbol_resolver, sandbox_chat_router
 
+    monkeypatch.setattr("aq_next.sandbox_execution_quote._fetch_public_book", lambda *_: "")
+    # The dispatcher grounding still resolves the name even when the model is stubbed.
+    monkeypatch.setattr(ashare_symbol_resolver, "_online_suggest_lookup", lambda query: [])
+    monkeypatch.setattr(ashare_symbol_resolver, "_fetch_directory", lambda _: [
+        {"symbol": "002023.SZ", "name": "海特高新"},
+    ])
     monkeypatch.setattr(sandbox_chat_router, "fetch_market_context", lambda *_args, **_kwargs: {
         "last_price": "7.75", "source": "LOCAL_RETAINED_DAILY",
     })

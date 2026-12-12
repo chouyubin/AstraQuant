@@ -18,8 +18,8 @@ import time
 import uuid
 import zipfile
 
-from aq_next.native_installer import VERIFIED_PREASSEMBLY_RESEARCH, _open_owned_file
-from aq_next.paper_account import inspect_initialized_account
+from aq_next.native_installer import NativeInstallError, VERIFIED_PREASSEMBLY_RESEARCH, _open_owned_file
+from aq_next.paper_account import PaperAccountError, inspect_initialized_account
 from aq_next.paper_account_config import (
     FILE_NAME as ACCOUNT_CONFIG_FILE, MAX_BYTES as ACCOUNT_CONFIG_MAX_BYTES,
     PaperAccountConfigError, inspect_account_configuration,
@@ -35,6 +35,7 @@ _STORE = "preassembly-upgrade-backups"
 _SCHEMA = "AQN-PREASSEMBLY-INPLACE/1"
 _SANDBOX_SCHEMA = "AQN-SANDBOX-INPLACE-UPGRADE/1"
 _LIMIT = 192 * 1024 * 1024
+_RETRY_DELAYS = (0.35, 0.7, 1.2)
 _RESEARCH_SOURCE = "mcp-research-sources.sqlite3"
 _FILES = frozenset({
     ACCOUNT_CONFIG_FILE, _RESEARCH_SOURCE,
@@ -75,15 +76,21 @@ _QUOTE_SNAPSHOT_FILE = re.compile(
 )
 _QUOTE_AUTHORIZATION_TEMP = re.compile(r"\.authorization\.json\.[0-9a-f]{32}\.tmp\Z")
 _SANDBOX_TEAM = f"{_SANDBOX_DIR}/multi-agent-{_SANDBOX_ACCOUNT}.json"
+_RISK_SCANS = f"{_SANDBOX_DIR}/multi-agent-{_SANDBOX_ACCOUNT}.risk-scans.sqlite3"
 _SANDBOX_CACHE_DIR = "local-sandbox"
 _SANDBOX_CACHE = f"{_SANDBOX_CACHE_DIR}/ashare-directory-cache.json"
 _WORKSPACE = "strategy-workspace.sqlite3"
+_V3_WORKSPACE = "workspace"
+_V3_WORKSPACE_DIRS = frozenset({
+    _V3_WORKSPACE, "workspace/memory", "workspace/symbols", "workspace/strategies", "workspace/factors",
+})
+_V3_DISPATCH_TASKS = "workspace/dispatch_tasks.json"
 _DOCUMENTS = "research-documents.sqlite3"
 _MODEL_BUDGET = "model-budget.sqlite3"
 _MODEL_BUDGET_OWNER = re.compile(r"(?:sandbox-multi-agent|personal-home-chat-settings)(?::[0-9a-f]{24})?\Z")
 _SANDBOX_DIRS = frozenset({_SANDBOX_DIR, _SANDBOX_CACHE_DIR, _QUOTE_DIR, _QUOTE_SNAPSHOTS})
 _SANDBOX_FILES = frozenset({
-    SANDBOX_LEDGER, _SANDBOX_TEAM, _SANDBOX_CACHE, _WORKSPACE, _DOCUMENTS, _MODEL_BUDGET,
+    SANDBOX_LEDGER, _SANDBOX_TEAM, _SANDBOX_CACHE, _WORKSPACE, _DOCUMENTS, _MODEL_BUDGET, _RISK_SCANS,
     _QUOTE_AUTHORIZATION,
     f"{_SANDBOX_DIR}/multi-agent-{_SANDBOX_ACCOUNT}-price-rule-history.jsonl",
     "trading-calendar.json",
@@ -109,6 +116,10 @@ class PreassemblyUpgradeError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.detail = detail
+
+
+class _QuoteAuthorizationChanged(PreassemblyUpgradeError):
+    """Require a new prepare request after the saved quote authorization changes."""
 
 
 def _fail(code: str, detail: PreassemblyUpgradeDetail | None = None):
@@ -169,7 +180,7 @@ def _history_fence(root: Path, *, provision: bool):
         yield identity.authority_id
 
 
-def _weixin_layout(name: str) -> str | None:
+def _weixin_layout(name: str, *, legacy_cache_rules: bool = False) -> str | None:
     if name in {_WEIXIN, _WEIXIN_MANAGED}:
         return "directory"
     if name in {_WEIXIN_STATE, _WEIXIN_CONNECTION}:
@@ -185,8 +196,16 @@ def _weixin_layout(name: str) -> str | None:
         return "directory"
     if relative in _WEIXIN_RUNTIME_CACHE_DIRS:
         return "cache_directory"
+    if tail[0] == "channel-extension":
+        return "directory" if len(tail) == 1 else "asset"
     if relative in _WEIXIN_RUNTIME_CACHE_FILES:
         return "cache_file"
+    if not legacy_cache_rules and _qa_safe_rel(relative):
+        leaf = tail[-1].casefold()
+        if (re.fullmatch(r"openclaw\.json\.bak\.[0-9]+", relative)
+                or leaf.endswith((".tmp", ".lock", ".pid", ".log"))
+                or (tail[0] == _WEIXIN_CHANNEL and leaf.endswith((".sqlite-wal", ".sqlite-shm")))):
+            return "cache_file"
     if relative == f"{_WEIXIN_CHANNEL}/accounts.json" or (
         len(tail) == 3 and tail[:2] == [_WEIXIN_CHANNEL, "accounts"] and _WEIXIN_ACCOUNT_FILE.fullmatch(tail[2])
     ):
@@ -197,10 +216,11 @@ def _weixin_layout(name: str) -> str | None:
 def _safe_name(name: str, *, sandbox: bool) -> bool:
     parts = name.split("/")
     allowed = _SANDBOX_FILES | _SANDBOX_DIRS if sandbox else _FILES
-    return (all(part not in {"", ".", ".."} and not part.endswith((".", " "))
-                and not PureWindowsPath(part).is_reserved()
-                and "\\" not in part and ":" not in part for part in parts)
-            and (parts[0] == _BROWSER or name in allowed or _weixin_layout(name) in {"directory", "file"}))
+    return _qa_safe_rel(name) and (
+        parts[0] == _BROWSER or name in allowed or _weixin_layout(name) in {"directory", "file", "asset"}
+        or name.endswith(".sqlite3-wal") and name.removesuffix("-wal") in allowed
+        or (parts[0] == _V3_WORKSPACE and not re.search(r'[\x00-\x1f<>|?*"]', name))
+    )
 
 
 def _inventory(profile: Path, *, sandbox: bool = False) -> dict:
@@ -218,8 +238,17 @@ def _inventory(profile: Path, *, sandbox: bool = False) -> dict:
                 assert_owned_directory(p)
                 continue
             if weixin_layout == "cache_file":
-                assert_regular_owned_file(p)
+                assert_regular_owned_file(p, allow_missing=True)
                 continue
+            if name.endswith((".sqlite3-wal", ".sqlite3-shm")):
+                base = name[:-4]
+                if base in (_SANDBOX_FILES if sandbox else _FILES):
+                    if assert_regular_owned_file(profile / base, allow_missing=True) is not None:
+                        stat = assert_regular_owned_file(p, allow_missing=True)
+                        if stat is None or name.endswith("-shm"):
+                            continue
+                    else:
+                        _fail("SOURCE_LAYOUT_UNVERIFIED", PreassemblyUpgradeDetail.UNKNOWN_PATH)
             if (sandbox and name == f"{_QUOTE_SNAPSHOTS}/{p.name}"
                     and _QUOTE_SNAPSHOT_FILE.fullmatch(p.name)):
                 # A packet or temporary file may disappear during enumeration.
@@ -229,9 +258,12 @@ def _inventory(profile: Path, *, sandbox: bool = False) -> dict:
                 _fail("SOURCE_CHANGED")
             if not _safe_name(name, sandbox=sandbox):
                 _fail("SOURCE_LAYOUT_UNVERIFIED", PreassemblyUpgradeDetail.UNKNOWN_PATH)
-            directory = weixin_layout == "directory" or (sandbox and name in _SANDBOX_DIRS)
+            directory = (weixin_layout == "directory" or name in _V3_WORKSPACE_DIRS
+                         or (sandbox and name in _SANDBOX_DIRS))
             if p.is_dir():
-                if name.split("/")[0] != _BROWSER and not directory:
+                workspace_directory = name.startswith(_V3_WORKSPACE + "/") and name != _V3_DISPATCH_TASKS
+                if (name.split("/")[0] != _BROWSER and weixin_layout != "asset"
+                        and not directory and not workspace_directory):
                     _fail("SOURCE_LAYOUT_UNVERIFIED", PreassemblyUpgradeDetail.PATH_TYPE_MISMATCH)
                 stat = assert_owned_directory(p)
                 stack.append(p)
@@ -240,9 +272,8 @@ def _inventory(profile: Path, *, sandbox: bool = False) -> dict:
                 if directory:
                     _fail("SOURCE_LAYOUT_UNVERIFIED", PreassemblyUpgradeDetail.PATH_TYPE_MISMATCH)
                 stat = assert_regular_owned_file(p)
-            # Cold recovery needs an empty snapshots directory for the publisher.
-            # Packet writes alter its metadata even when all durable data is unchanged.
-            size, modified = (0, 0) if name == _QUOTE_SNAPSHOTS + "/" else (stat.st_size, stat.st_mtime_ns)
+            # Directory identity and the recursive inventory detect durable changes.
+            size, modified = (0, 0) if name.endswith("/") else (stat.st_size, stat.st_mtime_ns)
             result[name] = (stat.st_dev, stat.st_ino, size, modified)
             if len(result) > 20000:
                 _fail("SIZE_LIMIT")
@@ -346,7 +377,7 @@ def _check_sandbox_sqlite(profile: Path, entries: dict, original_profile: Path) 
     from aq_next.strategy_workspace import verify_profile_backup_connection
 
     try:
-        for name in (_WORKSPACE, _DOCUMENTS, _MODEL_BUDGET):
+        for name in (_WORKSPACE, _DOCUMENTS, _MODEL_BUDGET, _RISK_SCANS):
             if name not in entries:
                 continue
             path = profile / name
@@ -365,6 +396,22 @@ def _check_sandbox_sqlite(profile: Path, entries: dict, original_profile: Path) 
                 db.execute("PRAGMA query_only=ON")
                 if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                     _fail("SQLITE_INVALID")
+                if name == _RISK_SCANS:
+                    objects = db.execute("SELECT type,name FROM sqlite_schema").fetchall()
+                    columns = [(row[1], row[2], row[5]) for row in db.execute("PRAGMA table_xinfo(scans)")]
+                    if objects != [("table", "scans")] or columns != [
+                        ("seq", "INTEGER", 1), ("generation", "INTEGER", 0), ("day", "TEXT", 0),
+                        ("session", "TEXT", 0), ("gap", "INTEGER", 0), ("payload", "TEXT", 0),
+                    ]:
+                        _fail("SQLITE_INVALID")
+                    for generation, day, payload in db.execute("SELECT generation,day,payload FROM scans"):
+                        scan = json.loads(payload)
+                        if (not isinstance(scan, dict) or scan.get("ledger_generation") != generation
+                                or scan.get("trade_day") != day):
+                            _fail("SQLITE_INVALID")
+                        if "account_id" in scan and scan["account_id"] != _SANDBOX_ACCOUNT:
+                            _fail("ACCOUNT_OWNER_MISMATCH")
+                    continue
                 if name == _MODEL_BUDGET:
                     proof = verify_budget(
                         db, expected_profile_binding_hash=BudgetStore.profile_binding_hash_for_path(
@@ -461,13 +508,16 @@ def _check_weixin(profile: Path, entries: dict, account: str) -> None:
         raise PreassemblyUpgradeError("PREASSEMBLY_SOURCE_LAYOUT_UNVERIFIED", detail) from exc
 
 
-def _validated_account(profile: Path, entries: dict, *, sandbox: bool, original_profile: Path) -> str:
+def _validated_account(
+    profile: Path, entries: dict, *, sandbox: bool, original_profile: Path, sqlite_profile: Path | None = None,
+) -> str:
+    sqlite_profile = profile if sqlite_profile is None else sqlite_profile
     if sandbox:
         account = _sandbox_account(profile, entries)
-        _check_sandbox_sqlite(profile, entries, original_profile)
+        _check_sandbox_sqlite(sqlite_profile, entries, original_profile)
     else:
-        account = _account(profile)
-        _check_sqlite(profile, account)
+        account = _account(sqlite_profile)
+        _check_sqlite(sqlite_profile, account)
     _check_weixin(profile, entries, account)
     return account
 
@@ -481,6 +531,55 @@ def _read(path: Path, limit: int) -> bytes:
         if len(data) != size:
             _fail("SOURCE_CHANGED")
         return data
+
+
+def _sqlite_wal_bases(entries: dict, *, sandbox: bool) -> set[str]:
+    allowed = _SANDBOX_FILES if sandbox else _FILES
+    return {name for name in allowed if name.endswith(".sqlite3") and f"{name}-wal" in entries}
+
+
+def _checkpoint_upgrade_copy(profile: Path, databases: set[str]) -> None:
+    for name in sorted(databases):
+        with closing(sqlite3.connect((profile / name).as_uri() + "?mode=rw", uri=True)) as db:
+            db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            if (db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0
+                    or db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",)):
+                _fail("SQLITE_INVALID")
+
+
+def _upgrade_copy_databases(profile: Path, entries: dict, *, sandbox: bool) -> set[str]:
+    databases = _sqlite_wal_bases(entries, sandbox=sandbox)
+    if "paper.sqlite3" in entries and "paper.sqlite3" not in databases:
+        with _open_owned_file(profile / "paper.sqlite3", stage="PRE_UPGRADE_BACKUP") as stream:
+            if stream.read(20)[18:20] == b"\x02\x02":
+                databases.add("paper.sqlite3")
+    return databases
+
+
+def _validate_source(profile: Path, entries: dict, *, sandbox: bool, scratch: Path) -> str:
+    wal_bases = _sqlite_wal_bases(entries, sandbox=sandbox)
+    # The genesis inspector requires a standalone ledger. A private copy also
+    # lets the auxiliary validators see committed WAL rows without opening the source for write.
+    if not wal_bases and (sandbox or not any(
+        os.path.lexists(profile / f"paper.sqlite3-{suffix}") for suffix in ("wal", "shm")
+    )):
+        return _validated_account(profile, entries, sandbox=sandbox, original_profile=profile)
+    allowed = _SANDBOX_FILES if sandbox else _FILES
+    with tempfile.TemporaryDirectory(dir=scratch, prefix=".sqlite-view-") as temp:
+        view = Path(temp)
+        remaining = _LIMIT
+        for name in sorted(entries.keys() & (
+            {name for name in allowed if name.endswith(".sqlite3")}
+            | {f"{name}-wal" for name in wal_bases} | {ACCOUNT_CONFIG_FILE}
+        )):
+            raw = _read(profile / name, remaining)
+            (view / name).parent.mkdir(exist_ok=True)
+            (view / name).write_bytes(raw)
+            remaining -= len(raw)
+        _checkpoint_upgrade_copy(view, _upgrade_copy_databases(view, entries, sandbox=sandbox))
+        return _validated_account(
+            profile, entries, sandbox=sandbox, original_profile=profile, sqlite_profile=view,
+        )
 
 
 def _archive(profile, entries, header):
@@ -535,19 +634,48 @@ def _unpack(bundle: Path, stage: Path, root: Path, reference: str, authority_id:
         entries = _inventory(stage, sandbox=sandbox)
         if set(entries) != set(hashes):
             _fail("RESTORE_VERIFY_FAILED")
+        _checkpoint_upgrade_copy(stage, _upgrade_copy_databases(stage, entries, sandbox=sandbox))
         account = _validated_account(stage, entries, sandbox=sandbox, original_profile=root / "profile")
         if account != header["account_id"]:
             _fail("RESTORE_VERIFY_FAILED")
 
 
-def capture_preassembly_upgrade(lease: ProfileLease, *, sandbox: bool = False) -> dict:
+def capture_preassembly_upgrade(
+    lease: ProfileLease, *, sandbox: bool = False, _retry_delays: tuple[float, ...] = _RETRY_DELAYS,
+) -> dict:
+    for delay in (*_retry_delays, None):
+        try:
+            return _capture_once(lease, sandbox=sandbox)
+        except _QuoteAuthorizationChanged:
+            raise
+        except (PreassemblyUpgradeError, NativeInstallError, PaperAccountError, sqlite3.Error) as exc:
+            if delay is None or not _retryable_capture_error(exc):
+                raise
+        time.sleep(delay)
+
+
+def _retryable_capture_error(error: BaseException) -> bool:
+    if getattr(error, "code", None) in {"PREASSEMBLY_SOURCE_CHANGED", "INSTALL_IO_FAILED"}:
+        return True
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, sqlite3.Error):
+            code = getattr(cause, "sqlite_errorcode", 0) & 0xFF
+            return code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CANTOPEN}
+        if isinstance(cause, OSError) and getattr(cause, "winerror", None) in {32, 33}:
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def _capture_once(lease: ProfileLease, *, sandbox: bool) -> dict:
     root = _root()
     profile = root / "profile"
     if type(lease) is not ProfileLease or lease.profile_root != profile:
         _fail("BINDING_MISMATCH")
     lease.assert_owner()
     entries = _inventory(profile, sandbox=sandbox)
-    account = _validated_account(profile, entries, sandbox=sandbox, original_profile=profile)
+    account = _validate_source(profile, entries, sandbox=sandbox, scratch=root)
     reference = "preassembly-backup-" + str(uuid.uuid4())
     parent = root / _STORE
     assert_owned_directory(parent, allow_missing=True)
@@ -555,8 +683,7 @@ def capture_preassembly_upgrade(lease: ProfileLease, *, sandbox: bool = False) -
     assert_owned_directory(parent)
     with lease.snapshot_barrier() as cut, _history_fence(root, provision=True) as authority_id:
         lease.assert_snapshot_cut(cut)
-        if _inventory(profile, sandbox=sandbox) != entries:
-            _fail("SOURCE_CHANGED")
+        _assert_same_inventory(profile, entries, sandbox=sandbox)
         encrypted = _archive(profile, entries, {
             "schema": _SANDBOX_SCHEMA if sandbox else _SCHEMA, "reference": reference,
             "authority": authority_id, "root": _binding(root), "account_id": account,
@@ -571,8 +698,7 @@ def capture_preassembly_upgrade(lease: ProfileLease, *, sandbox: bool = False) -
             trial = stage / "roundtrip"
             trial.mkdir()
             _unpack(bundle, trial, root, reference, authority_id)
-            if _inventory(profile, sandbox=sandbox) != entries:
-                _fail("SOURCE_CHANGED")
+            _assert_same_inventory(profile, entries, sandbox=sandbox)
             _history(root)
             lease.assert_snapshot_cut(cut)
             bundle.rename(parent / reference)  # Windows rename refuses replacement.
@@ -580,6 +706,14 @@ def capture_preassembly_upgrade(lease: ProfileLease, *, sandbox: bool = False) -
     if _RESEARCH_SOURCE in entries:
         result["degraded_prepare_reason"] = VERIFIED_PREASSEMBLY_RESEARCH
     return result
+
+
+def _assert_same_inventory(profile: Path, entries: dict, *, sandbox: bool) -> None:
+    current = _inventory(profile, sandbox=sandbox)
+    if current.get(_QUOTE_AUTHORIZATION) != entries.get(_QUOTE_AUTHORIZATION):
+        raise _QuoteAuthorizationChanged("PREASSEMBLY_SOURCE_CHANGED")
+    if current != entries:
+        _fail("SOURCE_CHANGED")
 
 
 def restore_preassembly_upgrade(bundle: Path) -> None:

@@ -13,12 +13,10 @@ from aq_next.research.decision_pipeline import (
     ResearchTask,
     canonical_intent_payload,
     parse_intents,
-    role_analysis_response_format,
-    role_counter_response_format,
-    role_synthesis_response_format,
 )
 from aq_next.research.team import (
-    DEFAULT_ROLE_SPECS,
+    V2_ROLE_SPECS,
+    ROLE_SPEC_VERSION,
     MODEL,
     PROGRAM_SERVICE,
     CounterEvidenceChecklist,
@@ -27,6 +25,7 @@ from aq_next.research.team import (
     ResearchTeamRunner,
     RoleRecord,
     TeamRunRecord,
+    research_team_v2_response_format,
 )
 from aq_next.research.team_records import IMMUTABILITY_VIOLATION, TeamRecordStore
 
@@ -42,7 +41,7 @@ def _role_record(**overrides) -> RoleRecord:
         depends_on=("evidence_service",),
         input_digest="b" * 64,
         model_version="provider:model",
-        config_version="research-team-roles@1",
+        config_version=ROLE_SPEC_VERSION,
         created_at="2026-09-14T18:01:00+08:00",
         completed_at="2026-09-14T18:01:00+08:00",
         status="COMPLETED",
@@ -55,6 +54,7 @@ def _role_record(**overrides) -> RoleRecord:
         usage={"calls": 1, "output_tokens": 10, "reserved_cost": "0.01"},
         error=None,
         persisted_at="2026-09-14T18:01:00+08:00",
+        team_binding_hash="d" * 64,
     )
     base.update(overrides)
     return RoleRecord(**base)
@@ -69,16 +69,17 @@ def _run_record(**overrides) -> TeamRunRecord:
         strategy_version="B@1",
         data_origin="SYNTHETIC",
         mode="PAPER",
-        role_spec_version="research-team-roles@1",
-        role_order=("evidence_service", "market_analyst", "fundamental_analyst", "counter_reviewer", "synthesizer"),
+        role_spec_version=ROLE_SPEC_VERSION,
+        role_order=tuple(spec.role_id for spec in V2_ROLE_SPECS),
         status="COMPLETED",
         result_id=None,
         intent_actions=({"instrument_id": "CN.SH.600000", "action": "BUY"},),
         limitations=(),
-        total_usage={"calls": 4, "output_tokens": 40, "reserved_cost": "0.04"},
+        total_usage={"calls": 5, "output_tokens": 50, "reserved_cost": "0.05"},
         error=None,
         created_at="2026-09-14T18:01:00+08:00",
         completed_at="2026-09-14T18:02:00+08:00",
+        team_binding_hash="d" * 64,
     )
     base.update(overrides)
     return TeamRunRecord(**base)
@@ -88,16 +89,30 @@ def _task() -> ResearchTask:
     return ResearchTask(
         "t1", "snap:r1:ctx", "B@1", ("CN.SH.600000",), ("e1", "e2"),
         "2026-09-14T18:01:00+08:00", "2026-09-15T09:15:00+08:00", "SYNTHETIC",
+        decision_schema_version=2,
     )
 
 
-def test_default_role_specs_match_the_frozen_topology() -> None:
-    ids = [spec.role_id for spec in DEFAULT_ROLE_SPECS]
-    assert ids == ["evidence_service", "market_analyst", "fundamental_analyst", "counter_reviewer", "synthesizer"]
-    assert len([spec for spec in DEFAULT_ROLE_SPECS if spec.role_kind == MODEL]) == 4
-    assert DEFAULT_ROLE_SPECS[0].role_kind == PROGRAM_SERVICE
-    assert DEFAULT_ROLE_SPECS[0].response_schema == "NONE"
-    assert DEFAULT_ROLE_SPECS[2].degradable is True
+def test_v2_role_specs_match_the_frozen_topology() -> None:
+    runner = ResearchTeamRunner()
+    assert runner.roles == V2_ROLE_SPECS
+    assert runner.role_spec_version == ROLE_SPEC_VERSION
+    ids = [spec.role_id for spec in V2_ROLE_SPECS]
+    assert ids == ["evidence_service", "market_analyst", "fundamental_analyst", "news_announcement_analyst", "counter_reviewer", "synthesizer"]
+    assert len([spec for spec in V2_ROLE_SPECS if spec.role_kind == MODEL]) == 5
+    assert V2_ROLE_SPECS[0].role_kind == PROGRAM_SERVICE
+    assert V2_ROLE_SPECS[0].response_schema == "NONE"
+    assert all(spec.required_for_synthesis and not spec.degradable for spec in V2_ROLE_SPECS[1:])
+
+
+def test_retired_roles_rejected_but_legacy_run_ids_remain_available() -> None:
+    custom = (ResearchRoleSpec("custom", "Custom", MODEL, "x", (), 1, True, False, ("INSTRUMENT",), "ROLE_ANALYSIS"),)
+    for version in ("research-team-roles@1", "custom@1"):
+        with pytest.raises(ResearchTeamError) as error:
+            ResearchTeamRunner(roles=custom, role_spec_version=version)
+        assert error.value.code == "TEAM_ROLE_SPEC_INVALID"
+    assert ResearchTeamRunner._run_id(_task()).startswith("TEAMRUN2-")
+    assert ResearchTeamRunner._run_id(_task(), "research-team-roles@1").startswith("TEAMRUN-")
 
 
 def test_role_and_run_records_serialize_canonically() -> None:
@@ -165,12 +180,13 @@ def test_store_survives_reopen(tmp_path: Path, isolated_profile_lease_factory) -
 @pytest.mark.parametrize(
     "builder",
     [
-        lambda: role_analysis_response_format("market_analyst"),
-        lambda: role_analysis_response_format("market_analyst", compact=True),
-        lambda: role_counter_response_format(),
-        lambda: role_counter_response_format(compact=True),
-        lambda: role_synthesis_response_format(_task()),
-        lambda: role_synthesis_response_format(_task(), compact=True),
+        lambda: research_team_v2_response_format("market_analyst", _task()),
+        lambda: research_team_v2_response_format("market_analyst", _task(), compact=True),
+        lambda: research_team_v2_response_format("news_announcement_analyst", _task()),
+        lambda: research_team_v2_response_format("counter_reviewer", _task()),
+        lambda: research_team_v2_response_format("counter_reviewer", _task(), compact=True),
+        lambda: research_team_v2_response_format("synthesizer", _task()),
+        lambda: research_team_v2_response_format("synthesizer", _task(), compact=True),
     ],
 )
 def test_role_schemas_are_strict_json_schema(builder) -> None:
@@ -181,28 +197,30 @@ def test_role_schemas_are_strict_json_schema(builder) -> None:
 
 
 def test_synthesis_schema_binds_task_and_requires_counter_refs() -> None:
-    schema = role_synthesis_response_format(_task())["json_schema"]["schema"]
+    schema = research_team_v2_response_format("synthesizer", _task())["json_schema"]["schema"]
     assert schema["properties"]["task_id"]["const"] == "t1"
     intent = schema["properties"]["intents"]["items"]
     assert "counter_evidence_refs" in intent["required"]
+    assert "target_weight_bps" in intent["required"]
+    assert "next_research" in schema["required"]
     assert intent["properties"]["counter_evidence_refs"]["items"]["minimum"] == 1
     assert "quantity" not in json.dumps(schema)
 
 
 def test_compact_role_bounds_are_sized_to_the_local_output_budget() -> None:
     """The compact grammars bound each role and keep universe synthesis small."""
-    analysis = role_analysis_response_format("market_analyst", compact=True)["json_schema"]["schema"]
+    analysis = research_team_v2_response_format("market_analyst", _task(), compact=True)["json_schema"]["schema"]
     assert analysis["properties"]["rationale"]["maxLength"] <= 200
     assert analysis["properties"]["evidence_refs"]["maxItems"] <= 2
     assert analysis["properties"]["invalidation_conditions"]["maxItems"] <= 2
     assert analysis["properties"]["invalidation_conditions"]["items"]["maxLength"] <= 120
 
-    counter = role_counter_response_format(compact=True)["json_schema"]["schema"]
+    counter = research_team_v2_response_format("counter_reviewer", _task(), compact=True)["json_schema"]["schema"]
     assert counter["properties"]["counter_items"]["maxItems"] <= 2
     assert counter["properties"]["counter_items"]["items"]["maxLength"] <= 160
     assert counter["properties"]["invalidation_conditions"]["items"]["maxLength"] <= 120
 
-    synth = role_synthesis_response_format(_task(), compact=True)["json_schema"]["schema"]
+    synth = research_team_v2_response_format("synthesizer", _task(), compact=True)["json_schema"]["schema"]
     intent = synth["properties"]["intents"]["items"]
     assert intent["properties"]["rationale"]["maxLength"] <= 200
     assert intent["properties"]["evidence_refs"]["maxItems"] == 1
@@ -210,7 +228,7 @@ def test_compact_role_bounds_are_sized_to_the_local_output_budget() -> None:
     assert intent["properties"]["invalidation_conditions"]["maxItems"] == 1
 
     # the full (non-compact) transport path is deliberately left uncapped.
-    full = role_analysis_response_format("market_analyst")["json_schema"]["schema"]
+    full = research_team_v2_response_format("market_analyst", _task())["json_schema"]["schema"]
     assert full["properties"]["rationale"]["maxLength"] == 8000
     assert full["properties"]["evidence_refs"]["maxItems"] == 100
 
@@ -224,6 +242,7 @@ def test_canonical_payload_passes_strict_parse_intents() -> None:
         "evidence_refs": ["e1"],
         "counter_evidence": ["counter claim"],
         "invalidation_conditions": ["invalidate"],
+        "target_weight_bps": 2500,
     }]
     text = canonical_intent_payload(task=task, intents=intents)
     parsed = parse_intents(text, task, completed_at="2026-09-14T18:02:00+08:00", model_origin="TEST")
@@ -239,6 +258,7 @@ def test_parse_intents_still_rejects_extra_intent_fields() -> None:
             "instrument_id": "CN.SH.600000", "action": "BUY", "rationale": "r",
             "evidence_refs": ["e1"], "counter_evidence": ["c"], "invalidation_conditions": ["i"],
             "quantity": 100,
+            "target_weight_bps": 2500,
         }],
     }
     with pytest.raises(ResearchFailure) as error:

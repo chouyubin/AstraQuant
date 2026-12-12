@@ -24,6 +24,7 @@ from threading import RLock
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from aq_next.ashare_symbol_resolver import AshareSymbolResolver
 from aq_next.execution.ashare_market_rules import board_daily_price_band
 from aq_next.execution.fee_schedule import sandbox_order_fees
 from aq_next.execution.lot_rules import is_exchange_traded_fund, price_tick_for, quantity_rule_for
@@ -171,6 +172,14 @@ def _remaining(order: Mapping[str, Any]) -> int:
     return order["quantity"] - order.get("filled_quantity", 0)
 
 
+def project_sandbox_order(order: Mapping[str, Any]) -> dict[str, Any]:
+    display_state = order["state"]
+    if display_state == "PENDING" and order.get("filled_quantity", 0) > 0:
+        display_state = "PARTIAL_FILLED"
+    return {"remaining_quantity": _remaining(order), **order, "display_state": display_state,
+            "external_order_id": None, "transport_status": "ACKNOWLEDGED"}
+
+
 def _fees_dict(fees: Mapping[str, Decimal]) -> dict[str, str]:
     return {key: _money_str(value) for key, value in fees.items()}
 
@@ -243,6 +252,7 @@ class LocalSandboxStore:
         self.storage_dir = self.profile_root / "local-sandbox-paper"
         self.path = self.storage_dir / f"{self.account_id}.json"
         self._lock = _lock_for(self.path)
+        self._symbol_resolver = AshareSymbolResolver(self.profile_root, allow_network=False)
         self._default_initial_cash = self._resolve_default_cash(default_initial_cash)
 
     @staticmethod
@@ -259,6 +269,7 @@ class LocalSandboxStore:
         return {
             "schema": SCHEMA,
             "account_id": self.account_id,
+            "ledger_generation": 1,
             "status": status,
             "t_plus_one": bool(t_plus_one),
             "sandbox_day": today,
@@ -317,6 +328,7 @@ class LocalSandboxStore:
             raise ValueError("invalid ledger status")
         date.fromisoformat(data["sandbox_day"])
         _required_int(data["version"], minimum=1)
+        _required_int(data.get("ledger_generation", 1), minimum=1)
         _required_int(data.get("day_offset", 0))
         for name in ("initial_cash", "cash", "reserved_cash", "total_fees"):
             _required_money(data[name])
@@ -389,10 +401,15 @@ class LocalSandboxStore:
 
         fill_ids = set()
         filled_quantities: dict[str, int] = {}
+        decision_orders = {r["order_id"]: (r["trusted_decision_ref"], r["symbol"], r["side"])
+                           for r in data["orders"] if r.get("trusted_decision_ref")}
         for fill in data["fills"]:
             fill_id, order_id = fill["fill_id"], fill["order_id"]
             if not isinstance(fill_id, str) or not fill_id or fill_id in fill_ids or order_id not in order_ids:
                 raise ValueError("invalid stored fill identity")
+            if fill.get("trusted_decision_ref") or order_id in decision_orders:
+                if decision_orders.get(order_id) != (fill.get("trusted_decision_ref"), fill["symbol"], fill["side"]):
+                    raise ValueError("fill decision binding differs from order")
             fill_ids.add(fill_id)
             filled_quantities[order_id] = filled_quantities.get(order_id, 0) + _required_int(fill["quantity"], minimum=1)
             _required_money(fill["notional"])
@@ -447,10 +464,14 @@ class LocalSandboxStore:
         day = _market_now(now_dt).date()
         calendar = {"calendar_source": calendar_source(day, self.profile_root),
                     "calendar_coverage_warning": calendar_coverage_warning(day, self.profile_root)}
+        status = str(state["status"]) if state is not None else "DISABLED"
+        mode = {"account_mode": "PAPER", "ledger_authority": "LOCAL_SANDBOX", "broker_locked": True,
+                "pause_semantics": {"ACTIVE": "RUNNING", "PAUSED": "PAUSED_KEEP_OPEN_ORDERS"}.get(status, status)}
         if state is None:
             initial = self._default_initial_cash
             return {
                 **calendar,
+                **mode,
                 "schema": SCHEMA,
                 "account_id": self.account_id,
                 "enabled": False,
@@ -498,6 +519,9 @@ class LocalSandboxStore:
         positions_out: list[dict[str, Any]] = []
         total_market_value = Decimal("0.00")
         total_unrealized_pnl = Decimal("0.00")
+        orders = state.get("orders", [])
+        order_names = {row["symbol"]: row["name"] for row in orders
+                       if row.get("name") and row["name"] != row["symbol"]}
 
         for symbol in sorted(state.get("positions", {})):
             pos = state["positions"][symbol]
@@ -516,6 +540,7 @@ class LocalSandboxStore:
             total_unrealized_pnl += upnl
             positions_out.append({
                 "symbol": symbol,
+                "name": pos.get("name") or order_names.get(symbol) or self._symbol_resolver.lookup_name(symbol),
                 "quantity": qty,
                 "available_quantity": avail,
                 "reserved_quantity": reserved_qty,
@@ -531,13 +556,14 @@ class LocalSandboxStore:
 
         total_equity = _q2(cash + reserved_cash + total_market_value)
         cumulative_pnl = _q2(total_equity - contributed_capital)
-        orders = list(state.get("orders", []))
         pending_count = sum(1 for row in orders if row.get("state") == "PENDING")
-        status = str(state.get("status", "DISABLED"))
         return {
             **calendar,
+            **mode,
             "schema": SCHEMA,
             "account_id": state.get("account_id", self.account_id),
+            "ledger_generation": state.get("ledger_generation", 1),
+            "generation_reset_day": state.get("generation_reset_day"),
             "enabled": status in {"ACTIVE", "PAUSED"},
             "active": status == "ACTIVE",
             "status": status,
@@ -561,11 +587,14 @@ class LocalSandboxStore:
             "unrealized_pnl": _money_str(total_unrealized_pnl),
             "cumulative_pnl": _money_str(cumulative_pnl),
             "total_fees": _money_str(total_fees),
+            "fill_count": len(state["fills"]),
+            "corporate_action_ids": sorted(state.get("corporate_actions", {})),
+            "cash_adjustment_ids": sorted(state.get("cash_adjustment_receipts", {})),
             "position_count": len(positions_out),
             "pending_order_count": pending_count,
             "pending_order_symbols": list(dict.fromkeys(row["symbol"] for row in orders if row["state"] == "PENDING")),
             "positions": positions_out,
-            "orders": orders[-100:],
+            "orders": [project_sandbox_order(order) for order in orders[-100:]],
             "price_rule_commitments": {key: _money_str(value) for key, value in _rule_commitments(state).items()},
             "fills": list(state.get("fills", []))[-100:],
             "events": list(state.get("events", []))[-40:],
@@ -593,6 +622,15 @@ class LocalSandboxStore:
                     if fills[index]["fill_id"] == last_fill_id:
                         return fills[index + 1:]
             return fills
+
+    def attribution_snapshot(self, moment):
+        """Read the full fill journal and marks at one ledger revision."""
+        with self._lock:
+            ledger = self._load_unlocked()
+            self._refresh_unlocked(ledger, moment)
+            snapshot = self._project(ledger, now_dt=moment)
+            ledger = ledger or {}
+            return snapshot, ledger.get("fills", []), ledger.get("corporate_actions", {}), ledger.get("cash_adjustment_receipts", {})
 
     def pending_orders(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -742,7 +780,7 @@ class LocalSandboxStore:
             state["net_cash_flows"] = _money_str(Decimal(state.get("net_cash_flows", "0.00")) + delta)
             state["version"] = int(state.get("version", 1)) + 1
             receipt = {"command_key": command_key, "action": action, "amount": amount_text,
-                       "delta": _money_str(delta), "available_cash": state["cash"]}
+                       "delta": _money_str(delta), "available_cash": state["cash"], "sandbox_day": state["sandbox_day"]}
             receipts[command_key] = receipt
             self._append_event(
                 state, "CASH_ADJUSTED",
@@ -822,6 +860,9 @@ class LocalSandboxStore:
             state = self._default_state(status="ACTIVE", initial_cash=seed, t_plus_one=keep_t1)
             if existing is not None:
                 state["version"] = int(existing.get("version", 1)) + 1
+                state["ledger_generation"] = existing.get("ledger_generation", 1) + 1
+                if existing["sandbox_day"] == state["sandbox_day"]:
+                    state["generation_reset_day"] = state["sandbox_day"]
             self._append_event(state, "RESET", f"已重置本地沙盒模拟账户，资金恢复为 ¥{_money_str(seed)}")
             self._save_unlocked(state)
             return self._project(state)
@@ -1015,11 +1056,16 @@ class LocalSandboxStore:
             if amount != _q2(amount):
                 raise LocalSandboxError("SANDBOX_ORDER_BUDGET_CAP_INVALID", "分票预算须精确到分。")
             budget = _money_str(amount)
+        for key in ("decision_ref", "card_id"):
+            ref = payload.get(key)
+            if ref is not None and (not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", ref)):
+                raise LocalSandboxError("SANDBOX_ORDER_REFERENCE_INVALID", f"{key} 引用格式无效。")
         return {
             "symbol": symbol, "side": side, "quantity": int(qty),
             "limit_price": limit_price, "reference_price": reference_price, "quote_source": quote_source,
             "execution_mode": execution_mode, "time_in_force": time_in_force, "allocation_budget": budget,
             "price_rule": price_rule,
+            **{key: payload[key] for key in ("decision_ref", "card_id") if payload.get(key)},
             **({"t_plus_zero": t_plus_zero} if t_plus_zero is not None else {}),
         }
 
@@ -1424,6 +1470,7 @@ class LocalSandboxStore:
         }
         fill = {
             "fill_id": f"SBX-F-{secrets.token_hex(8).upper()}", "order_id": order["order_id"],
+            "ledger_generation": state.get("ledger_generation", 1),
             "symbol": symbol, "side": side, "quantity": quantity, "fill_price": _price_str(fill_price, symbol),
             "notional": _money_str(notional), "fees": _fees_dict(fees), "realized_pnl": _money_str(fill_realized),
             "quote_source": quote.source, "execution_quote": evidence, "sandbox_day": quote.trade_date.isoformat(),
@@ -1433,6 +1480,9 @@ class LocalSandboxStore:
         }
         if order.get("price_rule"):
             fill["price_rule"] = dict(order["price_rule"])
+        fill.update({key: order[key] for key in ("decision_ref", "card_id") if key in order})
+        if order.get("trusted_decision_ref"):
+            fill["trusted_decision_ref"] = order["trusted_decision_ref"]
         if quote.practice_public_l1:
             fill["execution_note"] = PRACTICE_LABEL
         state["fills"].append(fill)
@@ -1513,7 +1563,7 @@ class LocalSandboxStore:
 
     def submit_order(
         self, payload: Mapping[str, Any], *, execution_quote: SandboxExecutionQuote | None = None,
-        now_dt: datetime | None = None,
+        now_dt: datetime | None = None, trusted_decision_ref: str | None = None,
     ) -> dict[str, Any]:
         command_key = self._command_key(payload)
         terms = self._order_terms(payload)
@@ -1528,6 +1578,8 @@ class LocalSandboxStore:
                 return cached
             execution_quote = self._available_order_book(terms["symbol"], execution_quote, moment)
             order = self._validate_order_request(state, terms, moment, execution_quote)
+            if trusted_decision_ref:
+                order["trusted_decision_ref"] = trusted_decision_ref
             return self._submit_order_unlocked(state, order, command_key, terms, execution_quote, moment)
 
     def submit_price_rule_order(
@@ -1636,6 +1688,7 @@ class LocalSandboxStore:
         order_id = f"SBX-O-{secrets.token_hex(8).upper()}"
         order = {
             "order_id": order_id, "symbol": validated["symbol"], "side": validated["side"],
+            "ledger_generation": state.get("ledger_generation", 1),
             "quantity": validated["quantity"], "filled_quantity": 0, "remaining_quantity": validated["quantity"],
             "limit_price": _price_str(validated["limit_price"], validated["symbol"]),
             "reference_price": _price_str(validated["reference_price"], validated["symbol"]),
@@ -1650,6 +1703,9 @@ class LocalSandboxStore:
             order["allocation_budget"] = validated["allocation_budget"]
         if validated["price_rule"] is not None:
             order["price_rule"] = validated["price_rule"]
+        order.update({key: terms[key] for key in ("decision_ref", "card_id") if key in terms})
+        if validated.get("trusted_decision_ref"):
+            order["trusted_decision_ref"] = validated["trusted_decision_ref"]
         if "t_plus_zero" in terms:
             state.setdefault("t_plus_zero_symbols", {})[order["symbol"]] = validated["t_plus_zero"]
 

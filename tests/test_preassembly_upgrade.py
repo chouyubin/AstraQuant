@@ -203,6 +203,55 @@ def sandbox_profile(tmp_path, monkeypatch):
     return profile
 
 
+def test_sandbox_risk_scan_wal_restore_and_unknown_path(sandbox_profile, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+    from aq_next.local_sandbox_paper import LocalSandboxStore
+    from aq_next.persistence import preassembly_upgrade as upgrade
+    from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+    sandbox = LocalSandboxStore(sandbox_profile)
+    sandbox.enable()
+    team = SandboxMultiAgentStore(sandbox_profile, sandbox.account_id)
+    journal = team.scan_journal
+    with closing(sqlite3.connect(journal.path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        journal._ensure(db)
+        team.evaluate_circuit("2026-12-11", "100000")
+        assert journal.flush_and_close(timeout=2)
+        expected = db.execute("SELECT * FROM scans").fetchall()
+        snapshot = {path: path.read_bytes() for path in journal.path.parent.glob(journal.path.name + "*")}
+        assert expected and snapshot[journal.path.with_name(journal.path.name + "-wal")]
+    for path, data in snapshot.items():
+        path.write_bytes(data)
+    root = sandbox_profile.parent
+    entries = upgrade._inventory(sandbox_profile, sandbox=True)
+    assert not any(name.endswith("-shm") for name in entries)
+    account = upgrade._validate_source(sandbox_profile, entries, sandbox=True, scratch=root)
+    bundle = root / "protected.bin"
+    monkeypatch.setattr(upgrade, "_crypt", lambda raw, *, decrypt: raw)
+    bundle.write_bytes(upgrade._archive(sandbox_profile, entries, {
+        "schema": upgrade._SANDBOX_SCHEMA, "reference": "test", "authority": "local",
+        "root": upgrade._binding(root), "account_id": account,
+    }))
+    stage = root / "stage"
+    stage.mkdir()
+    upgrade._unpack(bundle, stage, root, "test", "local")
+    with closing(sqlite3.connect(stage / journal.path.relative_to(sandbox_profile))) as db:
+        assert db.execute("SELECT * FROM scans").fetchall() == expected
+        db.execute("UPDATE scans SET payload=json_set(payload,'$.account_id','other')")
+        db.commit()
+        with pytest.raises(PreassemblyUpgradeError, match="ACCOUNT_OWNER_MISMATCH"):
+            upgrade._check_sandbox_sqlite(stage, entries, sandbox_profile)
+        db.execute("ALTER TABLE scans ADD COLUMN unexpected TEXT")
+    with pytest.raises(PreassemblyUpgradeError, match="SQLITE_INVALID"):
+        upgrade._check_sandbox_sqlite(stage, entries, sandbox_profile)
+    journal.path.with_name("multi-agent-other.risk-scans.sqlite3").touch()
+    with pytest.raises(PreassemblyUpgradeError) as caught:
+        upgrade._inventory(sandbox_profile, sandbox=True)
+    assert caught.value.detail is upgrade.PreassemblyUpgradeDetail.UNKNOWN_PATH
+
+
 def test_default_sandbox_backup_restores_ledger_watchlist_chat_and_knowledge(sandbox_profile):
     from decimal import Decimal
 
@@ -217,6 +266,8 @@ def test_default_sandbox_backup_restores_ledger_watchlist_chat_and_knowledge(san
     sandbox = LocalSandboxStore(profile)
     sandbox.enable(initial_cash="123456.78")
     team = SandboxMultiAgentStore(profile, sandbox.account_id)
+    team.evaluate_circuit("2026-12-11", "123456.78")
+    assert team.scan_journal.flush_and_close(timeout=2)
     team.add_watchlist_items([{"symbol": "601899.SH"}])
     archived = b'{"id":"PRL-1","rule_id":"PR-1","symbol":"601899.SH","outcome":"ALERTED"}\n'
     team.price_rule_history_path.write_bytes(archived)
@@ -251,6 +302,7 @@ def test_default_sandbox_backup_restores_ledger_watchlist_chat_and_knowledge(san
         desktop.main(["--aqn-restore-preassembly-upgrade", reference])
     assert restored.value.code == 0
     for name in ("local-sandbox-paper/sandbox-default.json", "local-sandbox-paper/multi-agent-sandbox-default.json",
+                 "local-sandbox-paper/multi-agent-sandbox-default.risk-scans.sqlite3",
                  "strategy-workspace.sqlite3", "research-documents.sqlite3", "model-budget.sqlite3"):
         assert (original / name).read_bytes() == (profile / name).read_bytes()
     assert LocalSandboxStore(profile).status()["available_cash"] == "123456.78"
@@ -440,7 +492,7 @@ def test_standard_prepare_rejects_unverified_weixin_layout(sandbox_profile, dama
         elif damage == "unknown-account-leaf":
             (channel / "accounts" / "unknown.json").touch()
         elif damage == "unknown-rotation":
-            (runtime.state_dir / "openclaw.json.bak.5").touch()
+            (runtime.state_dir / "openclaw.json.bak.unknown").touch()
         elif damage == "foreign-runtime":
             (runtime.state_dir.parent / ("0" * 32)).mkdir()
         elif damage == "missing-credential":

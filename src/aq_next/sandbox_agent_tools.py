@@ -19,17 +19,79 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+from pathlib import Path
 import re
 import secrets
+from threading import Lock
 
+from aq_next.agent_task_dispatch import _DISPATCH_CENTERS as _DISPATCH_CENTERS
+from aq_next.agent_task_dispatch import dispatch_snapshot, shared_dispatch_center, v2_research_roles
+from aq_next.home_conversation import contains_sensitive_home_text
 from aq_next.local_sandbox_paper import LocalSandboxError
-from aq_next.sandbox_action_policy import ActionTier, evaluate_action_policy, tier_of
+from aq_next.persistence.path_guard import assert_owned_directory, assert_regular_owned_file
+from aq_next.sandbox_action_policy import ActionTier, autopilot_patch_decision, evaluate_action_policy, tier_of
+from aq_next.unified_memory import ROLE_KEYS
 
 MAX_NOTE_CHARS = 4000
 MAX_DISCIPLINE_CHARS = 600
 MAX_DISCIPLINES = 12
 CHANNEL_DESKTOP = "desktop"
 CHANNEL_WEIXIN = "weixin"
+_WORKSPACE_LOCK = Lock()
+_RESEARCH_ACTIONS = {
+    "build_execution_card": ("preview", "create", "get_latest"),
+    "manage_dispatch_tasks": ("list", "status", "get", "roles", "submit", "cancel"),
+}
+_ROUTING_STATE_FIELDS = ("model_routing_mode", "primary_model", "role_model_bindings", "fallback_models")
+_MODEL_TOKEN = r"[\w./:-]+(?:@[\w.-]+)?"
+_ROLE_NAMES = dict(zip(("助手", "盯盘", "研究", "复盘"), ROLE_KEYS))
+
+
+def parse_advisor_config(message):
+    """Bind chat configuration changes to the user's own mode, model or preset."""
+    text = re.sub(r"^(?:(?:请|帮我|给我|麻烦)\s*)+", "", message.strip()).rstrip("。！!")
+    if re.fullmatch(r"(?:查(?:看|询)?|看看|列出|显示)\s*(?:自定义)?策略(?:预设|方案|模板)?", text):
+        return "manage_strategy_presets", {"action": "list"}
+    if re.fullmatch(r"(?:查(?:看|询)?|看看|显示)\s*(?:当前)?模型路由", text):
+        return "manage_model_routing", {"action": "get"}
+    preset = re.fullmatch(r"(?:保存|新建)\s*(?:自定义)?策略\s*[「“]?([^「」“”：:\n]{1,64})[」”]?\s*[:：]\s*(.+)", text)
+    if preset:
+        return "manage_strategy_presets", {"action": "save", "name": preset[1].strip(), "prompt": preset[2]}
+    preset = re.fullmatch(r"(?:使用|应用|启用|采用|切换到)\s*(?:自定义)?策略\s*[「“]?([^「」“”\n]{1,64})[」”]?", text)
+    if preset:
+        return "manage_strategy_presets", {"action": "use", "name": preset[1].strip()}
+    mode = re.fullmatch(
+        r"(?:切换|切|改|设置)\s*(?:模型路由|路由模式|模型模式)?\s*(?:到|成|为)?\s*"
+        r"(single|per_role|单模型全包|分角色定制|分角色)\s*(?:模式)?", text, re.I,
+    )
+    if mode:
+        value = "single" if mode[1].lower() in {"single", "单模型全包"} else "per_role"
+        return "manage_model_routing", {"action": "set", "mode": value}
+    change = re.fullmatch(
+        rf"(?:切换|切|改|设置)\s*(?:到)?\s*(主力|备选|备用|{'|'.join((*ROLE_KEYS, *_ROLE_NAMES))})"
+        rf"\s*(?:模型)?\s*(?:到|成|为|[:：])?\s*({_MODEL_TOKEN}(?:\s*[、,，]\s*{_MODEL_TOKEN})*)",
+        text, re.I,
+    )
+    if change:
+        target, models = change[1].lower(), re.split(r"\s*[、,，]\s*", change[2])
+        if target in {"备选", "备用"}:
+            return "manage_model_routing", {"action": "set", "fallback_models": models}
+        if len(models) == 1:
+            field = {"primary_model": models[0]} if target == "主力" else {
+                "role": _ROLE_NAMES.get(target, target), "role_model": models[0],
+            }
+            return "manage_model_routing", {"action": "set", **field}
+    return None
+
+
+def _read_workspace_json(path):
+    assert_owned_directory(path.parent, allow_missing=True)
+    if assert_regular_owned_file(path, allow_missing=True) is None:
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
 
 _CONFIRM_ACTIONS = {
     "order": "模拟委托",
@@ -182,15 +244,12 @@ def build_system_health_report(sandbox_store, team_store, runtime=None):
     pingan_state, minute_order = "UNKNOWN", list(runtime.get("minute_source_order") or ())
     if sources is not None:
         try:
-            verified = bool(sources.pingan_skill_verified_api_key())
-        except Exception:
-            verified = False
-        pingan_state = "VERIFIED" if verified else "NOT_CONFIGURED"
-        try:
             status = sources.public_status()
             minute_order = list(status.get("minute_source_order") or minute_order)
+            if type(status.get("pingan_verified")) is bool:
+                pingan_state = "VERIFIED" if status["pingan_verified"] else "NOT_CONFIGURED"
         except Exception:
-            pass
+            pingan_state = "FAILED"
 
     weixin = runtime.get("weixin_status") or {}
     model = runtime.get("model_status") or {}
@@ -200,7 +259,8 @@ def build_system_health_report(sandbox_store, team_store, runtime=None):
         f"持仓 {len(snapshot.get('positions') or ())} 只 · 挂单 {len(open_orders)} 笔",
         f"默认模型：{(model.get('model') or '未配置')} · 云端上下文授权："
         f"{'已授权' if model.get('remote_authorized') else '未授权'}",
-        f"平安投研：{'已校验 API Key' if pingan_state == 'VERIFIED' else '未配置或未校验'}",
+        "平安投研：" + {"VERIFIED": "已校验 API Key", "NOT_CONFIGURED": "未配置或未校验",
+                       "FAILED": "检查失败", "UNKNOWN": "状态未知"}[pingan_state],
         f"分钟盘源顺序：{' → '.join(minute_order) if minute_order else '使用内置默认顺序'}",
         f"个人微信：{weixin.get('state') or '未启用'}",
         "自动盯盘：" + ("已开启" if autopilot["enabled"] else "已关闭")
@@ -297,17 +357,14 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         _, refused = policy("get_sandbox_analytics")
         if refused:
             return refused
-        from aq_next.sandbox_analytics import analytics, benchmark_closes
+        from aq_next.sandbox_analytics import analytics_with_benchmark
 
-        state = sandbox_store.analytics_state()
-        days = state.get("nav_history", {}).get("days", {})
-        prices = benchmark_closes(benchmark, days) if include_benchmark else {}
-        report = analytics(state, benchmark, prices)
+        report = analytics_with_benchmark(sandbox_store.analytics_state(), benchmark, include_benchmark)
         if remote:
-            report = {key: value for key, value in report.items()
-                      if key in {"schema", "days", "benchmark", "return_pct", "max_drawdown_pct",
-                                 "win_rate", "trade_count", "generated_at"}
-                      or isinstance(value, (int, str, bool))}
+            report.pop("curve")
+            # Average trade P&L and fees are account currency amounts.
+            report["metrics"] = {key: value for key, value in report["metrics"].items()
+                                 if key not in {"average_trade_pnl", "total_fees"}}
             report["amounts_redacted"] = True
         return _ok(report)
 
@@ -319,9 +376,11 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
 
         result = perform_review(
             sandbox_store=sandbox_store, team_store=team_store, force=bool(force), origin_channel=channel,
+            profile_lease=runtime.get("profile_lease"),
         )
         review = result.get("review")
-        return _ok({"status": result.get("status"), "summary": (review or {}).get("summary"),
+        return _ok({"status": result.get("status"), "causal_index_status": result["causal_index_status"],
+                    "summary": (review or {}).get("summary"),
                     "day": (review or {}).get("day")})
 
     # -- market ------------------------------------------------------------
@@ -495,8 +554,6 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             return _draft(_card("sandbox_reset", message, channel, read_only, action,
                                 policy_action="sandbox_lifecycle_control",
                                 summary="确认重置沙盒：全部持仓、挂单与账本将按初始资金重建。"))
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         if action == "status":
             snapshot = sandbox_store.status()
             return _ok({key: snapshot.get(key) for key in ("status", "enabled", "sandbox_day",
@@ -518,7 +575,12 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             return _error("SANDBOX_UNDO_UNAVAILABLE", "当前会话没有可撤销的沙盒操作。")
         result = undo_sandbox_action(team_store, receipts[-1]["receipt_id"],
                                      sync_display_watchlist=sync_display_watchlist)
-        return _ok({key: result.get(key) for key in ("kind", "summary", "receipt_id")})
+        if result.get("kind") == "ACTION_CONFIRM":
+            return _draft({**result, "channel": channel, "requires_explicit_confirmation": True,
+                           "policy_tier": ActionTier.HIGH_RISK_CONFIRM.value})
+        receipt = result["receipt"]
+        return _ok({**result, "changed": True, "receipt_id": receipt["receipt_id"],
+                    "summary": "已撤销：" + receipt["summary"]})
 
     # -- watchlist and per-symbol strategy ---------------------------------
     def manage_watchlist(action="list", symbols=None):
@@ -537,7 +599,7 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         if action == "clear_all":
             items = team_store.status().get("watchlist_items") or ()
             if not items:
-                return _message("自选已经是空的。")
+                return _ok({"summary": "自选已经是空的。", "changed": False})
             if decision["decision"] == "CONFIRM":
                 syms = [row["symbol"] for row in items]
                 card = _card("clear_watchlist", message, channel, read_only, action,
@@ -549,11 +611,9 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
                 return _draft(card)
             result = change_watchlist(team_store, "remove", list(items),
                                       sync_display_watchlist=sync_display_watchlist)
-            return _ok({"summary": result.get("summary"), "removed": len(items)})
+            return _ok({"summary": result.get("summary"), "removed": len(items), "changed": bool(result["receipt_id"])})
         if action not in {"add", "remove"}:
             return _error("SANDBOX_WATCHLIST_ACTION_INVALID", "支持 list / add / remove / clear_all。")
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         wanted = [_symbol(value) for value in (symbols or ())]
         if not wanted:
             return _error("SANDBOX_SYMBOL_INVALID", "请提供要加入或移出的证券代码。")
@@ -571,7 +631,8 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         else:
             result = change_watchlist(team_store, "remove", items,
                                       sync_display_watchlist=sync_display_watchlist)
-        return _ok({"summary": result.get("summary"), "action": action, "symbols": wanted})
+        return _ok({"summary": result.get("summary"), "action": action, "symbols": wanted,
+                    "changed": bool(result["receipt_id"])})
 
     def manage_symbol_strategy(action="get", symbol=None, stop_loss_price=None, take_profit_price=None,
                                target_position_pct=None, entry_low=None, entry_high=None,
@@ -579,8 +640,6 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         decision, refused = policy("manage_symbol_strategy", action)
         if refused is not None:
             return refused
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         strategies = team_store.status().get("symbol_strategies") or {}
         if action in {"get", "list"}:
             if symbol:
@@ -593,7 +652,8 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             return _error("SANDBOX_SYMBOL_INVALID", "请提供证券代码。")
         if action == "clear":
             result = team_store.delete_symbol_strategy(target)
-            return _ok({"summary": f"已移除 {target} 的策略卡。", "result": result})
+            summary = f"已移除 {target} 的策略卡。" if result["changed"] else f"{target} 没有策略卡。"
+            return _ok({**result, "summary": summary, "result": result})
         patch = {}
         if action == "set_stop_loss":
             patch["stop_loss_price"] = float(_decimal(stop_loss_price, code="SANDBOX_STRATEGY_INVALID",
@@ -611,14 +671,17 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
                 return _error("SANDBOX_STRATEGY_INVALID", "建仓区间下限不能高于上限。")
             patch["entry_low"], patch["entry_high"] = float(low), float(high)
         elif action == "set_auto_trade":
+            from aq_next.sandbox_action_policy import matches_auto_trade_switch
+
             if type(auto_trade_enabled) is not bool:
                 return _error("SANDBOX_STRATEGY_INVALID", "请说明开启或关闭自动交易。")
-            team_store.update_watchlist_item(target, auto_trade_enabled=auto_trade_enabled)
-            patch["auto_trade_enabled"] = auto_trade_enabled
+            if not matches_auto_trade_switch(message, target, team_store._directory.lookup_name(target), auto_trade_enabled):
+                return _error("AUTO_TRADE_INTENT_REQUIRED", "请明确指定证券及开启或关闭自动交易。")
+            return _ok(team_store.update_watchlist_item(target, auto_trade_enabled=auto_trade_enabled, record_receipt=True))
         else:
             return _error("SANDBOX_STRATEGY_INVALID", "不支持该策略修改动作。")
-        card = team_store.upsert_symbol_strategy(target, patch)
-        return _ok({"symbol": target, "strategy": card, "patch": patch,
+        card = team_store.upsert_symbol_strategy(target, patch, record_receipt=True)
+        return _ok({"symbol": target, **card, "patch": patch,
                     "summary": f"已更新 {target} 的策略参数。"})
 
     # -- autopilot / observation / proposals -------------------------------
@@ -629,8 +692,6 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         if action == "get":
             autopilot = team_store.status()["autopilot"]
             return _ok({key: autopilot.get(key) for key in _AUTOPILOT_FIELDS})
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         patch = {}
         for key, value in fields.items():
             if key not in _AUTOPILOT_FIELDS or value is None:
@@ -651,15 +712,23 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             patch[key] = value
         if not patch:
             return _error("SANDBOX_AUTOPILOT_CONFIG_INVALID", "请提供要修改的风控参数。")
-        if decision["decision"] == "CONFIRM":
-            card = _card("full_auto", message, channel, read_only, action,
-                         policy_action="manage_autopilot_config",
-                         autopilot=patch,
-                         summary="确认开启沙盒全自动交易。")
-            return _draft(card)
-        result = team_store.update_config({"autopilot": patch})
-        return _ok({"autopilot": {key: result["autopilot"].get(key) for key in patch},
-                    "summary": "已更新自动盯盘与风控参数。"})
+        from aq_next.sandbox_chat_actions import change_config
+
+        with team_store._lock:
+            current = team_store.status()["autopilot"]
+            verdict = autopilot_patch_decision(message, patch, current)
+            if verdict == "DENY":
+                return _error("ACTION_POLICY_DENIED", "原句未明确授权此项自动盯盘或风控修改。")
+            if verdict == "CONFIRM":
+                full = (patch.get("execution_mode") == "FULL_AUTO" and patch.get("enabled", True)
+                        and patch.keys() <= {"execution_mode", "enabled"})
+                card = _card("full_auto" if full else "update_config", message, channel, read_only, action,
+                             policy_action="manage_autopilot_config", autopilot=patch,
+                             policy_tier=ActionTier.HIGH_RISK_CONFIRM.value,
+                             summary="请在桌面核对并确认模拟配置：" + "，".join(f"{key}={value}" for key, value in patch.items()))
+                return _draft(card)
+            result = change_config(team_store, patch)
+            return _ok({**result, "changed": bool(result["receipt_id"]), "autopilot": patch})
 
     def trigger_observation_now():
         _, refused = policy("trigger_observation_now")
@@ -676,8 +745,8 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             stop_requested=(runtime.get("cancel_event").is_set
                             if runtime.get("cancel_event") is not None else None),
         )
-        return _ok({key: result.get(key) for key in ("status", "summary", "cycle_at", "matched_orders",
-                                                     "exits", "proposals")})
+        return _ok({key: result[key] for key in ("status", "summary", "cycle_at", "reason",
+                                                 "matched_orders_count", "triggered_runs") if key in result})
 
     def manage_proposals(action="list", proposal_id=None):
         decision, refused = policy("manage_proposals", action)
@@ -703,14 +772,12 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         decision, refused = policy("save_research_note_or_preference", kind)
         if refused is not None:
             return refused
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         body = str(text or "").strip()
         if not 1 <= len(body) <= MAX_NOTE_CHARS:
             return _error("SANDBOX_NOTE_INVALID", f"请提供 1 至 {MAX_NOTE_CHARS} 字的笔记或纪律。")
         if kind == "discipline":
             saved = team_store.add_trading_discipline(body[:MAX_DISCIPLINE_CHARS])
-            return _ok({"kind": "discipline", "disciplines": saved["disciplines"],
+            return _ok({"kind": "discipline", "changed": True, "disciplines": saved["disciplines"],
                         "summary": "已记住这条选股与交易纪律，之后的手动研判和定时任务会自动带上。"})
         from aq_next.sandbox_chat_knowledge import _library
 
@@ -726,15 +793,13 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         decision, refused = policy("switch_runtime_preferences", kind)
         if refused is not None:
             return refused
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
         if kind == "model":
             # Only a route the settings already hold may be selected; keys never move.
             route = {"service_id": str(service_id or "default").strip()[:128],
                      "model": str(model or "").strip()[:512]}
             if not route["model"]:
                 return _error("SANDBOX_DEFAULT_CHAT_MODEL_INVALID", "请提供已配置的模型名称。")
-            update = team_store.update_config({"default_chat_model": route})
+            update = team_store.update_config({"default_chat_model": route}, preserve_circuit=True)
             return _ok({"default_chat_model": update.get("default_chat_model"),
                         "summary": "已切换默认对话模型（不改动任何 API Key 或云授权）。"})
         if kind == "minute_source_order":
@@ -746,22 +811,330 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
             return _ok({"minute_source_order": result, "summary": "已更新分钟盘源优先级。"})
         return _error("SANDBOX_PREFERENCE_INVALID", "支持 model / minute_source_order。")
 
+    def advisor_policy(tool, arguments, read_action):
+        action = arguments["action"]
+        _, refusal = policy(tool, action)
+        if refusal is not None:
+            return refusal
+        if action != read_action and parse_advisor_config(message) != (tool, arguments):
+            return _error("ADVISOR_CONFIG_INTENT_REQUIRED", "请在原指令中明确指定要保存的策略或模型路由。")
+        return None
+
+    def manage_strategy_presets(action="list", name=None, prompt=None):
+        if action not in {"list", "save", "use"}:
+            return _error("INVALID_ARGUMENT", "策略操作支持查询、启用和保存。")
+        fields = {key: value for key, value in (("name", name), ("prompt", prompt)) if value is not None}
+        refusal = advisor_policy("manage_strategy_presets", {"action": action, **fields}, "list")
+        if refusal is not None:
+            return refusal
+        from aq_next.strategy_presets import StrategyPresetStore
+
+        store = StrategyPresetStore(team_store.profile_root)
+        try:
+            if action == "save":
+                preset_id = "custom-" + sha256(name.encode("utf-8")).hexdigest()[:24]
+                preset = store.save_custom_preset({"preset_id": preset_id, **fields})
+                return _ok({"preset": preset, "summary": f"已保存策略「{preset['name']}」。"})
+            result = store.list_presets()
+            if action == "use":
+                matches = [row for row in result["presets"] if name in (row["name"], row["preset_id"])]
+                if len(matches) != 1:
+                    return _error("STRATEGY_PRESET_NOT_UNIQUE", "请用唯一的策略名称或 ID 指定方案。")
+                active = store.set_active_presets([matches[0]["preset_id"]])
+                return _ok({"active_preset_ids": active, "summary": f"已启用策略「{matches[0]['name']}」。"})
+        except (ValueError, OSError):
+            return _error("STRATEGY_PRESET_CONFIG_FAILED", "策略设置未保存，请在桌面核对后重试。")
+        active = set(result["active_preset_ids"])
+        labels = [row["name"] + ("（已启用）" if row["preset_id"] in active else "") for row in result["presets"]]
+        return _ok({**result, "summary": "策略方案：" + "、".join(labels)})
+
+    def manage_model_routing(action="get", mode=None, primary_model=None, role=None, role_model=None, fallback_models=None):
+        if action not in {"get", "set"}:
+            return _error("INVALID_ARGUMENT", "模型路由操作支持查询和修改。")
+        fields = {key: value for key, value in (
+            ("mode", mode), ("primary_model", primary_model), ("role", role), ("role_model", role_model),
+            ("fallback_models", fallback_models),
+        ) if value is not None}
+        refusal = advisor_policy("manage_model_routing", {"action": action, **fields}, "get")
+        if refusal is not None:
+            return refusal
+        if action == "set":
+            from aq_next.providers.personal_home_chat import chat_options
+
+            requested = [model for model in (primary_model, role_model, *(fallback_models or ())) if model]
+            routes = {}
+            settings = runtime.get("settings_store")
+            if requested and settings is None:
+                return _error("MODEL_ROUTING_NOT_CONFIGURED", "请先在设置中保存模型。")
+            options = chat_options(settings, {})["models"] if requested else []
+            for token in requested:
+                model, _, service = token.partition("@")
+                matches = [row for row in options if row["model"].casefold() == model.casefold()
+                           and (not service or service in (row["service_id"], row["connection_id"]))]
+                if len(matches) != 1:
+                    return _error("MODEL_ROUTE_NOT_UNIQUE", "请选择已保存的唯一模型，重名时请使用「模型名@服务ID」。")
+                routes[token] = {key: matches[0][key] for key in ("model", "connection_id", "service_id")}
+            with team_store._lock:
+                bindings = team_store.status()["role_model_bindings"] if role else None
+                if role:
+                    bindings = {**bindings, role: routes[role_model]}
+                written = team_store.configure_model_routing(
+                    mode=mode, primary_model=routes.get(primary_model), role_bindings=bindings,
+                    fallback_models=[routes[token] for token in fallback_models] if fallback_models is not None else None,
+                )
+                read_back = team_store.status()
+                if any(read_back[key] != value for key, value in written.items()):
+                    return _error("MODEL_ROUTING_READ_BACK_MISMATCH", "模型设置未能核对成功，请在桌面设置中检查。")
+        else:
+            read_back = team_store.status()
+        routing = {key: read_back[key] for key in _ROUTING_STATE_FIELDS}
+        primary = (routing["primary_model"] or {}).get("model", "未设置")
+        backups = "、".join(row["model"] for row in routing["fallback_models"]) or "未设置"
+        role_names = {key: label for label, key in _ROLE_NAMES.items()}
+        roles = "、".join(f"{role_names.get(key, '其他分工')} {row['model']}"
+                          for key, row in routing["role_model_bindings"].items()) or "未设置"
+        mode_label = "一个模型处理全部工作" if routing["model_routing_mode"] == "single" else "按分工使用不同模型"
+        return _ok({**routing, "summary": f"当前模型设置 · {mode_label} · 主用 {primary} · 备用 {backups} · 分工 {roles}。"})
+
     def manage_intraday_alerts(action="list", rule_id=None, kind=None, symbol=None, low=None, high=None,
                                pct=None, window_minutes=None, cooldown_seconds=None,
                                notify_weixin=None, notify_desktop=None, name=None):
         decision, refused = policy("manage_intraday_alerts", action)
         if refused is not None:
             return refused
-        if decision["decision"] == "CLARIFY":
-            return _denied(decision)
-        from aq_next.sandbox_intraday_alerts import manage_intraday_alerts as _manage_alerts
+        from aq_next.sandbox_intraday_alerts import (
+            grounded_alert_action, manage_intraday_alerts as _manage_alerts, parse_intraday_alert_command,
+        )
+
+        if not grounded_alert_action(message, action, rule_id):
+            return _denied({**decision, "decision": "DENY", "reason": "ALERT_INTENT_REQUIRED",
+                            "summary": "请在当前消息中明确说明盘中提醒的操作和编号。"})
         req = {k: v for k, v in (
             ("action", action), ("rule_id", rule_id), ("kind", kind), ("symbol", symbol),
             ("low", low), ("high", high), ("pct", pct), ("window_minutes", window_minutes),
             ("cooldown_seconds", cooldown_seconds), ("notify_weixin", notify_weixin),
             ("notify_desktop", notify_desktop), ("name", name),
         ) if v is not None}
-        return _ok(_manage_alerts(team_store, req, sandbox_store=sandbox_store))
+        if action in {"create", "update"}:
+            parsed = parse_intraday_alert_command(
+                message, runtime.get("resolver") or team_store._directory,
+                shared_context=team_store.get_shared_context(), session_id=payload.get("thread_id"),
+            ) or {}
+            if action == "update":
+                req["rule_id"] = rule_id.upper()
+                matches = req == parsed
+            else:
+                matches = parsed.get("action") == "create" and all(parsed.get(key) == value for key, value in req.items())
+            if not matches:
+                return _denied({**decision, "decision": "DENY", "reason": "ALERT_INTENT_REQUIRED",
+                                "summary": "提醒的字段和值须与原句明确指定的内容一致。"})
+            req = parsed
+        result = _manage_alerts(team_store, req, sandbox_store=sandbox_store, session_id=payload.get("thread_id"))
+        sync_worker = (runtime.get("thread_context") or {}).get("sync_intraday_worker")
+        if action != "list" and sync_worker is not None:
+            sync_worker()
+        return _ok(result)
+
+    def compute_quant_indicators(symbol, interval="1d", limit=90, bars=None):
+        _, refused = policy("compute_quant_indicators")
+        if refused:
+            return refused
+        from aq_next.data.freshness import assess_market_freshness
+        from aq_next.market_terminal import MarketTerminal, MarketTerminalError
+        from aq_next.quant_toolkit import compute_technical_indicators
+
+        symbol = _symbol(symbol)
+        if bars is None:
+            terminal = runtime.get("market_terminal")
+            if terminal is None:
+                if runtime.get("allow_network_quotes", True) is False:
+                    return _error("NETWORK_DISABLED", "当前未提供行情终端，且已关闭联网行情。")
+                terminal = MarketTerminal()
+            try:
+                market = terminal.read(symbol, interval=interval, limit=limit)
+            except MarketTerminalError as exc:
+                return _error(exc.code, str(exc))
+            bars = market.get("bars")
+            freshness = market.get("freshness")
+        else:
+            freshness = None
+        if not bars:
+            return _error("NO_DATA", "没有可用于计算的 K 线。")
+        try:
+            indicators = compute_technical_indicators(bars)
+        except ValueError as exc:
+            return _error("INVALID_ARGUMENT", str(exc))
+        if freshness is None:
+            freshness = assess_market_freshness(source=None, observed_at=indicators["latest_time"])
+        return _ok({"symbol": symbol, "interval": interval, "indicators": indicators,
+                    "freshness": freshness, "execution_evidence": False})
+
+    def screen_quant_candidates(rules, universe_rows=None):
+        _, refused = policy("screen_quant_candidates")
+        if refused:
+            return refused
+        from aq_next.quant_toolkit import screen_candidates
+
+        if universe_rows is None:
+            return _error("NO_DATA", "请先取得候选池的指标、基本面或 K 线，再按规则筛选。")
+        try:
+            return _ok(screen_candidates(universe_rows, rules))
+        except (TypeError, ValueError) as exc:
+            return _error("INVALID_ARGUMENT", str(exc))
+
+    def run_readonly_factor(factor_name, code, data_context=None, timeout_seconds=10, expected_version=None, *, _preview_only=False):
+        _, refused = policy("run_readonly_factor")
+        if refused:
+            return refused
+        from aq_next.execution_card import _sensitive
+        from aq_next.quant_toolkit import preview_readonly_factor_script, run_readonly_factor_script
+
+        root = runtime.get("profile_root")
+        preview = read_only or _preview_only
+        if root is None and not preview:
+            return _error("TOOL_UNAVAILABLE", "当前入口没有可归档因子的工作区。")
+        if contains_sensitive_home_text(code) or _sensitive(data_context):
+            return _error("FACTOR_REJECTED", "因子源码或数据包含敏感内容，请先脱敏。")
+        version = {"expected_version": expected_version} if expected_version is not None else {}
+        params = dict(factor_name=factor_name, code=code, data_context=data_context or {}, timeout_seconds=timeout_seconds)
+        result = (preview_readonly_factor_script(**params) if preview else
+                  run_readonly_factor_script(root, **params, **version))
+        if not result["ok"]:
+            return _error(result["status"], result["error"])
+        if not preview and result.get("result_path"):
+            result = {**result, "changed": True, "summary": f"因子 {factor_name} 的结果已归档。"}
+        return _ok(result)
+
+    def build_execution_card(action="create", *, symbol, **fields):
+        _, refused = policy("build_execution_card", action)
+        if refused:
+            return refused
+        from aq_next.ashare_symbol_resolver import AshareSymbolResolver
+        from aq_next.execution_card import (
+            archive_execution_card, build_execution_card as build_card,
+            render_execution_card_markdown, render_weixin_brief,
+        )
+
+        if action not in _RESEARCH_ACTIONS["build_execution_card"]:
+            return _error("INVALID_ARGUMENT", "执行卡操作支持 preview、create、get_latest。")
+        root = runtime.get("profile_root")
+        if root is None and action != "preview":
+            return _error("TOOL_UNAVAILABLE", "当前入口没有执行卡工作区。")
+        try:
+            symbol = _symbol(symbol)
+            if action == "create":
+                resolver = runtime.get("resolver")
+                if resolver is None:
+                    resolver = AshareSymbolResolver(root, allow_network=False)
+                match = resolver.resolve_query(symbol).get("match")
+                if not match or match.get("symbol") != symbol:
+                    return _error("SANDBOX_SYMBOL_INVALID", "请先核验证券代码。")
+            if action == "get_latest":
+                path = Path(root) / "workspace" / "symbols" / f"{symbol}_latest_card.json"
+                with _WORKSPACE_LOCK:
+                    card = _read_workspace_json(path)
+                if card is None:
+                    return _error("NO_DATA", f"{symbol} 尚无已归档执行卡。")
+            else:
+                if "direction" not in fields:
+                    return _error("INVALID_ARGUMENT", "请提供执行卡方向：BUY、SELL、HOLD 或 WATCH。")
+                card = build_card(symbol=symbol, **fields)
+            if remote and action == "get_latest":
+                card = {key: value for key, value in card.items() if key not in {
+                    "account_equity", "available_cash", "risk_budget_pct", "risk_amount", "position_sizing",
+                    "suggested_shares", "max_position_pct", "sizing_assumptions",
+                }}
+            data = {"card": card, "weixin_brief": render_weixin_brief(card, report_hint=action != "preview")}
+            if action == "create":
+                with _WORKSPACE_LOCK:
+                    paths = archive_execution_card(root, card)
+                data["artifact_paths"] = {kind: str(path) for kind, path in paths.items()}
+            else:
+                data["markdown"] = render_execution_card_markdown(card)
+        except LocalSandboxError as exc:
+            return _error(exc.code, str(exc))
+        except (OSError, TypeError, ValueError, InvalidOperation) as exc:
+            return _error("TOOL_FAILED", str(exc))
+        return _ok(data)
+
+    def manage_dispatch_tasks(action="list", task_id=None, goal=None, symbols=None,
+                              kind="deep_research", role_key="researcher"):
+        if action == "status":
+            action = "get"
+        _, refused = policy("manage_dispatch_tasks", action)
+        if refused:
+            return refused
+        if action not in _RESEARCH_ACTIONS["manage_dispatch_tasks"]:
+            return _error("INVALID_ARGUMENT", "派发任务操作支持 list、get、roles、submit、cancel。")
+        if action == "roles":
+            return _ok({"roles": list(v2_research_roles())})
+        root = runtime.get("profile_root")
+        if root is None:
+            return _error("TOOL_UNAVAILABLE", "当前入口没有派发任务工作区。")
+        if action in {"get", "cancel"} and not task_id:
+            return _error("INVALID_ARGUMENT", "请提供派发任务编号。")
+        if action == "submit" and (not isinstance(goal, str) or not goal.strip() or role_key not in ROLE_KEYS):
+            return _error("INVALID_ARGUMENT", "请提供派发任务目标和有效角色。")
+        if action == "submit" and kind == "team_research" and not symbols:
+            return _error("INVALID_ARGUMENT", "多角色研判需要至少一个证券代码。")
+        task_id = task_id.upper() if task_id else None
+
+        def project(task):
+            if not remote:
+                return task
+            return {key: task[key] for key in ("task_id", "status", "research_status", "stage", "progress", "symbols")
+                    if key in task}
+
+        try:
+            lease = runtime.get("profile_lease")
+            if action == "list":
+                return _ok({"tasks": [project(task) for task in dispatch_snapshot(root, profile_lease=lease)]})
+            if action == "get":
+                task = dispatch_snapshot(root, task_id, profile_lease=lease)
+            elif action == "submit":
+                center = shared_dispatch_center(root, profile_lease=lease)
+                task = center.submit_task(goal=goal, symbols=[_symbol(symbol) for symbol in symbols or ()],
+                                          kind=kind, role_key=role_key, origin_channel=channel,
+                                          runner=run_dispatched_research)
+            elif action == "cancel":
+                task = shared_dispatch_center(root, profile_lease=lease).cancel_task(task_id)
+                if task is not None:
+                    if not task["changed"]:
+                        return _error("INVALID_ARGUMENT", f"未取消 {task_id}：{task['reason']}（{task['status']}）。")
+                    return _ok({"task": project(task), "changed": True, "summary": f"取消派发任务：{task['status']}"})
+        except (OSError, ValueError) as exc:
+            return _error("TOOL_FAILED", str(exc))
+        return _ok({"task": project(task)}) if task is not None else _error("NO_DATA", "未找到该派发任务。")
+
+    def run_dispatched_research(task, signal, report_progress):
+        from aq_next.agent_task_dispatch import classify_route_mode, research_status_for_result, run_configured_quant_dispatch
+        from aq_next.sandbox_agent_runtime import run_configured_sandbox_agent_turn
+
+        if task["symbols"] and (task["kind"] == "team_research" or (
+                task["kind"] == "deep_research" and task["role_key"] == "researcher"
+                and ((len(task["symbols"]) > 1 and classify_route_mode(task["goal"]) == "dispatched_team") or re.search(
+                    r"多角色|联席|多智能体|多代理|团队|深度研究|逐票|multi[- ](?:role|agent)", task["goal"], re.I,
+                )))):
+            return run_configured_quant_dispatch(
+                task, signal, report_progress, sandbox=sandbox_store, team=team_store, runtime=runtime, payload=payload,
+            )
+        report_progress("research", 20)
+        goal = task["goal"]
+        if task["symbols"]:
+            goal += "\n研判标的：" + "、".join(task["symbols"])
+        result = run_configured_sandbox_agent_turn(
+            goal, sandbox_store=sandbox_store, team_store=team_store,
+            runtime=runtime, payload={**payload, "message": goal, "channel": task["origin_channel"]},
+            read_only=True, cancel_event=signal, allow_proposals=False, role_key=task["role_key"],
+        )
+        if result["status"] != "SUCCESS":
+            raise LocalSandboxError(result.get("detail") or "TOOL_FAILED", result["reply"])
+        report_progress("research_complete", 90)
+        from aq_next.home_conversation import redact_home_data
+
+        return {"reply": result["reply"], "verified_symbols": result.get("verified_symbols", []),
+                **{key: redact_home_data(result[key]) for key in ("quant_fallback", "model_failure", "degraded") if key in result},
+                "research_status": research_status_for_result(result)}
 
     suite = {
         "get_sandbox_history": get_sandbox_history,
@@ -784,12 +1157,19 @@ def build_business_tools(sandbox_store, team_store, runtime=None, payload=None, 
         "manage_intraday_alerts": manage_intraday_alerts,
         "save_research_note_or_preference": save_research_note_or_preference,
         "switch_runtime_preferences": switch_runtime_preferences,
+        "manage_strategy_presets": manage_strategy_presets,
+        "manage_model_routing": manage_model_routing,
+        "compute_quant_indicators": compute_quant_indicators,
+        "screen_quant_candidates": screen_quant_candidates,
+        "run_readonly_factor": run_readonly_factor,
+        "build_execution_card": build_execution_card,
+        "manage_dispatch_tasks": manage_dispatch_tasks,
     }
     if not read_only:
         return suite
     # A read-only run cannot even see a write contract, so the model never
     # proposes a mutation that policy would then refuse at call time.
-    readable = {name for name in suite if tier_of(name) is ActionTier.READ_ONLY}
+    readable = {name for name in suite if tier_of(name) is ActionTier.READ_ONLY or name in _RESEARCH_ACTIONS}
     return {name: callback for name, callback in suite.items() if name in readable}
 
 
@@ -863,7 +1243,8 @@ def _decide_proposal(team_store, sandbox_store, proposal_id, action):
         return _error("SANDBOX_ORDER_INVALID", "提案缺少股数或限价，未提交委托。")
     try:
         result = sandbox_store.submit_order({**ticket, "execution_mode": "IMMEDIATE_OR_PENDING",
-                                             "command_key": f"SANDBOX-PROPOSAL-{proposal_id}"})
+                                             "command_key": f"SANDBOX-PROPOSAL-{proposal_id}"},
+                                            trusted_decision_ref=proposal.get("run_id"))
     except LocalSandboxError as exc:
         team_store.resolve_proposal(proposal_id, status="REJECTED", note=str(exc))
         raise
@@ -897,6 +1278,13 @@ _DESCRIPTIONS = {
     "manage_intraday_alerts": "查看/创建/修改/暂停/删除盘中价格区间、日内涨跌幅、短时波动与止损止盈提醒",
     "save_research_note_or_preference": "保存长期选股与交易纪律，或写入研究笔记",
     "switch_runtime_preferences": "仅在已配置的模型或分钟盘源顺序之间切换，绝不改凭据",
+    "manage_strategy_presets": "查询、启用或保存用户指定的选股策略方案",
+    "manage_model_routing": "查询或修改已配置模型的主力、备选与角色路由",
+    "compute_quant_indicators": "用终端或已提供的 K 线计算均线、MACD、RSI、ATR，返回行情新鲜度",
+    "screen_quant_candidates": "按均线、量比、RSI、估值等规则筛选有证据的候选池",
+    "run_readonly_factor": "用 compute(data) 计算只读因子并在本地归档结果",
+    "build_execution_card": "预览、归档或读取最新模拟执行卡；创建和预览需要方向",
+    "manage_dispatch_tasks": "列出角色或派发任务、查询进度、提交只读研判或取消任务",
 }
 
 
@@ -912,10 +1300,26 @@ def plan_tool_schemas():
     integer = {"type": "integer", "minimum": 1}
     symbol = {"type": "string", "pattern": r"^[0-9]{6}\.(?:SH|SZ|BJ)$"}
     boolean = {"type": "boolean"}
+    numeric = {"type": "number"}
+    record = {"type": "object", "properties": {}, "additionalProperties": True}
 
     def choice(*values):
         return {"type": "string", "enum": values}
 
+    def array(items, maximum):
+        return {"type": "array", "items": items, "maxItems": maximum}
+
+    bars = array({**record, "required": ["high", "low", "close", "volume"], "properties": {
+        **dict.fromkeys(("time", "date"), text),
+        **dict.fromkeys(("high", "low", "close", "volume"), {"anyOf": [numeric, text]}),
+    }}, 240)
+    screening_rules = {"type": "object", "additionalProperties": False, "properties": {
+        "exclude_st": boolean, "ma_alignment": choice("BULLISH", "BEARISH", "MIXED"),
+        "sector_in": array(text, 20), "required_signals": array(text, 10),
+        "top_n": {**integer, "maximum": 50},
+        **dict.fromkeys(("min_volume_ratio", "max_volume_ratio", "rsi_min", "rsi_max", "pe_max",
+                         "min_main_net_inflow", "min_market_cap", "max_market_cap"), numeric),
+    }}
     contracts = {
         "get_sandbox_history": ({"kind": choice("orders", "fills"), "limit": {**integer, "maximum": 100},
                                  "cursor": text, "symbol": symbol, "side": choice("BUY", "SELL")}, ()),
@@ -957,6 +1361,35 @@ def plan_tool_schemas():
         "switch_runtime_preferences": ({"kind": _e("model", "minute_source_order"), "service_id": text,
                                         "model": text,
                                         "minute_source_order": {"type": "array", "items": text, "maxItems": 5}}, ()),
+        "manage_strategy_presets": ({"action": choice("list", "use", "save"), "name": text, "prompt": text}, ()),
+        "manage_model_routing": ({"action": choice("get", "set"), "mode": choice("single", "per_role"),
+                                  "primary_model": text, "role": choice(*ROLE_KEYS), "role_model": text,
+                                  "fallback_models": array(text, 10)}, ()),
+        "compute_quant_indicators": ({"symbol": symbol,
+                                      "interval": choice("1d", "1w", "1mo", "1m", "5m", "15m", "30m", "60m"),
+                                      "limit": {**integer, "maximum": 240}, "bars": bars}, ("symbol",)),
+        "screen_quant_candidates": ({"rules": screening_rules, "universe_rows": array({**record, "properties": {
+            "symbol": symbol, "bars": bars, "source": text, "as_of": text, "sector": text, "is_st": boolean,
+        }}, 200)}, ("rules",)),
+        "run_readonly_factor": ({"factor_name": {**text, "maxLength": 64}, "code": {**text, "maxLength": 8000},
+                                 "data_context": record, "timeout_seconds": {**number, "maximum": 10},
+                                 "expected_version": {**text, "pattern": "^[0-9a-f]{64}$"}},
+                                ("factor_name", "code")),
+        "build_execution_card": ({"action": choice(*_RESEARCH_ACTIONS["build_execution_card"]), "symbol": symbol,
+                                  "direction": choice("BUY", "SELL", "HOLD", "WATCH"),
+                                  "trigger_zone": {"anyOf": [text, array(number, 2)]},
+                                  **dict.fromkeys(("trigger_price", "stop_loss_price", "trailing_take_profit_pct",
+                                                   "account_equity", "available_cash", "risk_budget_pct"), numeric),
+                                  "suggested_shares": {**integer, "minimum": 0},
+                                  **dict.fromkeys(("name", "rationale", "source", "observed_at"), text),
+                                  **dict.fromkeys(("counter_evidence", "invalidation_conditions", "data_sources"),
+                                                  array(text, 20)),
+                                  "role_views": {"anyOf": [record, array(text, 20)]},
+                                  "technical_snapshot": record, "freshness": record}, ("symbol",)),
+        "manage_dispatch_tasks": ({"action": choice(*_RESEARCH_ACTIONS["manage_dispatch_tasks"]),
+                                    "task_id": {**text, "pattern": r"^DISP-[A-Za-z0-9]+$"},
+                                    "goal": text, "symbols": array(symbol, 20), "kind": text,
+                                    "role_key": choice(*ROLE_KEYS)}, ()),
     }
     return {name: (_DESCRIPTIONS[name], required, properties)
             for name, (properties, required) in contracts.items()}
@@ -972,13 +1405,13 @@ def _autopilot_properties():
         "execution_mode": _e("SEMI_AUTO", "FULL_AUTO"),
         "poll_interval_minutes": {"type": "integer", "minimum": 1, "maximum": 240},
         "poll_interval_seconds": {"type": "integer", "minimum": 10, "maximum": 14400},
-        "max_single_order_amount": number_or_none(),
-        "max_position_pct": percent(),
-        "stop_loss_pct": percent(),
-        "take_profit_pct": percent(),
-        "max_daily_auto_trades": {"type": "integer", "minimum": 0, "maximum": 100},
-        "min_confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "drawdown_circuit_pct": percent(),
+        "max_single_order_amount": {"type": "number", "minimum": 500, "maximum": 50000000},
+        "max_position_pct": {**percent(), "minimum": 5},
+        "stop_loss_pct": {"type": "number", "minimum": 1, "maximum": 50},
+        "take_profit_pct": {"type": "number", "minimum": 1, "maximum": 200},
+        "max_daily_auto_trades": {"type": "integer", "minimum": 1, "maximum": 50},
+        "min_confidence": {"type": "number", "minimum": 0.1, "maximum": 0.99},
+        "drawdown_circuit_pct": {**percent(), "maximum": 50},
         "trading_hours_only": {"type": "boolean"},
         "direct_stop_take_exit": {"type": "boolean"},
         "eod_review_enabled": {"type": "boolean"},

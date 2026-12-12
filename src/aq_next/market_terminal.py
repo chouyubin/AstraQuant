@@ -42,6 +42,7 @@ from aq_next.data.free_market_data import (
 from aq_next.data.market_source_selection import (
     MarketSourceCandidate, MarketSourceSelector, MarketSourceUnavailable, source_selection,
 )
+from aq_next.data.freshness import assess_market_freshness
 from aq_next.data.source_settings import DEFAULT_MINUTE_SOURCE_ORDER, normalize_minute_source_order
 from aq_next.data.tencent_minute_provider import (
     TENCENT_MINUTE_CONTRACT_ID,
@@ -356,7 +357,10 @@ class MarketTerminal:
                 if (market_now.weekday() < 5
                         and (570 <= local_minute < 690 or 780 <= local_minute < 897)
                         and local_minute >= start_minute + max_lag
-                        and market_now - datetime.fromisoformat(last) > timedelta(minutes=max_lag)):
+                        and assess_market_freshness(
+                            source=provider.provider_id, observed_at=last, now=market_now,
+                            max_age_seconds=max_lag * 60,
+                        )["freshness_status"] == "STALE"):
                     raise MarketTerminalError("MARKET_SOURCE_STALE")
             else:
                 bound = latest_available_trade_date(market_now) - timedelta(days=7)
@@ -731,6 +735,10 @@ class MarketTerminal:
                 "QUOTE", "READY", source="IFIND", upstream=payload["data"].get("upstream"),
                 data_at=payload["quote"]["as_of"], locked="IFIND",
             )
+            payload["freshness"] = assess_market_freshness(
+                source=payload["data"].get("provider"), observed_at=payload["quote"]["as_of"],
+                now=self._wall_clock(), max_age_seconds=7 * 86400 if interval == "1d" else 120,
+            )
             return payload
         key = (normalized, interval, limit, provider_id)
         hithink_requested = provider_id == "HITHINK_FINANCE_API"
@@ -851,6 +859,17 @@ class MarketTerminal:
                     "execution_evidence": False,
                 },
             }
+            # Daily display keeps its existing seven-calendar-day tolerance.
+            daily_bound = datetime.combine(
+                latest_available_trade_date(requested_at) - timedelta(days=7),
+                datetime.min.time(), tzinfo=SHANGHAI,
+            )
+            payload["freshness"] = assess_market_freshness(
+                source=getattr(provider, "provider_id", None), observed_at=last["time"], now=requested_at,
+                max_age_seconds=((requested_at - daily_bound).total_seconds()
+                                 if interval in {"1d", "1w", "1mo"}
+                                 else _intraday_label_lag_minutes(interval) * 60),
+            )
             if interval == "1d":
                 complete_through = latest_available_trade_date(requested_at).isoformat()
                 for bar in bars:
@@ -859,9 +878,10 @@ class MarketTerminal:
                     )
                 payload["quote"]["observation_status"] = last["completion_status"]
             elif interval not in {"1w", "1mo"}:
-                lag = requested_at - datetime.fromisoformat(last["time"])
-                max_lag = timedelta(minutes=_intraday_label_lag_minutes(interval))
-                payload["quote"]["observation_status"] = "STALE" if lag > max_lag else "RECENT_LABEL"
+                payload["quote"]["observation_status"] = (
+                    "STALE" if payload["freshness"]["age_seconds"] > _intraday_label_lag_minutes(interval) * 60
+                    else "RECENT_LABEL"
+                )
                 market_day = datetime.fromisoformat(last["time"]).astimezone(SHANGHAI).date()
                 session_bars = [bar for bar in bars if
                                 datetime.fromisoformat(bar["time"]).astimezone(SHANGHAI).date() == market_day]
@@ -1010,6 +1030,9 @@ def read_retained_tencent_daily(symbol, *, limit, profile_root, profile_lease):
     last = bars[-1]
     return {
         "symbol": symbol, "instrument_id": instrument, "interval": "1d", "source_mode": "LOCAL_HISTORY",
+        "freshness": assess_market_freshness(
+            source=AKSHARE_PROVIDER_ID, observed_at=last["time"], max_age_seconds=7 * 86400,
+        ),
         "bars": bars,
         "quote": {"last": last["close"], "as_of": last["time"], "price_basis": "BAR_CLOSE",
                   "previous_close": None, "change": None, "change_pct": None},
@@ -1207,6 +1230,9 @@ def read_pingan_display(
         "instrument_id": _instrument_id(normalized),
         "interval": interval,
         "bars": bars,
+        "freshness": assess_market_freshness(
+            source="PINGAN_SKILL", observed_at=last["time"], now=now, max_age_seconds=7 * 86400,
+        ),
         "source_selection": source_selection(
             "QUOTE", "READY", source="PINGAN_SKILL", upstream="PINGAN_OFFICIAL_AI_SKILL",
             data_at=last["time"], locked=locked,

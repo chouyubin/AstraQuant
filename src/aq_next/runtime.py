@@ -807,14 +807,14 @@ def _paper_operation(method):
                      and isinstance(coordinator, _LeaseFencedCoordinator) else nullcontext())
             with scope:
                 result = method(self, *args, **kwargs)
-            if method.__name__ in {
-                "confirm", "confirm_phase", "confirm_phase_order_v2", "confirm_phase_terminal_order_v2",
-            }:
-                # The financial command and its Session handle have completed.
-                # Knowledge failure must never turn this receipt into a retry
-                # of the trade. Recovery reads the same durable facts again.
-                self._sync_research_feedback()
-            return result
+        if method.__name__ in {
+            "confirm", "confirm_phase", "confirm_phase_order_v2", "confirm_phase_terminal_order_v2",
+        }:
+            # Both financial fences have closed. The Session is the durable
+            # retry queue if the derived index is busy.
+            key = args[0] if args else kwargs["command_key"]
+            self._sync_research_feedback(command_key=key)
+        return result
     return guarded
 
 
@@ -1664,6 +1664,7 @@ class _ResearchRuntime:
             {"status": "UNKNOWN", "error_code": "RESEARCH_FEEDBACK_NOT_CHECKED"}
             if self._knowledge_store is not None else {"status": "NOT_CONFIGURED", "error_code": None}
         )
+        self._research_feedback_status_lock = Lock()
         self._issued_snapshots: dict[int, tuple[Snapshot, str, Path]] = {}
         self._issued_results: dict[str, str] = {}
         self._result_snapshot_bindings: dict[str, dict] = {}
@@ -2883,12 +2884,11 @@ class ApplicationRuntime(_ResearchRuntime):
             if repair_prepared:
                 self._sync_research_feedback()
 
-    def _sync_research_feedback(self) -> None:
+    def _sync_research_feedback(self, *, command_key=None) -> None:
         """Repair the derived memory from original Session/Jobs/Ledger facts only.
 
-        No trade, model, source request or financial calculation is permitted
-        here. An interrupted append remains discoverable in Session; exact fill
-        keys make both post-commit failures and cold recovery idempotent.
+        An interrupted append remains discoverable in Session. Exact fill keys
+        make both post-commit failures and cold recovery idempotent.
         """
         if self._knowledge_store is None:
             return
@@ -2897,8 +2897,9 @@ class ApplicationRuntime(_ResearchRuntime):
                 "status": "UNKNOWN", "error_code": "RESEARCH_FEEDBACK_SESSION_REQUIRED",
             }
             return
+        previous_status = self._research_feedback
         try:
-            self._append_research_feedback()
+            self._append_research_feedback(command_key=command_key)
         except Exception as exc:
             # Never expose arbitrary exception text, and never alter a committed
             # financial receipt. The original immutable handles are the retry queue.
@@ -2906,16 +2907,23 @@ class ApplicationRuntime(_ResearchRuntime):
             if code is None and isinstance(exc, ValueError) and str(exc) in {
                 "RESEARCH_FEEDBACK_BINDING_INVALID", "KNOWLEDGE_IMMUTABILITY_VIOLATION",
                 "KNOWLEDGE_LESSON_NOT_FOUND", "KNOWLEDGE_LESSON_INVALID", "KNOWLEDGE_OUTCOME_KEY_INVALID",
+                "KNOWLEDGE_FEEDBACK_BUSY",
             }:
                 code = str(exc)
-            self._research_feedback = {
-                "status": "PENDING", "error_code": "RESEARCH_FEEDBACK_PENDING",
-                "cause_code": code if type(code) is str and re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", code) else None,
-            }
+            with self._research_feedback_status_lock:
+                self._research_feedback = {
+                    "status": "PENDING", "error_code": "RESEARCH_FEEDBACK_PENDING",
+                    "cause_code": code if type(code) is str and re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", code) else None,
+                }
         else:
-            self._research_feedback = {"status": "CURRENT", "error_code": None}
+            # One successful receipt cannot clear another receipt's pending
+            # repair. Only a pass over the durable Session queue can do so.
+            if command_key is None:
+                with self._research_feedback_status_lock:
+                    if self._research_feedback is previous_status:
+                        self._research_feedback = {"status": "CURRENT", "error_code": None}
 
-    def _append_research_feedback(self) -> None:
+    def _append_research_feedback(self, *, command_key=None) -> None:
         from aq_next.persistence.knowledge import KnowledgeStore
         from aq_next.research.team import ResearchTeamRunner
 
@@ -2926,9 +2934,28 @@ class ApplicationRuntime(_ResearchRuntime):
         store = self._knowledge_store
         require(type(store) is KnowledgeStore and store._profile_lease is self.profile_lease
                 and store.path == self._profile_dir / "research-knowledge.sqlite3")
-        self._assert_runtime_active()
-        state = self._ledger.snapshot()
-        meta, rows = self._session_store.load()
+        projection_scope = store.try_feedback_projection if command_key is not None else nullcontext
+
+        @contextmanager
+        def session_projection_scope():
+            if command_key is None:
+                yield
+                return
+            # Match the coordinator's lock order without making cancel wait
+            # for evidence checks or Knowledge writes between these scopes.
+            record_lock = self._session_store._record_lock
+            if not record_lock.acquire(blocking=False):
+                raise ValueError("KNOWLEDGE_FEEDBACK_BUSY")
+            try:
+                with projection_scope():
+                    yield
+            finally:
+                record_lock.release()
+
+        with session_projection_scope():
+            self._assert_runtime_active()
+            state = self._ledger.snapshot()
+            meta, rows = self._session_store.load()
         require(meta["account_id"] == state["account_id"]
                 and all(meta[key] == self._session_metadata[key]
                         for key in ("account_id", "profile_binding", "session_id")))
@@ -2940,17 +2967,23 @@ class ApplicationRuntime(_ResearchRuntime):
                 acceptances.setdefault(body["receipt"]["order_id"], []).append((body, binding_hash))
         verified_lessons = {}
         for _key, kind, body, binding_hash, _seq in rows:
-            if kind != "CONFIRMATION":
+            if kind != "CONFIRMATION" or (command_key is not None and _key != "confirmation:" + command_key):
                 continue
             receipt, binding = body["receipt"], body["binding"]
             result = receipt.get("result", {})
             progress = receipt.get("fill_progress")
-            if progress is not None:
+            # This terminal type binds the provider's complete, revision-aware
+            # auction coverage. An ordinary expiry has no such market evidence.
+            covered_no_event = (
+                state["origin"] == "PAPER_DEFAULT" and receipt.get("state") == "NO_EVENT"
+                and result.get("reason") == "PHASE_AUCTION_NO_EVENT"
+            )
+            if progress is not None and not covered_no_event:
                 # Cumulative progress is not a new fill. Only the event's own
                 # positive delta may append an outcome, including a final partial.
                 if type(result.get("fill_quantity")) is not int or result["fill_quantity"] <= 0:
                     continue
-            elif receipt.get("state") != "FILLED":
+            elif not covered_no_event and receipt.get("state") != "FILLED":
                 continue
             order_id = binding["order_id"]
             linked = acceptances.get(order_id, [])
@@ -2964,7 +2997,8 @@ class ApplicationRuntime(_ResearchRuntime):
                     and binding.get("event_evidence_hash") == _fingerprint(body["event_evidence"])
                     and binding.get("ledger_version") == receipt.get("version")
                     and receipt.get("order_id") == order_id)
-            command = self._ledger.command_receipt(binding["command_key"])
+            with projection_scope():
+                command = self._ledger.command_receipt(binding["command_key"])
             payload = command.get("request", {}).get("payload", {})
             require(command.get("status") == "COMMITTED"
                     and command.get("action") in {"CONFIRM", "CONFIRM_PHASE_V2"}
@@ -2982,19 +3016,21 @@ class ApplicationRuntime(_ResearchRuntime):
                         and ab.get("mode") == "PAPER"
                         and ab.get("receipt_hash") == _fingerprint(accepted["receipt"]))
                 research_body, research_hash = research_rows["research:" + ab["result_id"]]
-                research, _fingerprint_value = self._decode_persisted_research(
-                    meta, research_body, research_body["binding"], research_hash,
-                )
+                with projection_scope():
+                    research, _fingerprint_value = self._decode_persisted_research(
+                        meta, research_body, research_body["binding"], research_hash,
+                    )
                 require(ab.get("research_binding_hash") == research_hash)
                 intent = research.intent_for(ab["instrument_id"])
                 kwargs = _research_causality_kwargs(research, research_body["binding"])
                 if research.preset_activation_binding is not None:
                     kwargs["preset_activation_binding"] = research.preset_activation_binding
-                verified = self._coordinator.reconcile_intent(
-                    intent, target_date=ab["target_date"], policy_id=ab["policy_id"],
-                    calendar_id=ab["calendar_id"], expected_version=ab["expected_version"],
-                    require_durable_order_receipt=True, **kwargs,
-                )
+                with session_projection_scope():
+                    verified = self._coordinator.reconcile_intent(
+                        intent, target_date=ab["target_date"], policy_id=ab["policy_id"],
+                        calendar_id=ab["calendar_id"], expected_version=ab["expected_version"],
+                        require_durable_order_receipt=True, **kwargs,
+                    )
                 raw, sizing = _split_acceptance_receipt(verified, intent)
                 require(raw == accepted["receipt"] and sizing == accepted.get("sizing")
                         and raw.get("order_id") == order_id
@@ -3006,9 +3042,11 @@ class ApplicationRuntime(_ResearchRuntime):
                 legacy_run = None
                 if research.team_run_id is None:
                     from aq_next.research.team_records import TeamRecordStore
-                    legacy_run = TeamRecordStore(self._profile_dir, profile_lease=self.profile_lease).get_run(run_id)
-                lesson = store.lesson_for(run_id=run_id, instrument_id=intent.instrument_id,
-                                          response_hash=intent.response_hash)
+                    with projection_scope():
+                        legacy_run = TeamRecordStore(self._profile_dir, profile_lease=self.profile_lease).get_run(run_id)
+                with projection_scope():
+                    lesson = store.lesson_for(run_id=run_id, instrument_id=intent.instrument_id,
+                                              response_hash=intent.response_hash)
                 if lesson is None:
                     require(research.team_run_id is None and legacy_run is None)
                     # Single-call research and old unrecorded decisions have no
@@ -3030,6 +3068,25 @@ class ApplicationRuntime(_ResearchRuntime):
             if verified is None:
                 continue
             lesson, research, intent, accepted_receipt = verified
+            if covered_no_event:
+                terminal = result["phase_terminal_v2"]
+                require(command["action"] == "CONFIRM_PHASE_V2"
+                        and terminal == payload["phase_terminal_v2"]
+                        and terminal["terminal_kind"] == "AUCTION_NO_EVENT_FINAL"
+                        and progress == order["fill_progress"] and progress["filled_quantity"] == 0
+                        and order["state"] == "NO_EVENT" and order["result"] == result)
+                phase = body["event_evidence"]["canonical_phase_evidence"]
+                coverage = phase["coverage"]
+                with projection_scope():
+                    store._record_verified_no_effect(
+                        account_id=meta["account_id"], ledger_source="PAPER_DEFAULT",
+                        decision_ref=lesson["lesson_id"], instrument_id=intent.instrument_id,
+                        outcome_ref=order_id, evidence_ref=binding["receipt_hash"],
+                        observed_at=result["confirmed_at"], weight=1.0,
+                        window_start=coverage["coverage_start"], window_end=coverage["coverage_end"],
+                        coverage=coverage,
+                    )
+                continue
             if progress is not None:
                 fills = [fill for fill in progress["fills"]
                          if fill.get("event_identity") == result.get("event_identity")
@@ -3039,7 +3096,8 @@ class ApplicationRuntime(_ResearchRuntime):
                 require(fill in order["fill_progress"]["fills"]
                         and fill["quantity"] == result["fill_quantity"]
                         and all(fill.get(key) == result.get(key) for key in
-                                ("price", "gross", "fees", "confirmed_at", "raw_facts_digest")))
+                                ("price", "gross", "fees", "cost_basis", "realized_pnl",
+                                 "confirmed_at", "raw_facts_digest")))
                 fill_ref = {"event_identity": fill["event_identity"],
                             "cumulative_quantity": fill["cumulative_quantity"]}
                 quantity = fill["quantity"]
@@ -3049,6 +3107,13 @@ class ApplicationRuntime(_ResearchRuntime):
             require(type(quantity) is int and quantity > 0
                     and type(fill.get("confirmed_at")) is str)
             evidence = result.get("evidence", body["event_evidence"])
+            realized_pnl = None
+            if state["origin"] == "PAPER_DEFAULT" and terms["side"] == "SELL" and fill.get("cost_basis") is not None:
+                with localcontext(Context(prec=50)):
+                    realized_pnl = format(
+                        Decimal(fill["gross"]) - Decimal(fill["fees"]) - Decimal(fill["cost_basis"]), ".2f"
+                    )
+                require("realized_pnl" not in fill or fill["realized_pnl"] == realized_pnl)
             detail = {
                 "schema": "AQN-KNOWLEDGE-PAPER-FILL/1",
                 "account_id": meta["account_id"], "run_id": lesson["run_id"],
@@ -3068,17 +3133,24 @@ class ApplicationRuntime(_ResearchRuntime):
                 "evidence_origin": evidence.get("origin"), "source_provider": evidence.get("source_provider"),
                 "evidence_digest": binding["event_evidence_hash"],
                 "execution_mode": "PAPER_SIMULATION",
-                # No per-fill PnL is persisted by these Ledger contracts. The
-                # account aggregate is not this lesson's result, even for SELL.
-                "realized_pnl": None,
+                "realized_pnl": realized_pnl,
             }
             detail["unknown_fields"] = [key for key, value in detail.items() if value is None]
-            store.record_outcome(
-                lesson_id=lesson["lesson_id"], outcome="FILL_CONFIRMED",
-                resolved_at=fill["confirmed_at"], realized_pnl=None, detail=detail,
-                outcome_key=_fingerprint({"account_id": meta["account_id"],
-                                          "order_id": order_id, "fill_ref": fill_ref}),
-            )
+            with projection_scope():
+                outcome = store.record_outcome(
+                    lesson_id=lesson["lesson_id"], outcome="FILL_CONFIRMED",
+                    resolved_at=fill["confirmed_at"], realized_pnl=realized_pnl, detail=detail,
+                    outcome_key=_fingerprint({"account_id": meta["account_id"],
+                                              "order_id": order_id, "fill_ref": fill_ref}),
+                )
+                if state["origin"] == "PAPER_DEFAULT":
+                    store._record_verified_edge(
+                        account_id=meta["account_id"], ledger_source="PAPER_DEFAULT",
+                        decision_ref=lesson["lesson_id"], instrument_id=intent.instrument_id,
+                        outcome_type="FILL_CONFIRMED", outcome_ref=outcome["outcome_id"],
+                        relation="caused", evidence_ref=binding["receipt_hash"],
+                        observed_at=fill["confirmed_at"], weight=1.0,
+                    )
 
     def _prepare_phase_valuation_consumer_binding(
         self, application, resources, phase_owner, resources_scope_reader, *,
@@ -6921,7 +6993,7 @@ class ApplicationRuntime(_ResearchRuntime):
             "ledger_capability": True,
             "broker_capability": False,
             "live_capability": False,
-            "research_team": self._team_runner is not None,
+            "research_team": self._team_runner is not None or self._team_runner_factory is not None,
             "ledger": state,
             "research_feedback": dict(self._research_feedback),
             "session": (

@@ -1432,7 +1432,9 @@ export function renderSandboxDispatchCard(card, { renderMarkdown = sandboxPlainM
     const draft = card.confirmation;
     const scheduledResume = kind === 'RULE_SCHEDULE_CONFIRM';
     const actionLabel = scheduledResume ? '确认安排恢复' : '确认登记规则';
-    return `<article class="sandbox-v4-card" data-sandbox-rule-preview${scheduledResume ? ' data-sandbox-scheduled-control' : ''}><strong>价格规则 · ${scheduledResume ? '未来恢复待确认' : card.handled ? '历史草稿' : '待确认'}</strong>
+    let status = scheduledResume ? '未来恢复待确认' : '待确认';
+    if (card.handled) status = '历史草稿';
+    return `<article class="sandbox-v4-card" data-sandbox-rule-preview${scheduledResume ? ' data-sandbox-scheduled-control' : ''}><strong>价格规则 · ${status}</strong>
       <p>${esc(summary)}</p>${draft?.scope_token ? `<p>${esc(ruleTermsText(draft.terms))}</p>` : ''}${error}
       ${!card.handled && draft?.confirmation_text ? `<button type="button" class="btn btn-primary btn-sm" data-act="sandbox-price-rule-command" data-rule-thread="${esc(draft.session_id)}" data-rule-command="${esc(draft.confirmation_text)}"${sandboxTeamRunning ? ' disabled' : ''}>${actionLabel}</button>` : ''}</article>`;
   }
@@ -1511,6 +1513,11 @@ export function renderSandboxDispatchCard(card, { renderMarkdown = sandboxPlainM
         </fieldset>`}
         ${error}${buttons('sandbox-action-confirm', draft ? '取消所选确认单' : '确认撤单')}
       </article>`;
+    }
+    if (['update_config', 'undo_config'].includes(card.action)) {
+      const caption = card.action === 'undo_config' ? '确认撤销模拟配置' : '确认更新模拟配置';
+      return `<article class="sandbox-v4-card"><strong>${caption}</strong><p>${esc(summary)}</p>
+        <pre>${esc(JSON.stringify(card.autopilot))}</pre>${error}${buttons('sandbox-action-confirm', caption)}</article>`;
     }
     const order = card.order || {};
     const undoFullAuto = card.action === 'undo_full_auto';
@@ -1696,7 +1703,8 @@ export function renderSandboxMultiAgentStream(state, { renderMarkdown, threadId,
       const weixin = item.kind === 'WEIXIN_REPLY';
       const message = item.userMessage ? `<article class="home-conversation-message home-message-user"><div class="home-message-heading"><strong>${weixin ? '你 · 微信' : '你'}</strong></div>${sandboxPlainMarkdown(item.userMessage)}</article>` : '';
       if (weixin) return message + `<article class="home-conversation-message home-message-assistant"><div class="home-message-heading"><strong>QuantVista · 微信</strong></div>${sandboxPlainMarkdown(item.summary)}${renderSandboxToolTrace(item.tool_trace)}</article>`;
-      const historicalDraft = threaded && item.kind === 'RULE_CONFIRM' && index !== timeline.length - 1;
+      const historicalDraft = threaded && (['RULE_CONFIRM', 'RULE_SCHEDULE_CONFIRM'].includes(item.kind) ||
+        ['update_config', 'undo_config'].includes(item.action)) && index !== timeline.length - 1;
       return message + renderSandboxDispatchCard(historicalDraft ? { ...item, handled: true } : item, { renderMarkdown: md, orders });
     }).join('')
     : `<div class="sandbox-welcome-empty">
@@ -1804,7 +1812,7 @@ function cancelSandboxDraftFromChat(message, threadId) {
   return draftOnly ? { kind: 'STATUS', summary: '当前没有符合条件的待确认单。' } : null;
 }
 
-function addSandboxDispatchResult(result, message = '', { threadId, requestKey, modelRequest = {} } = {}) {
+function addSandboxDispatchResult(result, message = '', { threadId, requestKey, modelRequest = {}, configAccount, configGeneration } = {}) {
   if (threadId && Array.isArray(result?.pending_confirmations)) {
     for (const card of sandboxDispatchCards) {
       if (card.threadId !== threadId || card.action !== 'order' || card.handled) continue;
@@ -1821,6 +1829,8 @@ function addSandboxDispatchResult(result, message = '', { threadId, requestKey, 
   if (!cards.length) return;
   sandboxDispatchCards = [...sandboxDispatchCards, ...cards.map(card => ({
     ...card,
+    configAccount,
+    configGeneration,
     threadId,
     requestKey,
     modelRequest,
@@ -1845,6 +1855,7 @@ async function dispatchSandboxRequest(payload, { onStateChange, sourceCard, succ
   try {
     onStateChange?.();
     const originSymbol = sandboxLastMarketContext.symbol;
+    const { account_id: configAccount, ledger_generation: configGeneration } = getState()?.local_sandbox || {};
     const result = await (transport || dispatchSandboxChat)(payload);
     if (result === null) return null;
     if (payload.thread_id && (result?.thread_id !== payload.thread_id || result.command_key !== payload.command_key)) {
@@ -1861,7 +1872,7 @@ async function dispatchSandboxRequest(payload, { onStateChange, sourceCard, succ
     const modelRequest = Object.fromEntries(['service_id', 'model', 'reasoning_effort', 'reasoning_effort_manual',
       'context_tokens', 'allow_remote', 'connection_id'].filter(key => key in payload).map(key => [key, payload[key]]));
     if (!payload.implicit_confirmation) addSandboxDispatchResult(result, sourceCard ? '' : payload.message, {
-      threadId: payload.thread_id, requestKey: payload.command_key, modelRequest,
+      threadId: payload.thread_id, requestKey: payload.command_key, modelRequest, configAccount, configGeneration,
     });
     if (sourceCard) {
       if (result?.kind === 'ERROR') {
@@ -2658,6 +2669,25 @@ export const localSandboxActions = {
         card.handled = outcomes.join('；');
         return outcomes;
       }, { card });
+    }
+    if (['update_config', 'undo_config'].includes(card.action)) {
+      return applySandboxConfirmedAction(card, async () => {
+        const state = getState();
+        const local = state?.local_sandbox;
+        if (!card.configAccount || card.configAccount !== local?.account_id || card.configGeneration !== local.ledger_generation ||
+            state.scheduler?.emergency_stop || (card.thread_id && card.thread_id !== card.threadId) ||
+            sandboxDispatchCards.filter(entry => entry.threadId === card.threadId).at(-1) !== card) throw new Error('配置草稿已失效或账户急停已锁定');
+        if (!card.autopilot || !Object.keys(card.autopilot).length || 'reset_circuit' in card.autopilot) throw new Error('配置草稿无效');
+        if (card.action === 'undo_config') {
+          if (!card.receipt_id) throw new Error('缺少原配置回执');
+          const result = await undoSandboxAction({ receipt_id: card.receipt_id, confirmed: true });
+          if (result.status !== 'UNDONE' || result.receipt?.receipt_id !== card.receipt_id) throw new Error('撤销回执未确认');
+          return result;
+        }
+        const result = await saveLocalSandboxTeamConfig({ autopilot: card.autopilot });
+        if (result.status !== 'SAVED') throw new Error('配置回执未确认');
+        return result;
+      }, () => { card.handled = '模拟配置已确认'; });
     }
     if (card.action === 'undo_full_auto') {
       return applySandboxConfirmedAction(card, () => undoSandboxAction({ receipt_id: card.receipt_id, confirmed: true }),

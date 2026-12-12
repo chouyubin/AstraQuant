@@ -9,8 +9,11 @@ load-bearing case; the negative control next to it proves it is not vacuous.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 
@@ -18,14 +21,16 @@ from aq_next.persistence.knowledge import (
     IMMUTABILITY_VIOLATION,
     KnowledgeStore,
     format_knowledge_context,
+    verify_profile_backup_connection,
 )
+from aq_next.persistence.profile_lease import ProfileLeaseError
 from aq_next.providers.budgeted import (
     EvidenceOrigin,
     ModelCompletion,
     ModelLocation,
 )
-from aq_next.research.decision_pipeline import ResearchTask
 from aq_next.research.team import ResearchTeamRunner
+from test_research_team_runtime import _evidence as _v2_evidence, _run as _run_v2, team_runner_factory
 
 
 INSTRUMENT = "CN.SH.600000"
@@ -38,41 +43,7 @@ DONE = "2026-09-14T18:02:00+08:00"
 
 
 def _evidence(instrument: str = INSTRUMENT) -> dict:
-    entries = [
-        {"evidence_ref": f"instrument:h:{instrument}", "kind": "INSTRUMENT", "instrument_id": instrument,
-         "value": {"symbol": "600000.SH", "name": "浦发银行", "exchange": "SSE"}},
-        {"evidence_ref": f"raw_price:h:{instrument}", "kind": "RAW_PRICE", "instrument_id": instrument,
-         "value": {"rows": [{"trade_date": "2026-09-14", "close": "9.07", "volume": 100}]}},
-        {"evidence_ref": f"research_price:h:{instrument}", "kind": "RESEARCH_PRICE", "instrument_id": instrument,
-         "value": {"rows": [{"trade_date": "2026-09-14", "close": "9.07", "volume": 100}]}},
-        {"evidence_ref": f"calendar:h:{instrument}", "kind": "CALENDAR", "instrument_id": instrument,
-         "value": {"rows": [{"trade_date": "2026-09-14"}]}},
-        {"evidence_ref": f"equity_event:h:{instrument}", "kind": "EQUITY_EVENT", "instrument_id": instrument,
-         "value": {"status": "NO_EVENT"}},
-        {"evidence_ref": f"position:h:{instrument}", "kind": "POSITION_STATE", "instrument_id": instrument,
-         "value": {"position": "FLAT", "sellable": False}},
-        {"evidence_ref": f"financial:h:{instrument}", "kind": "FINANCIAL", "instrument_id": instrument,
-         "value": {"reports": [{"period_end": "2026-06-30",
-                                "available_at": "2026-08-30T18:01:00+08:00",
-                                "fields": {"revenue": "100.00"}}]}},
-    ]
-    return {
-        "schema": "AQN-RUNTIME-EVIDENCE/0.1",
-        "snapshot_ref": "snap:r1:ctx",
-        "snapshot_hash": "a" * 64,
-        "knowledge_cutoff": "2026-09-14T18:00:00+08:00",
-        "data_origin": "SYNTHETIC",
-        "provider_id": "FIXTURE",
-        "entries": entries,
-    }
-
-
-def _task(evidence: dict) -> ResearchTask:
-    refs = tuple(entry["evidence_ref"] for entry in evidence["entries"])
-    return ResearchTask(
-        "t1", evidence["snapshot_ref"], "B@1", (INSTRUMENT,), refs,
-        NOW, "2026-09-15T09:15:00+08:00", "SYNTHETIC",
-    )
+    return _v2_evidence(instrument_id=instrument)
 
 
 def _receipt(request_id: str, content: str) -> ModelCompletion:
@@ -91,7 +62,7 @@ def _respond(request_id: str, messages: list[dict], response_format: dict) -> st
     role = binding["role_id"]
     first_ref = binding["evidence_refs"][0] if binding["evidence_refs"] else "missing"
     compact = "compact" in response_format["json_schema"]["name"]
-    if role in ("market_analyst", "fundamental_analyst"):
+    if role in ("market_analyst", "fundamental_analyst", "news_announcement_analyst"):
         return json.dumps({
             "role_id": role, "instrument_id": binding["instrument_id"], "direction": "BUY",
             "rationale": f"{role} view", "evidence_refs": [first_ref],
@@ -118,6 +89,7 @@ def _respond(request_id: str, messages: list[dict], response_format: dict) -> st
         return json.dumps({
             "task_id": binding["task_id"], "snapshot_id": binding["snapshot_id"],
             "strategy_version": binding["strategy_version"],
+            "next_research": {"next_research_delay_seconds": 3600, "reason": "review new evidence"},
             "intents": [
                 {
                     "instrument_id": instrument_id, "action": "BUY",
@@ -125,6 +97,7 @@ def _respond(request_id: str, messages: list[dict], response_format: dict) -> st
                     "evidence_refs": [binding["evidence_refs"][0]],
                     "counter_evidence_refs": [1],
                     "invalidation_conditions": ["synthesis invalidation"],
+                    "target_weight_bps": 2500,
                 }
                 for instrument_id in binding["instruments"]
             ],
@@ -144,24 +117,13 @@ class FakeModel:
 
     def synthesizer_prompt(self) -> list[dict]:
         for request_id, messages in self.prompts:
-            if request_id.split(":")[2] == "synthesizer":
+            if _binding(messages)["role_id"] == "synthesizer":
                 return messages
         raise AssertionError("no synthesizer call was made")
 
 
-class StepClock:
-    def __call__(self) -> str:
-        return DONE
-
-
 def _run(runner: ResearchTeamRunner, fake: FakeModel, *, knowledge_context=()):
-    evidence = _evidence()
-    return runner.run(
-        task=_task(evidence), evidence=evidence,
-        evidence_refs=_task(evidence).evidence_refs, complete=fake, now=NOW,
-        completion_clock=StepClock(), local_projection=None,
-        knowledge_context=knowledge_context,
-    )
+    return _run_v2(runner, fake, _evidence(), knowledge_context=knowledge_context)
 
 
 def _lesson(store: KnowledgeStore, *, run_id: str, instrument_id: str = INSTRUMENT,
@@ -260,6 +222,174 @@ def test_outcome_rejects_unknown_lesson(tmp_path, isolated_profile_lease_factory
     assert store.summary() == {"lessons": 0, "outcomes": 0, "latest_lesson_at": None}
 
 
+def test_legacy_sell_fact_preserves_row_across_backup_and_reopen(tmp_path, isolated_profile_lease_factory):
+    from aq_next.persistence.profile_backup import _v8_source_root_identity
+
+    source_root, restored_root = tmp_path / "source", tmp_path / "restored"
+    source_root.mkdir()
+    restored_root.mkdir()
+    lease = isolated_profile_lease_factory(source_root)
+    store = KnowledgeStore(source_root, profile_lease=lease)
+    lesson = _lesson(store, run_id="legacy-sell")
+    detail = dict(side="SELL", gross="20.00", fees="1.00", cost_basis="23.00",
+                  realized_pnl=None, unknown_fields=["realized_pnl"])
+    original = dict(lesson_id=lesson.lesson_id, outcome="FILL_CONFIRMED", outcome_key="fill-1",
+                    resolved_at=DONE, detail=detail)
+    base = store.record_outcome(**original)
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("DROP TABLE knowledge_edges")
+        db.commit()
+        original_row = db.execute("SELECT * FROM knowledge_outcomes").fetchone()
+    restored_path = restored_root / store.path.name
+    with lease.snapshot_barrier(timeout_seconds=2) as cut:
+        owner = store.capture_profile_backup_v8_cut_owner_row(snapshot_cut=cut, expected_account_id="paper-A")
+        with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(restored_path)) as restored:
+            db.backup(restored)
+            assert verify_profile_backup_connection(restored)["result"] == "PASS"
+        assert store.recompute_profile_backup_v8_cut_owner_row(
+            cold_owned_path=restored_path, expected_account_id="paper-A",
+            source_root_identity=_v8_source_root_identity(lease), profile_lease_generation=cut.generation,
+        ) == owner
+    restored_lease = isolated_profile_lease_factory(restored_root)
+    restored_store = KnowledgeStore(restored_root, profile_lease=restored_lease)
+    assert restored_store.outcomes_for(lesson.lesson_id) == (base,)
+    assert base["realized_pnl"] is None
+    upgrade = {**original, "realized_pnl": "-4.00",
+               "detail": {**detail, "realized_pnl": "-4.00", "unknown_fields": []}}
+    merged = restored_store.record_outcome(**upgrade)
+    assert merged["outcome_id"] == base["outcome_id"]
+    cold = KnowledgeStore(restored_root, profile_lease=restored_lease)
+    assert cold.record_outcome(**upgrade) == merged
+    assert cold.recall([INSTRUMENT])[0]["outcomes"] == [merged]
+    assert store.outcomes_for(lesson.lesson_id) == (base,)
+    with closing(sqlite3.connect(restored_path)) as db:
+        assert db.execute("SELECT * FROM knowledge_outcomes WHERE outcome_id=?", (base["outcome_id"],)).fetchone() == original_row
+        assert db.execute("SELECT count(*) FROM knowledge_outcomes").fetchone() == (2,)
+        assert verify_profile_backup_connection(db)["result"] == "PASS"
+        db.execute("UPDATE knowledge_outcomes SET payload_hash='changed' WHERE outcome='FILL_REALIZED_PNL_V1'")
+        with pytest.raises(ValueError, match="OUTCOME_INVALID"):
+            verify_profile_backup_connection(db)
+
+
+def test_feedback_busy_defers_and_repeat_write_skips_ddl(tmp_path, isolated_profile_lease_factory, monkeypatch):
+    lease = isolated_profile_lease_factory(tmp_path)
+    store = KnowledgeStore(tmp_path, profile_lease=lease)
+    lesson = _lesson(store, run_id="busy-repair")
+    statements = []
+    connect = store._connect
+
+    def trace_connection(**kwargs):
+        db = connect(**kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(store, "_connect", trace_connection)
+    args = dict(lesson_id=lesson.lesson_id, outcome="FILL_CONFIRMED", resolved_at=DONE, outcome_key="fill")
+    with closing(sqlite3.connect(store.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with closing(store._connect()) as db:
+            assert db.execute("PRAGMA busy_timeout").fetchone() == (0,)
+        with pytest.raises(sqlite3.OperationalError) as ordinary_failure:
+            _lesson(store, run_id="busy-research")
+        assert ordinary_failure.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        with store.try_feedback_projection():
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                store.record_outcome(**args)
+        assert failure.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+    entered, release = Event(), Event()
+
+    def hold_gate():
+        with lease._store_scope_order_lock:
+            entered.set()
+            release.wait(5)
+
+    holder = Thread(target=hold_gate)
+    holder.start()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(ProfileLeaseError, match="KNOWLEDGE_FEEDBACK_BUSY"), store.try_feedback_projection():
+            pytest.fail("contended projection entered the gate")
+    finally:
+        release.set()
+        holder.join()
+
+    with store.try_feedback_projection():
+        expected = store.record_outcome(**args)
+        assert store.record_outcome(**args) == expected
+    assert store.outcomes_for(lesson.lesson_id) == (expected,)
+    assert _lesson(store, run_id="busy-research").run_id == "busy-research"
+    assert not any("CREATE " in stmt or "sqlite_master" in stmt for stmt in statements)
+
+
+def test_graph_account_invalidation_and_backup_validation(tmp_path, isolated_profile_lease_factory):
+    lease = isolated_profile_lease_factory(tmp_path)
+    store = KnowledgeStore(tmp_path, profile_lease=lease)
+    args = dict(account_id="A", ledger_source="LOCAL_SANDBOX", decision_ref="decision-1",
+                instrument_id=INSTRUMENT, outcome_type="FILL_CONFIRMED", outcome_ref="SBX-F-1",
+                relation="caused", evidence_ref="SBX-F-1", observed_at=NOW, weight=1.0)
+    for bad in ({"relation": "correlated"}, {"relation": "prevented", "outcome_type": "RISK_REJECTED"},
+                {"evidence_ref": "different-fill"}, {"trade_day": "2026-09-14"}, {"segment_id": "SEG-1"}):
+        with pytest.raises(ValueError, match="EDGE_INVALID"):
+            store._record_verified_edge(**{**args, **bad})
+    active = store._record_verified_edge(**args)
+    graph = store.causal_graph("A")
+    assert [e["content_hash"] for e in graph["edges"]] == [active["content_hash"]]
+    assert {n["id"] for n in graph["nodes"]} == {graph["edges"][0][key] for key in ("source", "target")}
+    assert store.causal_graph("B")["edges"] == []
+    with pytest.raises(ValueError, match="EDGE_NOT_FOUND"):
+        store.invalidate_edge(account_id="B", edge_id=active["edge_id"], invalidated_at=DONE, invalidated_by="B")
+    retired = store.invalidate_edge(account_id="A", edge_id=active["edge_id"], invalidated_at=DONE, invalidated_by="A")
+    cold = KnowledgeStore(tmp_path, profile_lease=lease)
+    assert cold._record_verified_edge(**args) == retired
+    assert cold.causal_graph("A")["edges"] == []
+    assert [e["content_hash"] for e in cold.causal_graph("A", include_invalidated=True)["edges"]] == [retired["content_hash"]]
+    segmented = {**args, "trade_day": "2026-09-14", "segment_id": "SEG-1"}
+    first = cold._record_verified_edge(**segmented)
+    assert cold._record_verified_edge(**segmented) == first
+    other_segment = cold._record_verified_edge(**{**segmented, "segment_id": "SEG-2"})
+    other_day = cold._record_verified_edge(**{**segmented, "trade_day": "2026-09-15"})
+    assert len({r["edge_id"] for r in (first, other_segment, other_day, retired)}) == 4
+    assert {(e["trade_day"], e["segment_id"]) for e in cold.causal_graph("A")["edges"]} == {
+        ("2026-09-14", "SEG-1"), ("2026-09-14", "SEG-2"), ("2026-09-15", "SEG-1"),
+    }
+    with closing(sqlite3.connect(store.path)) as db:
+        assert verify_profile_backup_connection(db)["result"] == "PASS"
+        db.execute("UPDATE knowledge_edges SET evidence_ref='changed'")
+        with pytest.raises(ValueError, match="EDGE_INVALID"):
+            verify_profile_backup_connection(db)
+        db.rollback()
+        db.execute("CREATE TABLE sqliteXforeign (data TEXT)")
+        db.commit()
+        with pytest.raises(ValueError, match="SCHEMA_INVALID"):
+            verify_profile_backup_connection(db)
+    with pytest.raises(ValueError, match="SCHEMA_INVALID"):
+        cold._record_verified_edge(**args)
+
+
+def test_no_effect_requires_complete_phase_window_and_matching_lesson(tmp_path, isolated_profile_lease_factory):
+    store = KnowledgeStore(tmp_path, profile_lease=isolated_profile_lease_factory(tmp_path))
+    lesson = _lesson(store, run_id="auction-proposal")
+    coverage = dict(coverage_start=NOW, coverage_end=DONE, complete=True, page_count=2,
+                    cursor_chain_sha256="a" * 64, revision_ledger_through=DONE, publisher_available_at=DONE)
+    args = dict(account_id="paper-A", ledger_source="PAPER_DEFAULT", decision_ref=lesson.lesson_id,
+                instrument_id=INSTRUMENT, outcome_ref="order-1", evidence_ref="a" * 64,
+                observed_at=DONE, weight=1, window_start=NOW, window_end=DONE, coverage=coverage)
+    for bad in ({"observed_at": NOW}, {"coverage": {**coverage, "complete": False}},
+                {"coverage": {**coverage, "page_count": 0}}, {"decision_ref": "missing"}):
+        with pytest.raises(ValueError, match="KNOWLEDGE_EDGE"):
+            store._record_verified_no_effect(**{**args, **bad})
+    assert store.causal_graph("paper-A")["edges"] == []
+    edge = store._record_verified_no_effect(**args)
+    assert edge["relation"] == "no_effect" and edge["decision_action"] == "BUY"
+    with closing(sqlite3.connect(store.path)) as db, closing(sqlite3.connect(":memory:")) as restored:
+        db.backup(restored)
+        assert verify_profile_backup_connection(restored)["result"] == "PASS"
+        restored.execute("DELETE FROM knowledge_lessons")
+        with pytest.raises(ValueError, match="EDGE_INVALID"):
+            verify_profile_backup_connection(restored)
+
+
 def test_a_retry_with_a_different_answer_is_a_new_lesson_not_a_collision(tmp_path: Path, isolated_profile_lease_factory) -> None:
     """The same task re-run must not abort on the immutability guard.
 
@@ -312,7 +442,7 @@ def test_format_context_is_empty_without_lessons() -> None:
 # --- the load-bearing injection test ----------------------------------------
 
 
-def test_prior_lesson_reaches_the_next_synthesizer_prompt(tmp_path: Path, isolated_profile_lease_factory) -> None:
+def test_prior_lesson_reaches_the_next_synthesizer_prompt(tmp_path: Path, isolated_profile_lease_factory, team_runner_factory) -> None:
     """A lesson written earlier must be recalled and injected into a later run."""
     store = KnowledgeStore(tmp_path, profile_lease=isolated_profile_lease_factory(tmp_path))
     _lesson(store, run_id="TEAMRUN-EARLIER", rationale="MARKER-EARLIER-THESIS")
@@ -322,7 +452,7 @@ def test_prior_lesson_reaches_the_next_synthesizer_prompt(tmp_path: Path, isolat
 
     fake = FakeModel()
     # a brand-new runner instance: this is a different session, not shared state
-    _run(ResearchTeamRunner(), fake, knowledge_context=recalled)
+    _run(team_runner_factory(), fake, knowledge_context=recalled)
 
     prompt = fake.synthesizer_prompt()
     binding = _binding(prompt)
@@ -332,42 +462,41 @@ def test_prior_lesson_reaches_the_next_synthesizer_prompt(tmp_path: Path, isolat
     assert "MARKER-EARLIER-THESIS" in prompt[1]["content"]
 
 
-def test_without_recall_the_synthesizer_prompt_carries_no_lessons() -> None:
+def test_without_recall_the_synthesizer_prompt_carries_no_lessons(team_runner_factory) -> None:
     """Negative control: the injection test above is not vacuous."""
     fake = FakeModel()
-    _run(ResearchTeamRunner(), fake, knowledge_context=())
+    _run(team_runner_factory(), fake, knowledge_context=())
 
     binding = _binding(fake.synthesizer_prompt())
     assert binding["past_lessons"] == []
 
 
-def test_recalled_history_is_visible_in_the_run_audit(tmp_path: Path, isolated_profile_lease_factory) -> None:
+def test_recalled_history_is_visible_in_the_run_audit(tmp_path: Path, isolated_profile_lease_factory, team_runner_factory) -> None:
     """The run record must show *whether* history was injected, not merely that it ran."""
     store = KnowledgeStore(tmp_path, profile_lease=isolated_profile_lease_factory(tmp_path))
     _lesson(store, run_id="TEAMRUN-EARLIER")
 
-    without = _run(ResearchTeamRunner(), FakeModel(), knowledge_context=())
-    with_history = _run(
-        ResearchTeamRunner(), FakeModel(), knowledge_context=store.recall([INSTRUMENT])
-    )
-
-    def synth_input_digest(result):
-        return next(r for r in result.role_records if r.role_id == "synthesizer").input_digest
+    def synth_input_digest(context):
+        runner = team_runner_factory()
+        result = _run(runner, FakeModel(), knowledge_context=context)
+        request = next(row["request"] for row in runner.record_store.list_requests(result.run_record.run_id)
+                       if row["request"]["role_id"] == "synthesizer")
+        # V2 journals the entire model input, including recalled history.
+        return request["input_digest"]
 
     # deterministic when nothing is recalled...
-    assert synth_input_digest(without) == synth_input_digest(
-        _run(ResearchTeamRunner(), FakeModel(), knowledge_context=())
-    )
+    without = synth_input_digest(())
+    assert without == synth_input_digest(())
     # ...and provably different once a lesson is injected.
-    assert synth_input_digest(without) != synth_input_digest(with_history)
+    assert without != synth_input_digest(store.recall([INSTRUMENT]))
 
 
-def test_the_run_still_succeeds_with_history_present(tmp_path: Path, isolated_profile_lease_factory) -> None:
+def test_the_run_still_succeeds_with_history_present(tmp_path: Path, isolated_profile_lease_factory, team_runner_factory) -> None:
     """Recalled context must not break the strict counter-evidence contract."""
     store = KnowledgeStore(tmp_path, profile_lease=isolated_profile_lease_factory(tmp_path))
     _lesson(store, run_id="TEAMRUN-EARLIER")
 
-    result = _run(ResearchTeamRunner(), FakeModel(), knowledge_context=store.recall([INSTRUMENT]))
+    result = _run(team_runner_factory(), FakeModel(), knowledge_context=store.recall([INSTRUMENT]))
 
     assert result.run_record.status == "COMPLETED"
     assert [intent.action for intent in result.intents] == ["BUY"]

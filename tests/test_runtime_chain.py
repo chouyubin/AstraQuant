@@ -8,7 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -979,11 +981,64 @@ def test_post_commit_acceptance_error_reconciles_exact_receipt_without_second_or
 
 # Real original stores and controlled research/market inputs. No external model
 # or source is used; only the original Ledger transactions create financial facts.
+def _feedback_team_factory(store, clock, client):
+    import test_research_team_v2_five_roles as team_fixtures
+    from test_paper_team_runtime_v2 import _TeamFactory
+    from test_research_team_runtime import FakeRoleRouter
+
+    factory = _TeamFactory(store)
+    prepare = factory.prepare
+
+    def prepare_with_transport(*args, **kwargs):
+        factory.binding_reading = clock()
+        factory.completion_readings = (clock(),) * 5
+        context = prepare(*args, **kwargs)
+        router = FakeRoleRouter(
+            store, lambda request_id, messages, response_format: client.complete(
+                request_id, messages, response_format=response_format,
+            ),
+            run_id=context.binding["run_id"],
+        )
+        complete_role = router.complete_role
+
+        def complete_with_clock(*role_args, **role_kwargs):
+            with pytest.MonkeyPatch.context() as scoped:
+                scoped.setattr(team_fixtures, "NOW", clock.value)
+                scoped.setattr(team_fixtures, "DONE", clock.value)
+                scoped.setattr(team_fixtures, "TASK_EXPIRES", context.binding["expires_at"])
+                return complete_role(*role_args, **role_kwargs)
+
+        router.complete_role = complete_with_clock
+        context.runner._role_router = router
+        return context
+
+    factory.prepare = prepare_with_transport
+    return factory
+
+
+def _feedback_news(runtime):
+    original_evidence = runtime._evidence
+
+    def evidence_with_news(snapshot, instruments):
+        evidence, refs = original_evidence(snapshot, instruments)
+        for instrument_id in instruments:
+            ref = "feedback-controlled-news:" + instrument_id
+            evidence["entries"].append({
+                "evidence_ref": ref, "kind": "NEWS_ANNOUNCEMENT", "instrument_id": instrument_id,
+                "value": {"status": "NO_EVENT", "available_at": "2026-09-14T17:59:00+08:00",
+                          "coverage_start": "2026-09-14", "coverage_end": "2026-09-14", "events": []},
+            })
+            refs += (ref,)
+        return evidence, refs
+
+    runtime._evidence = evidence_with_news
+
+
 def _feedback_runtime(tmp_path, *, account="feedback-account", partial=False, team_v2=False):
     from aq_next.paper_session import create_paper_runtime
     from aq_next.research.team_records import TeamRecordStore
-    from aq_next.research.team import ResearchTeamRunner
-    from test_research_team_runtime import StubBudgetClient
+    from test_research_team_runtime import StubBudgetClient, _team_response
+    from test_paper_team_runtime_v2 import _CONFIG_DIGEST
 
     profile = tmp_path / account
     profile.mkdir()
@@ -991,40 +1046,43 @@ def _feedback_runtime(tmp_path, *, account="feedback-account", partial=False, te
     class FeedbackClock(VirtualClock):
         def __call__(self):
             current = datetime.fromisoformat(self.value)
-            return ClockReading(current, current, "CONTROLLED_PARTIAL_CLOCK" if partial else "SYNTHETIC")
+            return ClockReading(current, current, "CONTROLLED_PARTIAL_CLOCK")
 
     clock = FeedbackClock()
-    policy = _policy()
-    if partial:
-        from aq_next.execution.paper_default_policy import paper_default_policy_from_config
-        from aq_next.execution.lot_rules import A_SHARE_QUANTITY_CONTRACT
-        from aq_next.persistence.ledger import (
-            ORDER_CUMULATIVE_GROSS_FEE_DELTA, PAPER_MINUTE_PARTICIPATION,
-            PAPER_PARTIAL_FILL, PAPER_SIMULATED_PARTIAL_COMMIT_DEADLINE,
-        )
-        policy = paper_default_policy_from_config(
-            policy_id="runtime-policy@1", known_at="2026-09-14T00:00:00+08:00",
-            instruments=("CN.SH.600519",), lower="0.01", upper="100000.00",
-            max_position_lots=8, max_cash_fraction="1.00", max_order_quantity=300,
-            simulation_closeout_policy_id=PAPER_SIMULATED_PARTIAL_COMMIT_DEADLINE,
-            quantity_contract_id=A_SHARE_QUANTITY_CONTRACT, partial_fill_policy_id=PAPER_PARTIAL_FILL,
-            capacity_policy_id=PAPER_MINUTE_PARTICIPATION, participation_rate="0.10",
-            fee_policy_id=ORDER_CUMULATIVE_GROSS_FEE_DELTA,
-        )
+    from aq_next.execution.paper_default_policy import paper_default_policy_from_config
+    from aq_next.execution.lot_rules import A_SHARE_QUANTITY_CONTRACT
+    from aq_next.persistence.ledger import (
+        ORDER_CUMULATIVE_GROSS_FEE_DELTA, PAPER_MINUTE_PARTICIPATION,
+        PAPER_PARTIAL_FILL, PAPER_SIMULATED_PARTIAL_COMMIT_DEADLINE,
+    )
+    policy = paper_default_policy_from_config(
+        policy_id="runtime-policy@1", known_at="2026-09-14T00:00:00+08:00",
+        instruments=("CN.SH.600519",), lower="0.01", upper="100000.00",
+        max_position_lots=8, max_cash_fraction="1.00", max_order_quantity=300,
+        simulation_closeout_policy_id=PAPER_SIMULATED_PARTIAL_COMMIT_DEADLINE,
+        quantity_contract_id=A_SHARE_QUANTITY_CONTRACT, partial_fill_policy_id=PAPER_PARTIAL_FILL,
+        capacity_policy_id=PAPER_MINUTE_PARTICIPATION, participation_rate="0.10",
+        fee_policy_id=ORDER_CUMULATIVE_GROSS_FEE_DELTA,
+    )
     ledger = PaperLedgerStore(profile / "paper.sqlite3", profile_lease=lease,
                              policies={policy.policy_id: policy}, calendars={"runtime-calendar@1": CALENDAR},
                              clock=clock)
-    ledger.initialize(account, "10000.00", origin="PAPER_DEFAULT" if partial else "SYNTHETIC")
-    if partial:
-        ledger.bind_execution_policy("feedback-bind", 0, policy=policy,
-                                     calendar_id="runtime-calendar@1", calendar_days=CALENDAR)
+    ledger.initialize(account, "10000.00", origin="PAPER_DEFAULT")
+    ledger.bind_execution_policy("feedback-bind", 0, policy=policy,
+                                 calendar_id="runtime-calendar@1", calendar_days=CALENDAR)
     ledger.control("feedback-start", ledger.snapshot()["version"], "resume")
     from test_paper_partial_coordinator_v6 import _valuation_resolver
-    valuation_resolver = _valuation_resolver(ledger, clock) if team_v2 else None
+    valuation_resolver = _valuation_resolver(ledger, clock)
     coordinator = PaperCoordinator(ledger, profile / "jobs.sqlite3", profile_lease=lease,
                                    price_resolver=lambda *_: "10.00", valuation_resolver=valuation_resolver)
     snapshots = SnapshotStore(profile / "imports", profile_lease=lease)
-    client = StubBudgetClient()
+    def feedback_response(request_id, messages, response_format):
+        response = json.loads(_team_response(request_id, messages, response_format))
+        for intent in response.get("intents", []):
+            intent["target_weight_bps"] = 3000 if partial else 1000
+        return json.dumps(response)
+
+    client = StubBudgetClient(responder=feedback_response)
     client.prompts = []
     original = client.complete
 
@@ -1034,20 +1092,22 @@ def _feedback_runtime(tmp_path, *, account="feedback-account", partial=False, te
 
     client.complete = capture
     team_store = TeamRecordStore(profile, profile_lease=lease)
-    runner = ResearchTeamRunner(record_store=team_store)
-    team_options = {"team_runner": runner}
+    budget = BudgetStore(profile / "model-budget.sqlite3", profile_lease=lease)
+    budget.register_grant(BudgetGrant("feedback-model@1", 1, account, BudgetKind.MODEL, "USD",
+                                      Decimal("20"), Decimal("1"), 20, 128))
+    budget_client = BudgetedModelClient(
+        store=budget, grant_id="feedback-model@1",
+        provider_config=LLMProviderConfig("openai-compatible", "http://127.0.0.1:1/v1",
+                                           "fixture-model", "fixture-model", 30, 2),
+        api_key=None, evidence=client._evidence,
+        request_worst_cost="1", max_output_tokens=128, timeout_seconds=2,
+    )
+    team_options = {"team_runner_factory": _feedback_team_factory(team_store, clock, client),
+                    "team_record_store": team_store, "decision_schema_version": 2,
+                    "valuation_resolver": valuation_resolver}
     if team_v2:
         from test_paper_team_runtime_v2 import _TeamFactory
-        budget = BudgetStore(profile / "model-budget.sqlite3", profile_lease=lease)
-        budget.register_grant(BudgetGrant("feedback-model@1", 1, account, BudgetKind.MODEL, "USD",
-                                          Decimal("20"), Decimal("1"), 20, 128))
-        client = BudgetedModelClient(
-            store=budget, grant_id="feedback-model@1",
-            provider_config=LLMProviderConfig("openai-compatible", "http://127.0.0.1:1/v1",
-                                               "fixture-model", "fixture-model", 30, 2),
-            api_key=None, evidence=ModelServiceEvidence(EvidenceOrigin.TEST_SERVER, ModelLocation.LOCAL, "SOURCE_FIXTURE"),
-            request_worst_cost="1", max_output_tokens=128, timeout_seconds=2,
-        )
+        client = budget_client
         factory = _TeamFactory(
             team_store, binding_reading=ClockReading(
                 datetime.fromisoformat("2026-09-15T10:00:01+08:00"),
@@ -1060,22 +1120,25 @@ def _feedback_runtime(tmp_path, *, account="feedback-account", partial=False, te
         team_options = {"team_runner_factory": factory, "team_record_store": team_store,
                         "decision_schema_version": 2, "valuation_resolver": valuation_resolver}
     runtime = create_paper_runtime(
-        profile_dir=profile, profile_lease=lease, snapshot_store=snapshots, budget_client=client,
+        profile_dir=profile, profile_lease=lease, snapshot_store=snapshots, budget_client=budget_client,
         ledger=ledger, coordinator=coordinator, strategy_version="B-SYNTHETIC@1",
-        configuration_digest="f" * 64, research_clock=lambda: clock.value, **team_options,
+        configuration_digest=_CONFIG_DIGEST, research_clock=lambda: clock.value, **team_options,
     )
+    if not team_v2:
+        _feedback_news(runtime)
     _bind_emergency_owner(runtime, profile)
     snapshot = runtime.import_snapshot(
         _snapshot_bytes(), cutoff=datetime.fromisoformat("2026-09-14T18:00:00+08:00"),
-        synthetic=not partial, source_origin=SourceOrigin.OBSERVED_FREE if partial else None,
+        synthetic=False, source_origin=SourceOrigin.OBSERVED_FREE,
     )  # Controlled bytes enter the original Paper input contract; no source is queried.
     return runtime, snapshot, clock, policy, client
 
 
 def _feedback_reopen(runtime, clock, policy, client, *, defer_repairs=False, cold=False):
     from aq_next.paper_session import recover_paper_runtime
-    from aq_next.research.team import ResearchTeamRunner
     from aq_next.research.team_records import TeamRecordStore
+    from test_paper_team_runtime_v2 import _CONFIG_DIGEST
+    from test_paper_partial_coordinator_v6 import _valuation_resolver
 
     profile, lease = runtime._profile_dir, runtime.profile_lease
     if cold:
@@ -1085,14 +1148,27 @@ def _feedback_reopen(runtime, clock, policy, client, *, defer_repairs=False, col
     ledger = PaperLedgerStore(profile / "paper.sqlite3", profile_lease=lease,
                              policies={policy.policy_id: policy}, calendars={"runtime-calendar@1": CALENDAR},
                              clock=clock)
+    valuation_resolver = _valuation_resolver(ledger, clock)
+
+    store = TeamRecordStore(profile, profile_lease=lease)
+    budget_client = BudgetedModelClient(
+        store=BudgetStore(profile / "model-budget.sqlite3", profile_lease=lease), grant_id="feedback-model@1",
+        provider_config=LLMProviderConfig("openai-compatible", "http://127.0.0.1:1/v1",
+                                           "fixture-model", "fixture-model", 30, 2),
+        api_key=None, evidence=client._evidence,
+        request_worst_cost="1", max_output_tokens=128, timeout_seconds=2,
+    )
     reopened = recover_paper_runtime(
         profile_dir=profile, profile_lease=lease,
-        snapshot_store=SnapshotStore(profile / "imports", profile_lease=lease), budget_client=client,
-        ledger=ledger, coordinator=PaperCoordinator(ledger, profile / "jobs.sqlite3", profile_lease=lease),
-        strategy_version="B-SYNTHETIC@1", configuration_digest="f" * 64,
+        snapshot_store=SnapshotStore(profile / "imports", profile_lease=lease), budget_client=budget_client,
+        ledger=ledger, coordinator=PaperCoordinator(ledger, profile / "jobs.sqlite3", profile_lease=lease,
+                                                   valuation_resolver=valuation_resolver),
+        strategy_version="B-SYNTHETIC@1", configuration_digest=_CONFIG_DIGEST,
         research_clock=lambda: clock.value, defer_repairs=defer_repairs,
-        team_runner=ResearchTeamRunner(record_store=TeamRecordStore(profile, profile_lease=lease)),
+        team_runner_factory=_feedback_team_factory(store, clock, client), team_record_store=store,
+        decision_schema_version=2, valuation_resolver=valuation_resolver,
     )
+    _feedback_news(reopened)
     if cold:
         scheduler = PaperScheduler.open(profile, profile_lease=lease, runner=lambda _task: {})
         _SCHEDULERS.append(scheduler)
@@ -1102,18 +1178,32 @@ def _feedback_reopen(runtime, clock, policy, client, *, defer_repairs=False, col
 
 
 def _feedback_buy(runtime, snapshot, *, task="feedback-buy", target="2026-09-15"):
-    result = _research(runtime, snapshot, task, target)
+    runtime._ledger.clock.value = target + "T10:00:00+08:00"
+    result = runtime.research_snapshot(
+        snapshot, task_id=task, expires_at=datetime.fromisoformat(target + "T10:05:00+08:00"),
+        symbols=("600519.SH",), mode="PAPER",
+    )
     accepted = _accept(runtime, result, target)
     lesson = runtime._knowledge_store.recall(["CN.SH.600519"])[0]
     assert lesson["outcomes"] == []  # ACCEPTED is not a fill.
     return result, accepted, lesson
 
 
+def _feedback_event(runtime, clock, order_id, day, *, price="10.00"):
+    from test_paper_partial_coordinator_v6 import _bar
+
+    order = runtime.read_ledger()["orders"][order_id]
+    policy = runtime._ledger.policies[order["terms"]["policy_id"]]
+    evidence = _bar(policy, order, volume=1000, price=price, index=1, day=day)
+    clock.value = evidence["available_at"]
+    return evidence
+
+
 def test_feedback_confirmed_fill_reaches_next_research_and_reopens_without_trade(tmp_path, monkeypatch):
     runtime, snapshot, clock, policy, client = _feedback_runtime(tmp_path)
     result, accepted, lesson = _feedback_buy(runtime, snapshot)
-    clock.value = "2026-09-15T16:01:00+08:00"
-    receipt = runtime.confirm("feedback-fill", accepted["order_id"], _event("2026-09-15"))
+    evidence = _feedback_event(runtime, clock, accepted["order_id"], "2026-09-15")
+    receipt = runtime.confirm("feedback-fill", accepted["order_id"], evidence)
     rows = runtime._knowledge_store.outcomes_for(lesson["lesson_id"])
     assert len(rows) == 1, runtime.status()["research_feedback"]
     row, detail = rows[0], rows[0]["detail"]
@@ -1123,26 +1213,27 @@ def test_feedback_confirmed_fill_reaches_next_research_and_reopens_without_trade
     assert detail["intent_response_hash"] == result.intents[0].response_hash
     assert detail["order_id"] == accepted["order_id"] and detail["quantity"] == 100
     assert detail["fees"] == receipt["result"]["fees"] and "realized_pnl" in detail["unknown_fields"]
-    assert detail["ledger_origin"] == "SYNTHETIC" and detail["execution_mode"] == "PAPER_SIMULATION"
+    assert detail["ledger_origin"] == "PAPER_DEFAULT" and detail["execution_mode"] == "PAPER_SIMULATION"
     financial = runtime.read_ledger()
     calls = len(client.calls)
     with monkeypatch.context() as scoped:
         scoped.setattr(PaperLedgerStore, "_command", lambda *_args, **_kwargs: pytest.fail("feedback replay wrote Ledger"))
-        assert runtime.confirm("feedback-fill", accepted["order_id"], _event("2026-09-15")) == receipt
+        assert runtime.confirm("feedback-fill", accepted["order_id"], evidence) == receipt
         reopened = _feedback_reopen(runtime, clock, policy, client, cold=True)
-        assert reopened.confirm("feedback-fill", accepted["order_id"], _event("2026-09-15")) == receipt
+        assert reopened.confirm("feedback-fill", accepted["order_id"], evidence) == receipt
         assert reopened.read_ledger() == financial
         assert reopened._knowledge_store.outcomes_for(lesson["lesson_id"]) == rows
     assert len(client.calls) == calls
-    clock.value = "2026-09-15T18:01:00+08:00"
+    clock.value = "2026-09-16T10:00:00+08:00"
     issued = reopened.import_snapshot(_snapshot_bytes(),
                                      cutoff=datetime.fromisoformat("2026-09-14T18:00:00+08:00"), synthetic=True)
-    _research(reopened, issued, "feedback-next", "2026-09-16")
+    reopened.research_snapshot(
+        issued, task_id="feedback-next", expires_at=datetime.fromisoformat("2026-09-16T10:05:00+08:00"),
+        symbols=("600519.SH",), mode="PAPER",
+    )
     bindings = [json.loads(messages[1]["content"].split("\n", 1)[0]) for messages in client.prompts]
     next_prompt = next(binding for binding in reversed(bindings) if binding["role_id"] == "synthesizer")
-    assert next_prompt["past_lessons"][0]["outcomes"] == [
-        {"outcome": row["outcome"], "realized_pnl": row["realized_pnl"]} for row in rows
-    ]  # Legacy compact prompt keeps its original outcome/PnL projection.
+    assert next_prompt["past_lessons"][0]["outcomes"] == list(rows)
 
 
 @pytest.mark.parametrize("committed_before_error", [False, True])
@@ -1158,15 +1249,15 @@ def test_feedback_write_failure_keeps_fill_receipt_and_repairs_after_reopen(tmp_
             original(self, **kwargs)
         raise OSError("controlled knowledge append unavailable")
 
-    clock.value = "2026-09-15T16:01:00+08:00"
+    evidence = _feedback_event(runtime, clock, accepted["order_id"], "2026-09-15")
     with monkeypatch.context() as scoped:
         scoped.setattr(KnowledgeStore, "record_outcome", unavailable)
-        receipt = runtime.confirm("feedback-lost-write", accepted["order_id"], _event("2026-09-15"))
+        receipt = runtime.confirm("feedback-lost-write", accepted["order_id"], evidence)
         assert receipt["state"] == "FILLED"
         assert runtime.status()["research_feedback"]["status"] == "PENDING"
         assert len(runtime._knowledge_store.outcomes_for(lesson["lesson_id"])) == int(committed_before_error)
         financial = runtime.read_ledger()
-        assert runtime.confirm("feedback-lost-write", accepted["order_id"], _event("2026-09-15")) == receipt
+        assert runtime.confirm("feedback-lost-write", accepted["order_id"], evidence) == receipt
         assert runtime.read_ledger() == financial
     reopened = _feedback_reopen(runtime, clock, policy, client, defer_repairs=True)
     assert len(reopened._knowledge_store.outcomes_for(lesson["lesson_id"])) == int(committed_before_error)
@@ -1176,6 +1267,60 @@ def test_feedback_write_failure_keeps_fill_receipt_and_repairs_after_reopen(tmp_
         assert reopened.status()["research_feedback"]["status"] == "CURRENT"
         assert len(reopened._knowledge_store.outcomes_for(lesson["lesson_id"])) == 1
         assert reopened.read_ledger() == financial
+
+
+@pytest.mark.parametrize("busy", ["sqlite_writer", "profile_gate"])
+def test_busy_feedback_returns_committed_fill_and_repairs_from_session(tmp_path, monkeypatch, busy):
+    runtime, snapshot, clock, policy, client = _feedback_runtime(tmp_path)
+    _, accepted, lesson = _feedback_buy(runtime, snapshot)
+    evidence = _feedback_event(runtime, clock, accepted["order_id"], "2026-09-15")
+    store = runtime._knowledge_store
+    committed, held, release = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_knowledge():
+        assert committed.wait(10)
+        if busy == "profile_gate":
+            with runtime.profile_lease.operation(), runtime.profile_lease.sqlite_connection_scope(target=store.path):
+                held.set()
+                release.wait(10)
+        else:
+            db = sqlite3.connect(store.path)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                held.set()
+                release.wait(10)
+            finally:
+                db.close()
+
+    project = runtime._sync_research_feedback
+    elapsed = []
+
+    def project_with_contention(**kwargs):
+        committed.set()
+        assert held.wait(5)
+        start = time.monotonic()
+        project(**kwargs)
+        elapsed.append(time.monotonic() - start)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        owner = executor.submit(hold_knowledge)
+        try:
+            with monkeypatch.context() as scoped:
+                scoped.setattr(runtime, "_sync_research_feedback", project_with_contention)
+                receipt = runtime.confirm("busy-feedback-fill", accepted["order_id"], evidence)
+        finally:
+            release.set()
+        owner.result()
+    assert elapsed[0] < 2.0
+    assert receipt["state"] == "FILLED"
+    assert runtime.status()["research_feedback"]["status"] == "PENDING"
+    assert store.outcomes_for(lesson["lesson_id"]) == ()
+    financial = runtime.read_ledger()
+    reopened = _feedback_reopen(runtime, clock, policy, client, cold=True)
+    assert reopened.status()["research_feedback"]["status"] == "CURRENT"
+    assert len(reopened._knowledge_store.outcomes_for(lesson["lesson_id"])) == 1
+    assert reopened.confirm("busy-feedback-fill", accepted["order_id"], evidence) == receipt
+    assert reopened.read_ledger() == financial
 
 
 def test_feedback_partial_fills_and_manual_order_never_duplicate_or_share_lesson(tmp_path):
@@ -1239,14 +1384,15 @@ def test_feedback_account_and_response_binding_and_unknown_receipts(tmp_path, mo
         snapshot_hash=lesson_a["snapshot_hash"], strategy_version=lesson_a["strategy_version"], action="SELL",
         rationale="a different response is not this fill", created_at=lesson_a["created_at"],
     )
-    clock_a.value = clock_b.value = "2026-09-15T16:01:00+08:00"
+    evidence_a = _feedback_event(a, clock_a, accepted_a["order_id"], "2026-09-15")
+    evidence_b = _feedback_event(b, clock_b, accepted_b["order_id"], "2026-09-15")
     original_receipt = a._ledger.command_receipt
     with monkeypatch.context() as scoped:
         def unknown(key, **kwargs):
             receipt = original_receipt(key, **kwargs)
             return {**receipt, "status": "UNVERIFIED"} if key == "feedback-a-fill" else receipt
         scoped.setattr(a._ledger, "command_receipt", unknown)
-        filled = a.confirm("feedback-a-fill", accepted_a["order_id"], _event("2026-09-15"))
+        filled = a.confirm("feedback-a-fill", accepted_a["order_id"], evidence_a)
         assert filled["state"] == "FILLED"
         assert a._knowledge_store.summary()["outcomes"] == 0
         assert a.status()["research_feedback"]["status"] == "PENDING"
@@ -1258,7 +1404,7 @@ def test_feedback_account_and_response_binding_and_unknown_receipts(tmp_path, mo
         assert a.status()["research_feedback"]["status"] == "PENDING"
         assert a._knowledge_store.summary()["outcomes"] == 0
     with monkeypatch.context() as scoped:
-        scoped.setattr(TeamRecordStore, "get_run", lambda *_args, **_kwargs: None)
+        scoped.setattr(TeamRecordStore, "get_binding", lambda *_args, **_kwargs: None)
         a._sync_research_feedback()
         assert a.status()["research_feedback"]["status"] == "PENDING"
         assert a._knowledge_store.summary()["outcomes"] == 0
@@ -1281,7 +1427,7 @@ def test_feedback_account_and_response_binding_and_unknown_receipts(tmp_path, mo
         a._sync_research_feedback()
         assert a.status()["research_feedback"]["status"] == "PENDING"
         assert b._knowledge_store.summary()["outcomes"] == 0
-    assert b.confirm("feedback-b-fill", accepted_b["order_id"], _event("2026-09-15"))["state"] == "FILLED"
+    assert b.confirm("feedback-b-fill", accepted_b["order_id"], evidence_b)["state"] == "FILLED"
     assert b._knowledge_store.outcomes_for(lesson_b["lesson_id"])[0]["detail"]["account_id"] == "feedback-b"
     with pytest.raises(ApplicationRuntimeError, match="KNOWLEDGE_PROFILE_BINDING_INVALID"):
         ApplicationRuntime(profile_dir=a._profile_dir, snapshot_store=a._snapshot_store, budget_client=a._budget_client,
@@ -1331,11 +1477,15 @@ def test_feedback_v2_original_five_role_journal_binds_fill(tmp_path, monkeypatch
     assert lesson["outcomes"][0]["detail"]["research_result_id"] == result.result_id
 
 
-def test_feedback_sell_does_not_assign_account_pnl_or_rewrite_buy_lesson(tmp_path):
-    runtime, snapshot, clock, _policy_value, client = _feedback_runtime(tmp_path)
+def test_feedback_sell_projects_each_fill_pnl_without_rewriting_buy_lesson(tmp_path):
+    from test_paper_partial_coordinator_v6 import _bar
+
+    runtime, snapshot, clock, policy, client = _feedback_runtime(tmp_path, partial=True)
     _result, buy, lesson = _feedback_buy(runtime, snapshot)
-    clock.value = "2026-09-15T16:01:00+08:00"
-    runtime.confirm("feedback-buy-before-sell", buy["order_id"], _event("2026-09-15"))
+    buy_order = runtime.read_ledger()["orders"][buy["order_id"]]
+    evidence = _bar(policy, buy_order, volume=3000, price="10.00", index=1, day="2026-09-15")
+    clock.value = evidence["available_at"]
+    runtime.confirm("feedback-buy-before-sell", buy["order_id"], evidence)
     original_buy_outcomes = runtime._knowledge_store.outcomes_for(lesson["lesson_id"])
     responder = client._responder
 
@@ -1344,20 +1494,140 @@ def test_feedback_sell_does_not_assign_account_pnl_or_rewrite_buy_lesson(tmp_pat
         if "intents" in response:
             for item in response["intents"]:
                 item["action"] = "EXIT"
+                item["target_weight_bps"] = 0
         return json.dumps(response)
 
     client._responder = exit_response
-    clock.value = "2026-09-16T08:00:00+08:00"
-    sell_result = _research(runtime, snapshot, "feedback-exit", "2026-09-16")
+    clock.value = "2026-09-16T10:00:00+08:00"
+    sell_result = runtime.research_snapshot(
+        snapshot, task_id="feedback-exit", expires_at=datetime.fromisoformat("2026-09-16T10:05:00+08:00"),
+        symbols=("600519.SH",), mode="PAPER",
+    )
     sell = _accept(runtime, sell_result, "2026-09-16")
-    clock.value = "2026-09-16T16:01:00+08:00"
-    receipt = runtime.confirm("feedback-sell", sell["order_id"], {**_event("2026-09-16"), "price": "10.10"})
-    assert receipt["state"] == "FILLED"
-    assert Decimal(runtime.read_ledger()["realized_pnl"]) != 0
+    expected_pnls = []
+    for index, volume, price in ((1, 1000, "10.00"), (2, 2000, "10.10")):
+        order = runtime.read_ledger()["orders"][sell["order_id"]]
+        evidence = _bar(policy, order, volume=volume, price=price, index=index, day="2026-09-16")
+        clock.value = evidence["available_at"]
+        receipt = runtime.confirm(f"feedback-sell-{index}", sell["order_id"], evidence)
+        assert receipt["state"] == ("PARTIALLY_FILLED" if index == 1 else "FILLED")
+        fill = receipt["result"]
+        pnl = Decimal(fill["gross"]) - Decimal(fill["fees"]) - Decimal(fill["cost_basis"])
+        assert fill["realized_pnl"] == receipt["fill_progress"]["fills"][-1]["realized_pnl"] == str(pnl)
+        expected_pnls.append(str(pnl))
+    # 300 shares cost 3005.03 including buy fees. FIFO allocates 1001.68
+    # and 2003.35 to sales of 1000.00 and 2020.00, respectively.
+    assert expected_pnls == ["-7.19", "15.61"]
+    fills = receipt["fill_progress"]["fills"]
+    assert sum(Decimal(row["fees"]) for row in fills) == Decimal(fill["cumulative_fees"]) == Decimal("6.55")
+    assert {name: sum(Decimal(row["fee_lines"][name]) for row in fills)
+            for name in fill["cumulative_fee_lines"]} == {
+        name: Decimal(amount) for name, amount in fill["cumulative_fee_lines"].items()
+    }
+    assert Decimal(runtime.read_ledger()["realized_pnl"]) == sum(map(Decimal, expected_pnls))
     sell_lesson = runtime._knowledge_store.recall(["CN.SH.600519"])[0]
-    assert sell_lesson["action"] == "EXIT" and len(sell_lesson["outcomes"]) == 1
-    outcome = sell_lesson["outcomes"][0]
-    assert outcome["realized_pnl"] is None and outcome["detail"]["cost_basis"] is None
-    assert outcome["detail"]["fees"] == receipt["result"]["fees"]
-    assert outcome["detail"]["order_id"] == sell["order_id"]
-    assert runtime._knowledge_store.outcomes_for(lesson["lesson_id"]) == original_buy_outcomes
+    outcomes = sell_lesson["outcomes"]
+    assert sell_lesson["action"] == "EXIT"
+    assert [row["realized_pnl"] for row in outcomes] == expected_pnls
+    assert [row["detail"]["realized_pnl"] for row in outcomes] == expected_pnls
+    assert all(row["detail"]["order_id"] == sell["order_id"] for row in outcomes)
+    graph = runtime._knowledge_store.causal_graph("feedback-account")
+    edges = [edge for edge in graph["edges"] if edge["decision_ref"] == sell_lesson["lesson_id"]]
+    assert {(edge["outcome_ref"], edge["evidence_ref"], edge["relation"]) for edge in edges} == {
+        (row["outcome_id"], row["detail"]["receipt_digest"], "caused") for row in outcomes
+    }
+    reopened = _feedback_reopen(runtime, clock, policy, client, cold=True)
+    assert reopened.status()["research_feedback"]["status"] == "CURRENT"
+    assert list(reopened._knowledge_store.outcomes_for(sell_lesson["lesson_id"])) == outcomes
+    assert reopened._knowledge_store.causal_graph("feedback-account") == graph
+    assert reopened._knowledge_store.outcomes_for(lesson["lesson_id"]) == original_buy_outcomes
+
+
+@pytest.mark.parametrize("corruption", ["cost_basis", "realized_pnl", "legacy"])
+def test_paper_default_full_sell_receipt_retains_fifo_cost_and_fill_pnl(tmp_path, corruption):
+    from test_close_available import _Clock, _policy, CALENDAR as days, SYMBOL
+    from test_paper_risk_recovery_b import fill
+    from aq_next.persistence.ledger import canonical
+
+    clock, policy = _Clock(), _policy()
+    lease = _lease_support.for_path(tmp_path / "paper.sqlite3")
+    store = PaperLedgerStore(tmp_path / "paper.sqlite3", profile_lease=lease,
+                             policies={policy.policy_id: policy}, calendars={"calendar@close/1": days}, clock=clock)
+    store.initialize("controlled-full-receipt", "100000.00", origin="PAPER_DEFAULT")
+    store.control("resume", 0, "resume")
+    coordinator = PaperCoordinator(store, tmp_path / "jobs.sqlite3", profile_lease=lease)
+    fill(coordinator, store, clock, policy, "buy", "BUY", "2026-09-22")
+    buy = store.command_receipt("fill:buy")["result"]["result"]
+    clock.value = "2026-09-23T09:40:00+08:00"
+    cancelled = coordinator.submit_manual_order(
+        command_key="unused-sell", instrument_id=SYMBOL, side="SELL", quantity=100,
+        limit_price="9.05", target_date="2026-09-23", policy_id=policy.policy_id, calendar_id="calendar@close/1",
+    )
+    assert coordinator.cancel_order("cancel-unused", cancelled["order_id"])["state"] == "CANCELLED"
+    fill(coordinator, store, clock, policy, "sell", "SELL", "2026-09-23")
+    sell = store.command_receipt("fill:sell")["result"]["result"]
+    assert "realized_pnl" not in buy
+    assert Decimal(sell["cost_basis"]) == Decimal(buy["gross"]) + Decimal(buy["fees"])
+    assert Decimal(sell["realized_pnl"]) == Decimal(sell["gross"]) - Decimal(sell["fees"]) - Decimal(sell["cost_basis"])
+    def reopen():
+        return PaperLedgerStore(store.path, profile_lease=lease, policies=store.policies,
+                                calendars=store.calendars, clock=clock)
+
+    assert reopen().snapshot() == store.snapshot()
+    sell_id = store.command_receipt("fill:sell")["result"]["order_id"]
+
+    def alter(result):
+        if corruption == "legacy":
+            result.pop("cost_basis")
+            result.pop("realized_pnl")
+        else:
+            result[corruption] = str(Decimal(result[corruption]) + Decimal("0.01"))
+
+    # Keep the stored state, command and audit hashes coherent. A rejection
+    # must come from the independent FIFO replay, not a broken byte hash.
+    with sqlite3.connect(store.path) as db:
+        state = json.loads(db.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
+        alter(state["orders"][sell_id]["result"])
+        body = canonical(state)
+        db.execute("UPDATE state SET body=? WHERE id=1", (body,))
+        state_hash = hashlib.sha256(body.encode()).hexdigest()
+        previous = "0" * 64
+        events = db.execute("SELECT seq, body FROM audit ORDER BY seq").fetchall()
+        for seq, raw in events:
+            event = json.loads(raw)
+            command = event["details"].get("command")
+            if command and command["key"] == "fill:sell":
+                receipt = json.loads(command["result"])
+                alter(receipt["result"])
+                command["result"] = canonical(receipt)
+                db.execute("UPDATE commands SET result=? WHERE key=?", (command["result"], command["key"]))
+            if seq == events[-1][0]:
+                event["state_hash"] = state_hash
+            raw = canonical(event)
+            digest = hashlib.sha256((previous + raw).encode()).hexdigest()
+            db.execute("UPDATE audit SET previous=?,body=?,digest=? WHERE seq=?", (previous, raw, digest, seq))
+            previous = digest
+    if corruption == "legacy":
+        assert "cost_basis" not in reopen().snapshot()["orders"][sell_id]["result"]
+    else:
+        with pytest.raises(LedgerError, match="^PAPER_LOT_HISTORY_INVALID$"):
+            reopen().snapshot()
+
+
+def test_feedback_no_event_with_incomplete_window_leaves_graph_empty(tmp_path):
+    runtime, snapshot, clock, _, _ = _feedback_runtime(tmp_path)
+    _, accepted, lesson = _feedback_buy(runtime, snapshot)
+    order = runtime.read_ledger()["orders"][accepted["order_id"]]
+    evidence = _feedback_event(runtime, clock, accepted["order_id"], "2026-09-15")
+    evidence.update(kind="NO_EVENT", order_id=accepted["order_id"], coverage_start=order["accepted_at"],
+                    coverage_end=order["accepted_at"], available_at=order["freeze_at"])
+    clock.value = order["freeze_at"]
+    with pytest.raises(LedgerError, match="NO_EVENT_COVERAGE_INVALID"):
+        runtime.confirm("unproven-window", accepted["order_id"], evidence)
+    assert runtime.status()["research_feedback"]["status"] == "CURRENT"
+    assert not runtime._knowledge_store.outcomes_for(lesson["lesson_id"])
+    assert runtime._knowledge_store.causal_graph("feedback-account")["edges"] == []
+    evidence["coverage_end"] = order["freeze_at"]
+    receipt = runtime.confirm("declared-closed-window", accepted["order_id"], evidence)
+    assert receipt["state"] == "NO_EVENT" and runtime.read_ledger()["lots"] == []
+    assert runtime._knowledge_store.causal_graph("feedback-account")["edges"] == []

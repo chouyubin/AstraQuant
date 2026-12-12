@@ -1,8 +1,22 @@
 {
-  "original_head": "fa665f82366091c44d0a1af48d7093f986419472",
+  "original_head": "309fbd8a2d8a60cfd02cb3296fc5f7c4409e4679",
+  "parent_snapshot": "88699fec7e51cf05c032a2b0a0c93dd0b1955c2e",
+  "previous_base_head": "fa665f82366091c44d0a1af48d7093f986419472",
   "archived": [
     {
       "kind": "current",
+      "build_id": "20261212T123930404Z-e46c104a",
+      "version": "4.0.3",
+      "source_head": "309fbd8a2d8a60cfd02cb3296fc5f7c4409e4679",
+      "source_origin": "WORKSPACE",
+      "source_manifest_sha256": "d668223a788aec8497705ae0523c98a13e196ed05b4319ca65d72c45796f9711",
+      "uat": "NOT_READY",
+      "file": "QuantVista-v4.0.3-20261212T123930404Z-e46c104a-Setup-x64.exe",
+      "bytes": 89422063,
+      "sha256": "ef3d27b239e80884cb1cf2df1e78312be4ee1f1c23b428ec48b5aceb9e16c5bc"
+    },
+    {
+      "kind": "previous",
       "build_id": "20261208T045708940Z-111b745d",
       "version": "0.1.0-rc.20261208.1258",
       "source_head": "fa665f82366091c44d0a1af48d7093f986419472",
@@ -13,7 +27,7 @@
       "sha256": "c8a73bb4387813bb14a8946bc9402ecbaa2189554e86d51dab51cf482350d68f"
     },
     {
-      "kind": "previous",
+      "kind": "historical",
       "build_id": "20261208T040634504Z-0b23baa2",
       "version": "0.1.0-rc.20261208.1208",
       "source_head": "713b0765b3f4411a63bd4c87df85a6d445e0ae36",
@@ -278,7 +292,6 @@
     "build/rights/tests-complement.log",
     "build/rights/tests-with-change.log",
     "build/runner-first-received-20261126-01a21836/commands.jsonl",
-    "docs/handoff/CURRENT_STATE.md",
     "tests/fixtures/real_workbench_status.json",
     "tests/js/test_accounts_page.cjs",
     "tests/test_budgeted_provider.py",
@@ -295,5 +308,16 @@
     "tests/test_research_js_real_payload.mjs",
     "tests/test_settings_model_list_js.mjs",
     "tests/test_team_model_config_settings.py"
+  ],
+  "sanitized_public_docs": [
+    "README.md",
+    "docs/planning/CORE_GOALS_AND_ALIGNMENT_20261211.md",
+    "RELEASE-NOTES-20261212.md",
+    "docs/handoff/CURRENT_STATE.md",
+    "docs/handoff/NEXT_STEPS.md",
+    "docs/handoff/CODEX_TAKEOVER_20261129.md",
+    "docs/handoff/HANDOFF_20261202.md",
+    "docs/handoff/QUANTVISTA_CHAT_SUMMARY_20261206.md",
+    "docs/handoff/V4_REQUIREMENTS_AUDIT.md"
   ]
 }

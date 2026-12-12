@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -644,7 +645,7 @@ def test_real_chat_route_allocates_budget_in_order_with_separate_capped_confirma
     from aq_next.ashare_symbol_resolver import AshareSymbolResolver
     from aq_next.sandbox_chat_router import dispatch_sandbox_chat
 
-    sandbox = LocalSandboxStore(tmp_path, "acct-rule-budget-language", default_initial_cash="100000.00")
+    sandbox = LocalSandboxStore(tmp_path, "acct-rule-budget-language", default_initial_cash="110000.00")
     sandbox.enable()
     team = SandboxMultiAgentStore(tmp_path, "acct-rule-budget-language")
     resolver = AshareSymbolResolver(
@@ -727,6 +728,199 @@ def test_real_chat_route_allocates_budget_in_order_with_separate_capped_confirma
     assert numeric_ratio["order"]["allocation_budget"] == "4000.00"
     assert numeric_ratio["order"]["allocation_pct"] == "40.00"
     assert len(sandbox.status()["orders"]) == 2
+    for message, first_budget in (
+        ("把1万按60%和40%买贵州茅台和海特高新", "6000.00"),
+        ("1万六四分买贵州茅台和海特高新", "6000.00"),
+        ("预算100000按六四分买贵州茅台和海特高新", "60000.00"),
+        ("预算一万二千元按六四分买贵州茅台和海特高新", "7200.00"),
+        ("预算一万二千按六四分买贵州茅台和海特高新", "7200.00"),
+    ):
+        result = dispatch_sandbox_chat(**common, payload={"message": message})
+        assert result["kind"] == "ACTION_CONFIRM", result["summary"]
+        assert result["order"]["symbol"] == "600519.SH"
+        assert result["order"]["allocation_budget"] == first_budget
+
+
+@pytest.mark.parametrize("case", [
+    "qualified", "no_model", "unauthorized", "bad_model", "model_failed",
+    "false_pct", "true_pct", "blank_pct", "nonfinite_pct", "out_of_range_pct", "stale", "empty",
+])
+def test_watchlist_budget_reads_account_and_stages_only_qualified_buys(tmp_path, monkeypatch, case):
+    from aq_next import local_sandbox_paper, sandbox_multi_agent
+    from aq_next.sandbox_chat_router import bind_sandbox_thread_followup, dispatch_sandbox_chat
+
+    moment = datetime(2026, 12, 4, 10, 0, tzinfo=SHANGHAI)
+    monkeypatch.setattr(local_sandbox_paper, "_now_iso", lambda: moment.isoformat())
+    monkeypatch.setattr(local_sandbox_paper, "_today_str", lambda: moment.date().isoformat())
+    monkeypatch.setattr(sandbox_multi_agent, "_now_dt", lambda: moment)
+    sandbox = LocalSandboxStore(tmp_path, "watchlist-allocation", default_initial_cash="100000.00")
+    sandbox.enable()
+    team = SandboxMultiAgentStore(tmp_path, sandbox.account_id)
+    main, star, high, stale, risky, extra, overflow = (
+        "601899.SH", "688981.SH", "600519.SH", "002023.SZ", "000001.SZ", "603992.SH", "300750.SZ",
+    )
+    last = "600000.SH"
+    promoted, unranked = "688999.SH", "688998.SH"
+    prices = {main: "10.00", star: "20.00", high: "2500.00", extra: "30.00"}
+    previous_prices = {main: Decimal("10.00"), star: Decimal("20.00"), promoted: Decimal("9.50")}
+    screened = []
+
+    def quote(symbol):
+        screened.append(symbol)
+        stamp = moment - timedelta(minutes=5) if (case == "stale" and symbol != last) or symbol == stale else moment
+        return SandboxExecutionQuote(
+            symbol, "TEST_ORDER_BOOK", stamp, moment.date(), "CONTINUOUS_AM", symbol,
+            ask=SandboxExecutionLevel(Decimal(prices.get(symbol, "10.00")), 1000),
+            prev_close=previous_prices.get(symbol),
+            security_status="ST" if symbol == risky else "NORMAL",
+        )
+
+    holding = sandbox.submit_order({
+        "symbol": last, "side": "BUY", "quantity": 100, "limit_price": "10.00", "command_key": "holding",
+    }, execution_quote=quote(last), now_dt=moment)
+    assert holding["status"] == "FILLED"
+    symbols = [main, star, high, stale, risky, extra, overflow, unranked, promoted] if case != "empty" else []
+    if symbols:
+        team.add_watchlist_items([{"symbol": symbol, "name": symbol} for symbol in symbols])
+    screened.clear()
+
+    def model(role, *args):
+        if case == "unauthorized":
+            raise LocalSandboxError("SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED")
+        if role == "portfolio_synthesizer":
+            if case == "bad_model":
+                return {"content": "先观察。"}
+            if case == "model_failed":
+                return {"status": "FAILED", "error": "fixture timeout"}
+            assert [row["symbol"] for row in json.loads(args[1])["stocks"]] == [promoted, main, star, overflow, extra]
+            invalid = {"false_pct": False, "true_pct": True, "blank_pct": " ", "nonfinite_pct": "NaN",
+                       "out_of_range_pct": 101}
+            ranked = [(star, invalid.get(case, 4.01)), (main, 2.1), (extra, 1), (overflow, 0), (promoted, 0)]
+            return {"content": json.dumps({"summary": "优先科创板", "allocations": [
+                {"symbol": symbol, "target_position_pct": pct, "reason": "按目标仓位排序"} for symbol, pct in ranked
+            ]})}
+        if role == "synthesizer":
+            return {"content": '{"action":"HOLD","confidence":0.8,"rationale":"保留现有敞口","target_position_pct":5}'}
+        return {"content": "盘面观察"}
+
+    common = dict(sandbox_store=sandbox, team_store=team, profile_root=tmp_path, allow_network_quotes=False,
+                  quote_fetcher=quote, llm_invoker=None if case == "no_model" else model)
+    messages = {
+        "no_model": "给你2万帮我从全部自选里自己分配买入",
+        "stale": "看看当前持仓，拿1万块钱按你的判断分配买自选股",
+    }
+    message = messages.get(case, "读取当前持仓并给你1万金额对我的全部自选进行自己分配购买")
+    reply = dispatch_sandbox_chat(**common, payload={"thread_id": "allocation", "message": message})
+    assert reply["account_views"]["positions"] == [last]
+    assert set(reply["account_views"]["watchlist"]) == set(symbols)
+    assert last in reply["summary"] and "可用资金" in reply["summary"]
+    assert set(screened) == set(symbols)
+    assert len(sandbox.status()["orders"]) == 1
+    assert team.status()["pending_proposals"] == []
+    assert team.status()["symbol_strategies"] == {}
+    if case != "qualified":
+        expected = {"no_model": "当前没有可用的模型", "unauthorized": "模型尚未获得授权",
+                    "bad_model": "没有给出完整的分配建议",
+                    "model_failed": "模型调用未完成，请稍后重试",
+                    "stale": "报价已过期", "empty": "请先添加想买的自选股"}
+        assert reply["kind"] == "STATUS"
+        assert expected.get(case, f"{star} 的仓位格式无效，本轮未出单") in reply["summary"], reply["summary"]
+        if case == "no_model":
+            assert "本次总预算 ¥20000.00" in reply["summary"]
+        assert all(symbol in reply["summary"] for symbol in symbols)
+        return
+
+    assert reply["kind"] == "ACTION_CONFIRM", reply["summary"]
+    assert reply["requires_explicit_confirmation"] is True
+    assert reply["order"]["symbol"] == star and reply["order"]["quantity"] == 200
+    reports = {row["symbol"]: row for row in reply["allocation_rows"]}
+    assert reports[star]["estimated_cost"] == "4005.04"
+    assert reports[high]["allocation_budget"] == "0.00" and "总预算含费买不起最低 100 股" in reports[high]["reason"]
+    assert reports[extra]["quantity"] == 0 and "含费用买不起最低 100 股" in reports[extra]["reason"]
+    assert "报价已过期" in reports[stale]["reason"]
+    assert "风险警示" in reports[risky]["reason"]
+    assert "前 5 只之后" in reports[unranked]["reason"]
+    assert "本轮不加仓" in reports[promoted]["reason"]
+    assert "预计剩余现金" in reply["summary"]
+    first = sandbox.submit_order({**reply["order"], "command_key": "first"}, execution_quote=quote(star), now_dt=moment)
+    assert first["status"] == "FILLED"
+    stored_card = {**reply, "command_key": "allocation-card"}
+    receipt = {**first, "kind": "ACTION_RECEIPT", "action": "order_submitted", "chat_command_key": "allocation-card"}
+    resume = bind_sandbox_thread_followup(
+        reply["resume"], [{"evidence": {"sandbox_chat_result": result}} for result in (stored_card, receipt)],
+        sandbox.account_id,
+    )
+    second = dispatch_sandbox_chat(**common, payload=resume, thread_context={"previous_sandbox_result": {"kind": "STATUS"}})
+    assert second["requires_explicit_confirmation"] is True
+    assert second["order"]["symbol"] == main
+    assert "第 2 笔" in second["summary"]
+    assert second["per_symbol_results"][0]["status"] == "FILLED"
+    assert len(sandbox.status()["orders"]) == 2
+    failed = [{**row, "status": "REJECTED"} if row["symbol"] == main else row
+              for row in second["per_symbol_results"]]
+    retry = dispatch_sandbox_chat(**common, payload={"message": "重试失败项"}, thread_context={
+        "previous_sandbox_result": {"per_symbol_results": failed},
+    })
+    assert retry["kind"] == "STATUS" and "重新计算" in retry["summary"]
+    assert len(sandbox.status()["orders"]) == 2
+
+
+@pytest.mark.parametrize(("message", "amount"), [
+    ("预算1万", Decimal("10000.00")),
+    ("10000元帮我分配", Decimal("10000.00")),
+    ("预算600519.SH", None),
+    ("预算2026-12-12", None),
+    ("帮我分配买入自选股，限价：10元", None),
+    ("给你-1万元帮我分配", None),
+    ("给你1万股帮我买全部自选", None),
+    ("预算1 万手帮我分配", None),
+    ("预算一万二千股帮我分配", None),
+    ("预算一万二千手帮我分配", None),
+    ("用20,500元买全部自选", Decimal("20500.00")),
+    ("用20,50元买全部自选", None),
+    ("预算6千元买全部自选", Decimal("6000.00")),
+])
+def test_watchlist_budget_number_must_be_grounded_in_money(message, amount):
+    from aq_next.sandbox_chat_router import _budget_amount
+
+    assert _budget_amount(message) == amount
+
+
+@pytest.mark.parametrize(("message", "budget", "response"), [
+    ("给你1万帮我买全部自选", "10000", None),
+    ("用2万元买所有自选股", "20000", None),
+    ("拿1万块钱帮我买我的全部自选", "10000", None),
+    ("预算10000元，把我的自选股都买一点", "10000", None),
+    ("给你1万股帮我买全部自选", None, "请告诉我这次打算用多少模拟资金"),
+    ("限价10元把2万自己分配买我的自选", None, "暂不支持指定每股限价"),
+    ("每股上限10，用2万元买全部自选", None, "暂不支持指定每股限价"),
+    ("每股≤10，用2万元买全部自选", None, "暂不支持指定每股限价"),
+    ("每股不超过10，用2万元买全部自选", None, "暂不支持指定每股限价"),
+    ("单价上限10，用2万元买全部自选", None, "暂不支持指定每股限价"),
+    ("用2万元按8.50买入全部自选", None, "暂不支持指定每股限价"),
+    ("预算2万元买全部自选，每只100股", None, "同时指定了股数或排除条件"),
+    ("用2万元买全部自选，除开贵州茅台", None, "同时指定了股数或排除条件"),
+])
+def test_watchlist_budget_entry_honors_budget_and_unit_price(tmp_path, monkeypatch, message, budget, response):
+    from aq_next import sandbox_chat_router
+
+    store = LocalSandboxStore(tmp_path, "watchlist-budget-entry")
+    store.enable()
+    team = SandboxMultiAgentStore(tmp_path, store.account_id)
+    entered = []
+
+    def allocation(amount, *_):
+        entered.append(amount)
+        return {"kind": "STATUS", "summary": "fixture"}
+
+    monkeypatch.setattr(sandbox_chat_router, "_watchlist_allocation", allocation)
+    result = sandbox_chat_router.dispatch_sandbox_chat(
+        sandbox_store=store, team_store=team, allow_network_quotes=False, payload={"message": message},
+    )
+    assert entered == ([Decimal(budget)] if budget else [])
+    if response:
+        assert result["kind"] == "STATUS" and response in result["summary"]
+    assert store.status()["orders"] == []
 
 
 def test_continuous_completed_five_minute_candles_are_parsed_and_wait_for_complete_bars(tmp_path):

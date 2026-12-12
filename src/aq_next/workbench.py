@@ -9,9 +9,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
 import hashlib
+import logging
 import math
 import re
 from pathlib import Path
+import stat
 import threading
 from weakref import WeakValueDictionary
 import sqlite3
@@ -31,12 +33,18 @@ from aq_next.persistence.knowledge import KnowledgeStore
 from aq_next.persistence.path_guard import PathGuardError
 from aq_next.persistence.profile_lease import ProfileLease, ProfileLeaseError
 from aq_next.research.graph_records import GraphResearchRecord, GraphResearchRecordStore
-from aq_next.research.team import DEFAULT_ROLE_SPECS, ResearchTeamRunner
+from aq_next.research.team import V2_ROLE_SPECS, ResearchTeamRunner
 from aq_next.research.team_records import TeamRecordStore
 from aq_next.strategy_workspace import (
     StrategyWorkspaceError,
     StrategyWorkspaceStore,
     validate_paper_role_chat_request,
+)
+from aq_next.unified_memory import (
+    assemble_unified_memory,
+    maybe_compact_thread_summary,
+    resolve_task_role_key,
+    write_workspace_note,
 )
 from aq_next.paper_resource_close import (
     BootstrapCloseGeneration,
@@ -53,6 +61,7 @@ from aq_next.paper_resource_close import (
 # few instruments over a year of daily bars stays far below it.
 MAX_IMPORT_DOCUMENT_BYTES = 512 * 1024
 BACKTEST_WORKER_HANDSHAKE_SECONDS = 5.0
+_LOG = logging.getLogger(__name__)
 
 
 class RoundCooldownError(RuntimeError):
@@ -623,6 +632,11 @@ class Workbench:
         operation = profile_lease.operation() if profile_lease is not None else nullcontext()
         with operation:
             self._initialize_profile_stores(runtime)
+            if profile_lease is not None:
+                self._sandbox_dispatch_center().recover_interrupted()
+            from aq_next.sandbox_scheduled_tasks import enable_delivery_fallbacks
+
+            enable_delivery_fallbacks(self.root)
 
     def _initialize_profile_stores(self, runtime):
         self.runtime = runtime
@@ -751,10 +765,10 @@ class Workbench:
 
         With no run yet this returns an honest empty state whose ``status`` is
         ``NO_TEAM_RUN_YET``.  Role specs always come from the canonical
-        ``DEFAULT_ROLE_SPECS`` so the UI can render the roster before any run.
+        ``V2_ROLE_SPECS`` so the UI can render the roster before any run.
         """
         default_version = ResearchTeamRunner().role_spec_version
-        roles = [self._role_spec_summary(spec) for spec in DEFAULT_ROLE_SPECS]
+        roles = [self._role_spec_summary(spec) for spec in V2_ROLE_SPECS]
         try:
             runs = self.team_record_store.list_runs()
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -777,7 +791,7 @@ class Workbench:
             records = ()
         order = latest.get("role_order")
         if not isinstance(order, (list, tuple)):
-            order = [spec.role_id for spec in DEFAULT_ROLE_SPECS]
+            order = [spec.role_id for spec in V2_ROLE_SPECS]
         rank = {role_id: index for index, role_id in enumerate(order)}
         roles_latest = sorted(
             (self._role_record_summary(record) for record in records),
@@ -1050,6 +1064,8 @@ class Workbench:
             decide=lambda ticket, verb: self._personal_weixin_decide(store, ticket, verb),
             open_thread=lambda: self._personal_weixin_thread(store),
             record_reply=lambda *args, **kwargs: self._record_personal_weixin_reply(store, *args, **kwargs),
+            schedule_created=lambda team: self._sync_local_sandbox_autopilot(store, team),
+            research=self._run_sandbox_dispatch_task,
         )
 
     def _personal_weixin_events(self, store, *, fills=None):
@@ -1136,18 +1152,18 @@ class Workbench:
                 continue
             if cd.get("status") == "PENDING":
                 if cd.get("origin_channel") == "weixin" and cd.get("origin_mode") in {"run_now", "catch_up"}:
-                    continue  # Already delivered & bare-cancel ticket bound synchronously in Weixin.
-                default_cd_text = f"冷静期交易预告 · {cd.get('summary') or ''}（截止 {str(cd.get('expires_at') or '')[11:19]}）"
+                    continue  # Weixin already issued the interception ticket in the originating turn.
+                default_cd_text = cd["summary"]
                 events["COOLDOWN-" + cid] = {
                     "cooldown_id": cid,
-                    "task_id": cd.get("task_id"),
+                    "task_id": cd["task_id"],
+                    "expires_at": cd["expires_at"],
                     "text": merged_cooldown_texts.get(cid, default_cd_text),
                 }
             elif cd.get("status") in {"EXECUTED", "DEGRADED", "FAILED"}:
-                events["COOLDOWNDONE-" + cid] = (
-                    f"冷静期执行结果 · {cd.get('summary') or cid} · {cd.get('status')}"
-                    + (f"（{cd['settled_detail']}）" if cd.get("settled_detail") else "")
-                )
+                status = {"EXECUTED": "已提交模拟委托", "DEGRADED": "本次未下单",
+                          "FAILED": "本次提交未完成"}[cd["status"]]
+                events["COOLDOWNDONE-" + cid] = f"冷静期执行结果 · {cd.get('summary') or cid} · {status}。"
         for alert_evt in team.get("intraday_alert_events") or ():
             if alert_evt.get("notify_weixin", True) and alert_evt.get("event_id") and alert_evt.get("summary"):
                 events[alert_evt["event_id"]] = f"盘中异动提醒 · {alert_evt['summary']}"
@@ -1161,12 +1177,32 @@ class Workbench:
 
     def _personal_weixin_decide(self, store, ticket, verb):
         from aq_next.local_sandbox_paper import LocalSandboxError
-        from aq_next.personal_weixin import _order_status_text
+        from aq_next.sandbox_chat_actions import action_reply
 
-        action = ticket["action"]
+        action = ticket.get("action", "order")
+        if action == "order":
+            from aq_next.home_conversation import internal_command_key
+
+            key = "SANDBOX-ORDER-" + internal_command_key(ticket["command"])
+            order_id = ticket.get("order_id")
+            if order_id is None:
+                with store._lock:
+                    ledger = store._load_unlocked()
+                    if ledger is None:
+                        raise LocalSandboxError("SANDBOX_NOT_ACTIVE", "暂时无法核对模拟账本，请在桌面查看。")
+                    indexed = ledger.get("order_command_index", {}).get(key)
+                    legacy = ledger.get("command_receipts", {}).get(key)
+                    order_id = indexed["order_id"] if indexed else legacy["order"]["order_id"] if legacy else None
+            if order_id:
+                receipt = store.order_receipt(order_id)
+                if receipt:
+                    symbol = receipt["order"]["symbol"]
+                    targets = [{"symbol": symbol, "name": ticket.get("name") or symbol}]
+                    return action_reply(receipt, action="order_status", targets=targets)
+            return None
         if action == "cancel_orders":
-            if verb == "取消":
-                return "已放弃本次撤单，原挂单保持不变。"
+            if verb not in {"确认", "撤单确认"}:
+                return "已放弃本次撤单请求，原委托继续按当前状态处理。"
             results = []
             for order_id in ticket["order_ids"]:
                 try:
@@ -1175,7 +1211,10 @@ class Workbench:
                 except LocalSandboxError as exc:
                     results.append(f"{order_id} 撤单未完成：{exc}")
                 else:
-                    results.append(f"{order_id} · {_order_status_text(result['order'], result['status'])}")
+                    order = result["order"]
+                    symbol = order["symbol"]
+                    targets = [{"symbol": symbol, "name": order.get("name") or store._symbol_resolver.lookup_name(symbol) or symbol}]
+                    results.append(action_reply(result, action="cancel_orders", targets=targets)["summary"])
             return "\n".join(results)
         if action == "clear_watchlist":
             # The ticket pins the exact symbol set, so a confirmation created
@@ -1203,7 +1242,7 @@ class Workbench:
         if action in {"adjust_cash", "corporate_action", "sandbox_reset", "scheduled_task_confirm"}:
             return self._personal_weixin_pending_action(store, ticket, verb)
         if action == "cooldown_cancel":
-            return self._personal_weixin_cancel_cooldown(store, ticket, verb)
+            return self._personal_weixin_cancel_cooldown(store, ticket)
         proposal_id = ticket["proposal_id"]
         result = self._execute_local_sandbox("local_sandbox_proposal_decide", {
             "proposal_id": proposal_id, "decision": "APPROVE" if verb == "批准" else "DISMISS",
@@ -1211,7 +1250,9 @@ class Workbench:
         if verb == "忽略":
             return f"已忽略提案 {proposal_id}。"
         order = result["order"]
-        return f"已批准提案 {proposal_id} · {order['order_id']} · {_order_status_text(order, result['status'])}"
+        symbol = order["symbol"]
+        targets = [{"symbol": symbol, "name": order.get("name") or store._symbol_resolver.lookup_name(symbol) or symbol}]
+        return f"已批准提案 {proposal_id}\n" + action_reply(result, action="approve_proposal", targets=targets)["summary"]
 
     def _personal_weixin_pending_action(self, store, ticket, verb):
         """Land a Weixin confirmation for the non-order pending actions."""
@@ -1239,24 +1280,20 @@ class Workbench:
 
             team = SandboxMultiAgentStore(self.root, store.account_id)
             cmd = {**dict(ticket["command"]), "ask_tier": False}
-            result = manage_scheduled_tasks(team, cmd)
+            result = manage_scheduled_tasks(
+                team, cmd, sandbox_store=store, origin_channel="weixin",
+                weixin_channel=self.personal_weixin.scheduled_channel(store.account_id),
+            )
             self._sync_local_sandbox_autopilot(store, team)
             return str(result.get("summary") or "定时任务已登记。")
         raise LocalSandboxError("SANDBOX_WEIXIN_ACTION_UNSUPPORTED", "该确认项需要在桌面端处理。")
 
-    def _personal_weixin_cancel_cooldown(self, store, ticket, verb):
-        """Stop a task that is sitting in its cooldown window."""
+    def _personal_weixin_cancel_cooldown(self, store, ticket):
         from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.sandbox_scheduled_tasks import cancel_cooldown
 
-        if verb not in {"取消", "确认"}:
-            return "已保留冷静期任务，它仍会按计划执行。"
         team = SandboxMultiAgentStore(self.root, store.account_id)
-        cancel = getattr(team, "cancel_cooldown", None)
-        if cancel is None:
-            return "当前版本还没有冷静期任务，无需取消。"
-        return str(cancel(
-            ticket.get("cooldown_id"), task_id=ticket.get("task_id"),
-        ).get("summary") or "已取消冷静期任务。")
+        return cancel_cooldown(team, ticket["cooldown_id"], task_id=ticket["task_id"])
 
     def _personal_weixin_thread(self, store):
         from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
@@ -1269,6 +1306,15 @@ class Workbench:
             account_id=self._sandbox_thread_account(store), title="个人微信",
         )["thread_id"]
 
+    def _roll_sandbox_thread_memory(self, account_id, thread_id):
+        try:
+            summary = maybe_compact_thread_summary(self.strategy_store, account_id=account_id, thread_id=thread_id)
+            if summary is not None:
+                name = f"thread-{digest(thread_id)[:24]}"
+                write_workspace_note(self.root, name=name, text=f"# 会话摘要 · 修订 {summary['revision']}\n\n{summary['summary']}")
+        except Exception as exc:
+            _LOG.warning("Sandbox summary projection skipped (%s)", type(exc).__name__)
+
     def _record_personal_weixin_reply(self, store, thread, command, *, message=None, reply=None, receipt=False):
         from aq_next.home_conversation import contains_sensitive_home_text, internal_command_key
         from aq_next.personal_weixin import _CODE_COMMAND
@@ -1276,11 +1322,13 @@ class Workbench:
         if message is not None and contains_sensitive_home_text(message):
             return
         prefix = "SANDBOX-ORDER-" if receipt else "SANDBOX-"
+        account = "sandbox:" + store.account_id
         self.strategy_store.record_weixin_sandbox_reply(
-            account_id="sandbox:" + store.account_id, thread_id=thread,
+            account_id=account, thread_id=thread,
             command=prefix + internal_command_key(command), message=message, reply=reply,
             implicit_confirmation=bool(message and _CODE_COMMAND.fullmatch(message.removeprefix("/qv").strip())),
         )
+        self._roll_sandbox_thread_memory(account, thread)
 
     def _personal_weixin_chat(self, store, thread, message, command, *, resume=None, pending_confirmations=None):
         from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
@@ -1377,6 +1425,530 @@ class Workbench:
                 row["last_execution_channel"] = channels.get(row["symbol"], {}).get("channel", "NONE")
         return snap
 
+    def _sandbox_ui_stores(self):
+        from aq_next.providers.settings import LLMSettingsStore
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+
+        sandbox = self._local_sandbox_store()
+        return (sandbox, SandboxMultiAgentStore(self.root, sandbox.account_id),
+                self._model_settings_store or LLMSettingsStore(self.root, profile_lease=self._profile_lease))
+
+    def _sandbox_model_routing(self, body, *, save=False):
+        from aq_next.providers.personal_home_chat import _connection_id
+
+        _, team, settings = self._sandbox_ui_stores()
+        fields = {"model_routing_mode", "primary_model", "role_model_bindings", "fallback_models"}
+        if set(body) - fields or (save and (not body or None in body.values())) or (not save and body):
+            raise ValueError("PERSONAL_CHAT_REQUEST_INVALID")
+        routing = (
+            team.configure_model_routing(
+                mode=body.get("model_routing_mode"), primary_model=body.get("primary_model"),
+                role_bindings=body.get("role_model_bindings"), fallback_models=body.get("fallback_models"),
+            ) if save else team.status()
+        )
+        services = [{"service_id": "default", **settings.public_config()}, *settings.named_chat_services()]
+        models = []
+        for service in services:
+            connection = _connection_id(*(service[key] for key in (
+                "provider_type", "protocol", "deployment", "base_url")))
+            for model in dict.fromkeys((service["quick_model"], service["deep_model"])):
+                if model:
+                    models.append({"service_id": service["service_id"], "connection_id": connection,
+                                   "model": model, "enabled": service["enabled"]})
+        return {"models": models, **{key: routing[key] for key in fields}}
+
+    @staticmethod
+    def _sandbox_pool_order(team):
+        from aq_next.data.silent_quote_pool import DEFAULT_SILENT_SOURCE_ORDER
+
+        return list(team.get_shared_context().get("silent_source_order", DEFAULT_SILENT_SOURCE_ORDER))
+
+    def _sandbox_pool_quote(self, symbol, *, source_order, allow_network=True, pingan_client=None):
+        from aq_next.data.silent_quote_pool import fetch_quote_silent_failover
+
+        return fetch_quote_silent_failover(
+            symbol, source_order=source_order, allow_network=allow_network,
+            pingan_client=pingan_client,
+        )
+
+    def _sandbox_data_pool(self, body, *, save=False):
+        from aq_next.data.silent_quote_pool import DEFAULT_SILENT_SOURCE_ORDER
+        from aq_next.data.source_settings import DataSourceSettings
+        from aq_next.local_sandbox_paper import normalize_ashare_symbol
+        from aq_next.sandbox_multi_agent import _pingan_research_client
+
+        if set(body) - {"source_order", "symbol", "allow_network"} or (not save and body):
+            raise ValueError("MINUTE_SOURCE_ORDER_INVALID")
+        if save and not (body.keys() & {"source_order", "symbol"}):
+            raise ValueError("MINUTE_SOURCE_ORDER_INVALID")
+        if "allow_network" in body and ("symbol" not in body or type(body["allow_network"]) is not bool):
+            raise ValueError("MINUTE_SOURCE_ORDER_INVALID")
+        symbol = normalize_ashare_symbol(body["symbol"]) if "symbol" in body else None
+        _, team, _ = self._sandbox_ui_stores()
+        if "source_order" in body:
+            order = body["source_order"]
+            if (type(order) is not list or not order or any(type(key) is not str for key in order)
+                    or len(set(order)) != len(order) or set(order) - set(DEFAULT_SILENT_SOURCE_ORDER)):
+                raise ValueError("MINUTE_SOURCE_ORDER_INVALID")
+            # The existing team JSON owns the five-source order; minute priority
+            # in DataSourceSettings remains a separate, three-source contract.
+            with team._lock:
+                state = team._load_unlocked()
+                state["shared_context"]["silent_source_order"] = list(order)
+                state["version"] += 1
+                team._save_unlocked(state)
+                effective_order = self._sandbox_pool_order(team)
+                if effective_order != order:
+                    raise OSError("静默行情池配置写入后读回不一致")
+        else:
+            effective_order = self._sandbox_pool_order(team)
+        settings = DataSourceSettings(self.root, profile_lease=self._profile_lease)
+        status_fields = ("provider_id", "adapter_status", "credential_configured", "configuration_error", "verified", "verified_at")
+        sources = {row["provider_id"]: {key: row[key] for key in status_fields if key in row} for row in settings.list()}
+        aliases = {"PINGAN_AI_SKILL": "PINGAN_SKILL", "EASTMONEY": "EFINANCE"}
+        probe = None
+        if symbol:
+            pingan = _pingan_research_client(self.root, self._profile_lease, body.get("allow_network") is True,
+                                             verified_only=True)
+            probe = self._sandbox_pool_quote(symbol, source_order=effective_order,
+                                             allow_network=body.get("allow_network", True), pingan_client=pingan)
+        statuses = {row["source"]: row["status"] for row in probe["failover_trace"]} if probe else {}
+        result = {"source_order": effective_order,
+                  "default_source_order": list(DEFAULT_SILENT_SOURCE_ORDER),
+                  "sources": [{"source": key, "settings": sources.get(aliases.get(key, key)),
+                               "probe_status": statuses.get(key, "UNTESTED")} for key in DEFAULT_SILENT_SOURCE_ORDER],
+                  "data_source_status": settings.public_status()}
+        if probe is not None:
+            result["test"] = probe
+        return result
+
+    def _sandbox_strategy_presets(self, body, *, save=False):
+        from aq_next.strategy_presets import StrategyPresetStore
+
+        if set(body) - {"action", "preset", "preset_id", "active_preset_ids", "universe_rows", "symbols"} or (not save and body):
+            raise ValueError("STRATEGY_REQUEST_INVALID")
+        store = StrategyPresetStore(self.root)
+        result = {}
+        if save:
+            action = body.get("action", "activate" if "active_preset_ids" in body else None)
+            if action == "save":
+                if type(body.get("preset")) is not dict:
+                    raise ValueError("STRATEGY_REQUEST_INVALID")
+                result["preset"] = store.save_custom_preset(body.get("preset"))
+            elif action == "delete":
+                preset_id = body.get("preset_id")
+                if type(preset_id) is not str or not preset_id:
+                    raise ValueError("STRATEGY_REQUEST_INVALID")
+                result["deleted"] = store.delete_custom_preset(preset_id)
+            elif action == "activate":
+                active = body.get("active_preset_ids")
+                if type(active) is not list or any(type(key) is not str for key in active):
+                    raise ValueError("STRATEGY_REQUEST_INVALID")
+                result["active_preset_ids"] = store.set_active_presets(active)
+            elif action == "run":
+                rows, symbols = body.get("universe_rows", []), body.get("symbols", [])
+                if ("universe_rows" not in body and "symbols" not in body) or (
+                    type(rows) is not list or any(
+                        type(row) is not dict or "holding_radar" in row
+                        or any(key in row and not isinstance(row[key], Mapping)
+                               for key in ("ma", "daily_freshness", "freshness")) for row in rows
+                    )
+                    or type(symbols) is not list or any(type(symbol) is not str for symbol in symbols)
+                ):
+                    raise ValueError("STRATEGY_REQUEST_INVALID")
+                if symbols or any("bars" in row or row.keys() <= {"symbol", "code", "name"} for row in rows):
+                    rows = self._sandbox_strategy_research_rows(rows, symbols)
+                result["results"] = (store.run_preset_screen(body["preset_id"], rows)
+                                     if "preset_id" in body else store.run_active_presets(rows))
+            else:
+                raise ValueError("STRATEGY_REQUEST_INVALID")
+        return {**store.list_presets(), **result}
+
+    def _sandbox_strategy_research_rows(self, rows, symbols):
+        from aq_next.agent_task_dispatch import _pipeline_market_row
+        from aq_next.ashare_symbol_resolver import normalize_ashare_code_or_symbol
+        from aq_next.market_terminal import MarketTerminal
+        from aq_next.quant_toolkit import _FUNDAMENTAL_NUMBERS, _number
+
+        requested = dict.fromkeys(normalize_ashare_code_or_symbol(symbol) for symbol in symbols)
+        if None in requested:
+            raise ValueError("SANDBOX_SYMBOL_INVALID")
+        listed = {normalize_ashare_code_or_symbol(row.get("symbol") or row.get("code")) for row in rows}
+        rows = [*rows, *({"symbol": symbol} for symbol in requested if symbol not in listed)]
+        terminal = MarketTerminal()
+        _, team, _ = self._sandbox_ui_stores()
+        quote = partial(self._sandbox_pool_quote, source_order=self._sandbox_pool_order(team))
+        enriched = []
+        for row in rows:
+            symbol = normalize_ashare_code_or_symbol(row.get("symbol") or row.get("code"))
+            if "bars" not in row and symbol not in requested and row.keys() - {"symbol", "code", "name"}:
+                enriched.append(row)
+                continue
+            if symbol is None or ("bars" in row and (
+                not isinstance(row["bars"], list) or any(not isinstance(bar, dict) for bar in row["bars"])
+            )):
+                raise ValueError("STRATEGY_REQUEST_INVALID")
+            observations = {}
+
+            def observe(payload, *, quote=False):
+                if (isinstance(payload, Mapping) and payload.get("ok") is not False
+                        and payload.get("symbol", symbol) == symbol
+                        and (quote or (payload.get("interval") or payload.get("bar_interval") or "1d") == "1d")):
+                    snapshot = payload.get("snapshot")
+                    snapshot = snapshot if isinstance(snapshot, Mapping) else {}
+                    source = payload.get("source") if quote and payload.get("bar_interval") != "1d" else None
+                    observations[quote] = [(snapshot, snapshot.get("source") or source), (payload, source)]
+                return payload
+
+            def bars_fetcher(ticker):
+                daily = row if "bars" in row else terminal.read(ticker, interval="1d", limit=120, provider_id="AKSHARE")
+                return observe({**daily, "symbol": ticker} if daily is row else daily)
+
+            market = _pipeline_market_row(symbol, lambda ticker: observe(quote(ticker), quote=True),
+                                          bars_fetcher, context=row)
+            field_sources = {field: {"source": None, "report_period": None, "observed_at": None}
+                             for field in _FUNDAMENTAL_NUMBERS}
+            market.update(dict.fromkeys(_FUNDAMENTAL_NUMBERS))
+            # An envelope's daily source is evidence for its bars only.
+            for values, source in [*observations.get(False, []), *observations.get(True, []), (row, None)]:
+                for field in _FUNDAMENTAL_NUMBERS:
+                    if (value := _number(values.get(field))) is None:
+                        continue
+                    origins = values.get("field_sources")
+                    origin = origins.get(field) if isinstance(origins, Mapping) else None
+                    origin = origin if isinstance(origin, Mapping) else {}
+                    source_id = origin.get("source") or source
+                    if not source_id:
+                        continue
+                    market[field] = value
+                    field_sources[field] = {
+                        "source": source_id,
+                        "report_period": (origin.get("report_period") or origin.get("period_end")
+                                          or ((values.get("report_period") or values.get("period_end")) if source else None)),
+                        "observed_at": (origin.get("observed_at") or origin.get("as_of")
+                                        or origin.get("time")
+                                        or ((values.get("observed_at") or values.get("as_of")) if source else None)),
+                    }
+            enriched.append({**market, **{key: value for key, value in row.items()
+                                         if key not in {"bars", "name", "is_st", "risk_flags", "daily_freshness",
+                                                        "source", "as_of"}
+                                         and key not in _FUNDAMENTAL_NUMBERS and value is not None},
+                             "symbol": symbol, "field_sources": field_sources})
+        return enriched
+
+    def _sandbox_dispatch_center(self):
+        from aq_next.agent_task_dispatch import shared_dispatch_center
+
+        return shared_dispatch_center(self.root, profile_lease=self._profile_lease)
+
+    def _run_sandbox_dispatch_task(self, task, cancel, report):
+        from aq_next.agent_task_dispatch import run_configured_quant_dispatch
+        from aq_next.local_sandbox_paper import LocalSandboxError, chat_projection
+        from aq_next.persistence.profile_cut_authority import assert_profile_transfer_execution_allowed
+
+        gate = self._close_admission
+        admission = gate.enter("WORKBENCH", "WORKBENCH_EXECUTE") if gate is not None else nullcontext()
+        with admission, self._profile_lease.operation():
+            if gate is not None:
+                gate.recheck_current_scope()
+            assert_profile_transfer_execution_allowed(profile_lease=self._profile_lease)
+            sandbox, team, settings = self._sandbox_ui_stores()
+            account = self._sandbox_thread_account(sandbox)
+            thread = (self.strategy_store.ensure_role_thread(account, task["role_key"])
+                      if task["origin_channel"] == "desktop" else {"thread_id": task["thread_id"]})
+            memory = assemble_unified_memory(
+                self.strategy_store, profile_root=self.root, account_id=account,
+                thread_id=thread["thread_id"], message=task["goal"], symbols=task["symbols"], team_store=team,
+            )
+            if not task["symbols"]:
+                from aq_next.ashare_symbol_resolver import AshareSymbolResolver
+                from aq_next.sandbox_chat_router import _advisor_reference_items
+
+                resolver = AshareSymbolResolver(self.root, allow_network=False)
+                with chat_projection():
+                    items = _advisor_reference_items(task["goal"], sandbox, team, {"unified_memory": memory}, resolver)
+                    if items is None and "持仓" in task["goal"]:
+                        items = sandbox.status()["positions"]
+                    if items is None and "自选" in task["goal"]:
+                        items = team.status()["watchlist_items"]
+                if not items:
+                    raise LocalSandboxError("SANDBOX_SYMBOL_INVALID", "没有找到对应的标的，请带证券代码重新发起研究。")
+                task = {**task, "symbols": [item["symbol"] for item in items][:32]}
+
+            quote = partial(self._sandbox_pool_quote, source_order=self._sandbox_pool_order(team))
+            result = run_configured_quant_dispatch(
+                task, cancel, report, sandbox=sandbox, team=team, memory=memory,
+                runtime={"profile_root": self.root, "profile_lease": self._profile_lease,
+                         "settings_store": settings, "silent_quote_fetcher": quote},
+            )
+            if task["origin_channel"] == "desktop" and not cancel.is_set() and result["weixin_brief"]:
+                thread_id = thread["thread_id"]
+                with self._sandbox_conversation_lock(thread_id):
+                    self.strategy_store.append_message(
+                        session_id=thread_id, channel="room", sender_type="AGENT", sender_id=task["role_key"],
+                        sender_name=thread["title"], content=result["weixin_brief"][:12000],
+                        home_account_id=account, evidence={"dispatch_task_id": task["task_id"]},
+                        request_id=task["task_id"],
+                    )
+                    self._roll_sandbox_thread_memory(account, thread_id)
+            return result
+
+    def _sandbox_dispatch_tasks(self, body, *, submit=False, cancel=False):
+        from aq_next.agent_task_dispatch import v2_research_roles
+        from aq_next.local_sandbox_paper import normalize_ashare_symbol
+        from aq_next.unified_memory import ROLE_KEYS
+
+        allowed = ({"task_id"} if cancel else {"goal", "symbols", "role_key", "risk_budget_pct"}
+                   if submit else {"task_id", "status", "limit"})
+        if set(body) - allowed:
+            raise ValueError("STRATEGY_REQUEST_INVALID")
+        if submit:
+            role = body.get("role_key", "researcher")
+            risk = body.get("risk_budget_pct")
+            if (type(body.get("goal")) is not str or not 0 < len(body["goal"].strip()) <= 2000
+                    or type(body.get("symbols")) is not list or not 1 <= len(body["symbols"]) <= 32
+                    or (risk is not None and (type(risk) not in {int, float} or not 0 < risk <= 100))
+                    or role not in ROLE_KEYS):
+                raise ValueError("STRATEGY_REQUEST_INVALID")
+            self._sandbox_thread_account(self._local_sandbox_store())
+            symbols = list(dict.fromkeys(normalize_ashare_symbol(value) for value in body["symbols"]))
+            return {"task": self._sandbox_dispatch_center().submit_task(
+                goal=body["goal"].strip(), symbols=symbols, role_key=role,
+                runner=self._run_sandbox_dispatch_task, risk_budget_pct=risk,
+            )}
+        if "limit" in body and (type(body["limit"]) is not int or not 1 <= body["limit"] <= 100):
+            raise ValueError("STRATEGY_REQUEST_INVALID")
+        if "status" in body and body["status"] not in ("QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"):
+            raise ValueError("STRATEGY_REQUEST_INVALID")
+        if (cancel or "task_id" in body) and (not isinstance(body.get("task_id"), str)
+                or re.fullmatch(r"DISP-[A-F0-9]{8}", body["task_id"]) is None):
+            raise ValueError("STRATEGY_REQUEST_INVALID")
+        center = self._sandbox_dispatch_center()
+        if "task_id" in body:
+            task = center.cancel_task(body["task_id"]) if cancel else center.get_task(body["task_id"])
+            if task is None:
+                raise FileNotFoundError("NOT_FOUND")
+            return {"task": task}
+        return {"items": center.list_tasks(**body), "roles": list(v2_research_roles())}
+
+    def _sandbox_workspace_files(self, section):
+        from aq_next.persistence.path_guard import assert_owned_directory, assert_regular_owned_file
+
+        root = self.root / "workspace" / section
+        if assert_owned_directory(root, allow_missing=True) is None:
+            return []
+        rows = []
+        directories = [root]
+        while directories:
+            for path in directories.pop().iterdir():
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    assert_owned_directory(path)
+                    directories.append(path)
+                else:
+                    info = assert_regular_owned_file(path)
+                    rows.append({"path": path.relative_to(self.root).as_posix(), "size": info.st_size,
+                                 "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()})
+        return sorted(rows, key=lambda row: row["path"])
+
+    def _sandbox_execution_cards(self, body, *, html=False):
+        import json
+        from aq_next.execution_card import read_execution_card, render_execution_card_html
+        from aq_next.persistence.path_guard import assert_owned_directory, assert_regular_owned_file
+
+        if set(body) - ({"symbol", "card_id"} if html else {"symbol", "history", "cursor", "limit"}) or (html and "symbol" not in body):
+            raise ValueError("SANDBOX_SYMBOL_INVALID")
+        symbol = body.get("symbol")
+        if "symbol" in body and (type(symbol) is not str or re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", symbol) is None):
+            raise ValueError("SANDBOX_SYMBOL_INVALID")
+        directory = self.root / "workspace" / "symbols"
+        exists = assert_owned_directory(directory, allow_missing=True) is not None
+        archive_name = r"([0-9]{6}\.(?:SH|SZ|BJ))_card_(CARD-[A-F0-9]{8})"
+        if "card_id" in body:
+            stem = f"{symbol}_card_{body['card_id']}"
+            match = re.fullmatch(archive_name, stem)
+            if not match or not exists or assert_regular_owned_file(directory / f"{stem}.json", allow_missing=True) is None:
+                raise FileNotFoundError("NOT_FOUND")
+            try:
+                read_execution_card(self.root, symbol=symbol, card_id=match[2])
+            except PathGuardError:
+                raise
+            except ValueError as exc:
+                raise FileNotFoundError("NOT_FOUND") from exc
+            path = directory / f"{stem}.html"
+            if assert_regular_owned_file(path, allow_missing=True) is None:
+                raise FileNotFoundError("NOT_FOUND")
+            return path.read_text(encoding="utf-8")
+        if body.get("history") in ("true", "1", True):
+            limit = body.get("limit", 30)
+            cursor = body.get("cursor")
+            if type(limit) is not int or not 1 <= limit <= 100:
+                raise ValueError("INVALID_QUERY")
+            if cursor is not None:
+                stamp, _, stem = cursor.partition("|")
+                match = re.fullmatch(archive_name, stem)
+                if not match or (symbol and match[1] != symbol):
+                    raise ValueError("INVALID_QUERY")
+                before = (datetime.fromisoformat(stamp).astimezone(timezone.utc), stem)
+            entries = []
+            for path in directory.glob(f"{symbol or '*'}_card_CARD-*.json") if exists else ():
+                match = re.fullmatch(archive_name, path.stem)
+                if match is None:
+                    continue
+                try:
+                    card = read_execution_card(self.root, symbol=match[1], card_id=match[2])
+                    created = datetime.fromisoformat(card["created_at"]).astimezone(timezone.utc)
+                except PathGuardError:
+                    raise
+                except (ValueError, KeyError, TypeError):
+                    continue
+                key = (created, path.stem)
+                if cursor is None or key < before:
+                    entries.append((key, card))
+            entries.sort(key=lambda entry: entry[0], reverse=True)
+            next_cursor = None
+            if len(entries) > limit:
+                created, stem = entries[limit - 1][0]
+                next_cursor = created.isoformat().replace("+00:00", "Z") + "|" + stem
+            return {"items": [card for _, card in entries[:limit]], "next_cursor": next_cursor}
+        if body.get("history") not in (None, "false", "0", False) or {"cursor", "limit"} & body.keys():
+            raise ValueError("INVALID_QUERY")
+        paths = ([directory / f"{symbol}_latest_card.json"] if symbol else
+                 list(directory.glob("*_latest_card.json")) if exists else [])
+        cards = []
+        for path in paths:
+            if assert_regular_owned_file(path, allow_missing=True) is None:
+                raise FileNotFoundError("NOT_FOUND")
+            try:
+                card = json.loads(path.read_text(encoding="utf-8"))
+                if path.name != f"{card['symbol']}_latest_card.json" or type(card["card_id"]) is not str:
+                    raise ValueError("archive symbol mismatch")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise PathGuardError("invalid execution card archive") from exc
+            cards.append(card)
+        if html:
+            return render_execution_card_html(cards[0])
+        return {"items": sorted(cards, key=lambda card: (card.get("created_at", ""), card["symbol"]), reverse=True)}
+
+    def _sandbox_factor(self, body, *, operation):
+        from aq_next.quant_toolkit import (
+            list_readonly_factor_scripts, preview_readonly_factor_script, read_readonly_factor_script,
+            save_readonly_factor_script,
+        )
+
+        if operation == "list":
+            return {"items": list_readonly_factor_scripts(self.root)}
+        name = body["factor_name"]
+        fields = body.keys() - {"factor_name"}
+        if operation == "read" and not fields:
+            return read_readonly_factor_script(self.root, factor_name=name)
+        if operation == "preview" and "code" in fields and fields <= {"code", "data_context", "timeout_seconds"}:
+            data_context = body.get("data_context", {})
+            timeout = body.get("timeout_seconds", 10.0)
+            if type(data_context) is not dict or type(timeout) not in (int, float) or not 0 < timeout <= 10:
+                raise ValueError("FACTOR_REQUEST_INVALID")
+            return preview_readonly_factor_script(factor_name=name, code=body["code"], data_context=data_context,
+                                                  timeout_seconds=timeout)
+        if operation == "save" and fields == {"code", "expected_version"}:
+            return save_readonly_factor_script(self.root, factor_name=name, code=body["code"],
+                                               expected_version=body["expected_version"])
+        raise ValueError("FACTOR_REQUEST_INVALID")
+
+    @staticmethod
+    def _sandbox_mcp_presets(_body):
+        presets = (
+            ("eastmoney", "东方财富资金与板块", "27dream/mcp-eastmoney",
+             "查看主力资金流向、行业或概念板块表现，数据可能有延迟。", True,
+             ("main_fund_rank", "sector_fund_flow", "get_stock_quote", "get_kline")),
+            ("cninfo", "巨潮公告与年报", "youhaozhao/cninfo-mcp",
+             "从巨潮资讯网查询上市公司公开披露的公告和年报。连接器由社区维护。", True,
+             ("list_reports", "search_announcements", "read_document", "get_financials")),
+            ("aktools", "AKTools A 股数据", "akfamily/aktools",
+             "查找 AKShare 行情、交易日历和其他公开数据接口。", True,
+             ("search_interfaces", "describe_interface", "get_data")),
+            ("causal-memory", "因果记忆实验源", "JingxuanC/causal-memory",
+             "搜索已记录的研究决策和结果，供复盘参考。仅选择查询工具。", False,
+             ("search_causal", "search_facts", "trace_cause")),
+        )
+        return {"items": [
+            {"preset_id": key, "repository": repository, "repository_url": f"https://github.com/{repository}",
+             "description": description, "read_only": True, "execution_authority": False,
+             "requires_upstream_network": network,
+             "suggested_read_tools": list(tools),
+             "config": {"server_id": key, "display_name": name, "transport": "stdio", "enabled": False,
+                        "command": "", "args": [], "cwd": "", "scope_root": "", "env_keys": [], "network": "NONE",
+                        "classification": "READ_ONLY", "allowed_tools": []}}
+            for key, name, repository, description, network, tools in presets
+        ]}
+
+    def _sandbox_memory_workspace(self, _payload):
+        from aq_next.persistence.document_library import DocumentLibrary
+        from aq_next.persistence.knowledge import KnowledgeStore
+        from aq_next.persistence.path_guard import assert_regular_owned_file, assert_sqlite_owned_paths
+        from aq_next.sandbox_multi_agent import SandboxMultiAgentStore
+        from aq_next.unified_memory import ROLE_KEYS, project_working_memory
+
+        sandbox = self._local_sandbox_store()
+        if sandbox.analytics_state().get("status") not in {"ACTIVE", "PAUSED"}:
+            raise ValueError("SANDBOX_NOT_ENABLED")
+        account = "sandbox:" + sandbox.account_id
+        team = SandboxMultiAgentStore(self.root, sandbox.account_id)
+        with team._lock:
+            team_state = team._load_unlocked()
+        causal_index_status = "PENDING" if team_state["pending_attribution"] else "CURRENT"
+        discipline = [{"value": team_state[key]} for key in ("strategy_style", "custom_guidance") if team_state.get(key)]
+        discipline.extend({"value": row["text"]} for row in team_state["trading_disciplines"])
+        existing = {row["thread_id"]: row for row in self.strategy_store.list_home_threads(account_id=account)}
+        thread_id = next((key for key, row in existing.items() if not row.get("read_only")), None)
+        working = project_working_memory(self.strategy_store, account_id=account, thread_id=thread_id)
+        symbols = list(dict.fromkeys(filter(None, (working["focused_symbol"],
+                                                   *(row["symbol"] for row in working["active_symbols"])))))
+        scope = {"account_id": account, "symbols": symbols, "mode": "SYMBOLS" if symbols else "ACCOUNT"}
+        graph, recall_status = {"nodes": [], "edges": []}, "EMPTY"
+        knowledge_path = self.root / "research-knowledge.sqlite3"
+        gate = self._profile_lease._store_scope_order_lock
+        if not gate.acquire(blocking=False):
+            recall_status = "BUSY"
+        else:
+            try:
+                if assert_sqlite_owned_paths(knowledge_path, allow_missing=True) is not None:
+                    wal = assert_regular_owned_file(knowledge_path.with_suffix(".sqlite3-wal"), allow_missing=True)
+                    if wal is not None and wal.st_size > 32:
+                        recall_status = "BUSY"
+                    else:
+                        class SnapshotKnowledgeStore(KnowledgeStore):
+                            def _connect(self, *, read_only=False):
+                                return sqlite3.connect(self.path.as_uri() + "?mode=ro&immutable=1", uri=True)
+
+                        instruments = [key for symbol in symbols for key in
+                                       (f"CN.{symbol[-2:]}.{symbol[:6]}", symbol)]
+                        graph = SnapshotKnowledgeStore(self.root, profile_lease=self._profile_lease).causal_graph(
+                            account_id=account, instrument_ids=instruments,
+                        )
+                        recall_status = "READY" if graph["edges"] else "EMPTY"
+            finally:
+                gate.release()
+        notes_path = self.root / "research-documents.sqlite3"
+        notes = []
+        if assert_sqlite_owned_paths(notes_path, allow_missing=True) is not None:
+            class ActiveDocumentLibrary(DocumentLibrary):
+                def _connect(self):
+                    return sqlite3.connect(notes_path.as_uri() + "?mode=ro", uri=True)
+
+            notes = ActiveDocumentLibrary(notes_path, account_id=account, read_only=True).notes("", 8)
+        roles = []
+        for role in ROLE_KEYS:
+            thread = existing.get(f"role:{account}:{role}")
+            saved = (self.strategy_store.read_home_thread_memory(account_id=account, thread_id=thread["thread_id"])
+                     if thread else {"summary": None, "items": []})
+            roles.append({"role_key": role, "thread": thread, "status": "READY" if thread else "NOT_CREATED", **saved})
+        return {"working_memory": working, "working_memory_thread_id": thread_id,
+                "causal_graph": graph, "recall_status": recall_status,
+                "causal_index_status": causal_index_status,
+                "symbol_scope": scope, "preferences": self.strategy_store.list_account_preferences(account_id=account),
+                "discipline": discipline, "roles": roles, "knowledge_notes": notes,
+                "workspace_files": {key: self._sandbox_workspace_files(key)
+                                    for key in ("memory", "symbols", "strategies", "factors")}}
+
     def _local_sandbox_status(self):
         from aq_next.local_sandbox_paper import LocalSandboxError
         try:
@@ -1433,16 +2005,9 @@ class Workbench:
     def _sync_local_sandbox_autopilot(self, store, team_store) -> bool:
         from aq_next.providers.settings import LLMSettingsStore
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
-        from aq_next.sandbox_multi_agent import sync_autopilot_worker
+        from aq_next.sandbox_multi_agent import sandbox_autopilot_required, sync_autopilot_worker
 
-        sbx = store.status()
-        ts = team_store.status()
-        should_run = bool(sbx["active"] and (
-            sbx["pending_order_count"] or ts["autopilot"]["enabled"]
-            or any(task["status"] == "ACTIVE" for task in ts["scheduled_tasks"])
-            or any(cd.get("status") == "PENDING" for cd in ts.get("scheduled_cooldowns") or ())
-            or any(alert.get("status") == "ACTIVE" for alert in ts.get("intraday_alerts") or ())
-        ))
+        should_run = sandbox_autopilot_required(store.status(), team_store.status())
 
         def _ctx_factory():
             settings_store = self._model_settings_store or LLMSettingsStore(self.root, profile_lease=self._profile_lease)
@@ -1466,26 +2031,63 @@ class Workbench:
 
     def _run_scheduled_research(self, store, team_store, settings, task):
         from aq_next.ashare_symbol_resolver import AshareSymbolResolver
+        from aq_next.home_conversation import contains_sensitive_home_text
         from aq_next.market_terminal import MarketTerminal
         from aq_next.sandbox_agent_runtime import run_configured_sandbox_agent_turn
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
+        from aq_next.sandbox_scheduled_tasks import _advisor_brief, format_research_market, research_market_snapshot
 
         route = team_store.bind_cloud_context(settings, {}, weixin=True)
         terminal = getattr(self, "_scheduled_market_terminal", None)
         if terminal is None:
             terminal = MarketTerminal()
             self._scheduled_market_terminal = terminal
-        return run_configured_sandbox_agent_turn(
-            task["goal"], sandbox_store=store, team_store=team_store, payload=route, read_only=True,
-            task_mode="scheduled",
+        quote_fetcher = partial(read_profile_execution_quote, self.root)
+        radar = [
+            research_market_snapshot(item, terminal=terminal, quote_fetcher=quote_fetcher)
+            for item in task.get("bound_symbols") or ()
+        ] if _advisor_brief(task) else []
+        goal = task["goal"]
+        if radar:
+            goal += "\n\n【已核验的本地量化事实】\n" + "\n".join(format_research_market(row) for row in radar)
+        account = self._sandbox_thread_account(store) if store.status()["enabled"] else store.account_id
+        role = resolve_task_role_key(task)
+        thread = self.strategy_store.ensure_role_thread(account, role)
+        thread_id = thread["thread_id"]
+        memory = assemble_unified_memory(
+            self.strategy_store, profile_root=self.root, account_id=account, thread_id=thread_id,
+            message=task["goal"], symbols=task.get("symbols") or (), team_store=team_store,
+        )
+        result = run_configured_sandbox_agent_turn(
+            goal, sandbox_store=store, team_store=team_store, payload=route, read_only=True,
+            task_mode="scheduled", unified_memory=memory,
             runtime={
                 "profile_root": self.root, "profile_lease": self._profile_lease,
                 "settings_store": settings, "thread_context": route,
+                "silent_source_order": self._sandbox_pool_order(team_store),
                 "resolver": AshareSymbolResolver(self.root, allow_network=True),
                 "market_terminal": terminal,
-                "quote_fetcher": partial(read_profile_execution_quote, self.root),
+                "quote_fetcher": quote_fetcher,
             },
         )
+        if radar:
+            result["holding_radar"] = radar
+        if task.get("notify_weixin") and self._profile_lease is not None:
+            result["weixin_channel"] = self.personal_weixin.scheduled_channel(store.account_id)
+        reply = str(result.get("reply") or result.get("summary") or "").strip()
+        if result.get("status") == "SUCCESS" and reply and not contains_sensitive_home_text(reply):
+            try:
+                with self._sandbox_conversation_lock(thread_id):
+                    self.strategy_store.append_message(
+                        session_id=thread_id, channel="room", sender_type="AGENT", sender_id=role,
+                        sender_name=thread["title"], content=reply[:12000], home_account_id=account,
+                        evidence={"scheduled_task_id": task["task_id"], "run_id": task["run_id"]},
+                        request_id=f"SCHEDULED-{task['run_id']}",
+                    )
+                    self._roll_sandbox_thread_memory(account, thread_id)
+            except (OSError, sqlite3.Error, ValueError, ProfileLeaseError) as exc:
+                _LOG.warning("Scheduled conversation write skipped (%s)", type(exc).__name__)
+        return result
 
     def _manage_sandbox_task(self, store, team_store, settings, body, *, origin_channel: str = "desktop"):
         from aq_next.sandbox_execution_quote import read_profile_execution_quote
@@ -1497,6 +2099,8 @@ class Workbench:
             sandbox_store=store,
             quote_fetcher=partial(read_profile_execution_quote, self.root),
             origin_channel=origin_channel,
+            weixin_channel=(self.personal_weixin.scheduled_channel(store.account_id)
+                            if self._profile_lease is not None else None),
         )
         if result["action"] in {"create", "update", "pause", "resume", "delete", "run_now", "catch_up", "dismiss_missed"}:
             self._sync_local_sandbox_autopilot(store, team_store)
@@ -1505,7 +2109,7 @@ class Workbench:
             if isinstance(result.get("task"), dict)
             else bool((result.get("command") or {}).get("notify_weixin"))
         )
-        if result["action"] in {"create", "update"} and notify_wx:
+        if result["action"] == "update" and notify_wx:
             if not self.personal_weixin.notifications_ready(store.account_id):
                 result["summary"] += " 请在「设置 → 微信联动」绑定个人微信并勾选接收通知。"
         return result
@@ -1629,16 +2233,20 @@ class Workbench:
                 )
             else:
                 raise LocalSandboxError("SANDBOX_STRATEGY_ACTION_INVALID")
-            return {**result, **action_reply(result["receipt"])}
+            return {**result, **action_reply(result["receipt"], targets=[
+                {"symbol": symbol, "name": resolver.lookup_name(symbol) or symbol},
+            ])}
         elif action == "local_sandbox_undo":
             if not isinstance(body.get("receipt_id"), str) or not body["receipt_id"]:
                 raise LocalSandboxError("SANDBOX_ACTION_RECEIPT_REQUIRED")
             result = undo_sandbox_action(team_store, body["receipt_id"], sync_display_watchlist=sync_display_watchlist,
                                          confirmed=body.get("confirmed") is True)
         else:
-            return run_eod_review(sandbox_store=store, team_store=team_store, force=True)
+            return run_eod_review(sandbox_store=store, team_store=team_store, force=True,
+                                  profile_lease=self._profile_lease, origin_channel=origin_channel)
 
-        if worker_action and was_enabled != team_store.status()["autopilot"]["enabled"]:
+        alert_changed = result.get("kind") == "INTRADAY_ALERT" and result.get("action") != "list"
+        if alert_changed or worker_action and was_enabled != team_store.status()["autopilot"]["enabled"]:
             self._sync_local_sandbox_autopilot(store, team_store)
         return {**result, "display_preferences": prefs.read()}
 
@@ -1707,14 +2315,26 @@ class Workbench:
         if action == "local_sandbox_corporate_action":
             return store.apply_corporate_action(body)
         if action in {"local_sandbox_analytics", "local_sandbox_export"}:
-            from aq_next.sandbox_analytics import analytics, benchmark_closes, export_report
+            from aq_next.sandbox_analytics import analytics_with_benchmark, export_report
             state = store.analytics_state()
-            benchmark = body.get("benchmark", "000300.SH")
-            days = state.get("nav_history", {}).get("days", {})
-            prices = benchmark_closes(benchmark, days) if body.get("include_benchmark", True) else {}
-            result = analytics(state, benchmark, prices)
+            result = analytics_with_benchmark(state, body.get("benchmark", "000300.SH"),
+                                              body.get("include_benchmark", True))
             if action == "local_sandbox_export":
                 return export_report(result, body.get("format"))
+            start, trough = (result["metrics"][key] for key in ("drawdown_start", "drawdown_trough"))
+            segments = []
+            if trough:
+                with team_store._lock:
+                    reviews = team_store._load_unlocked()["eod_reviews"]
+                segments = [
+                    {"day": review["sandbox_day"], "segment_id": segment["segment_id"], **segment["drawdown"]}
+                    for review in reviews
+                    if review.get("ledger_generation", 1) == state.get("ledger_generation", 1)
+                    and start <= review.get("sandbox_day", "") <= trough
+                    for segment in review.get("attribution", ()) if "drawdown" in segment
+                ]
+            result["drawdown_attribution"] = {"start": start, "trough": trough, "eod_segments": segments,
+                                              "status": "EOD_SEGMENTS_AVAILABLE" if segments else "UNAVAILABLE"}
             return result
         if action == "local_sandbox_status":
             snap = store.status()
@@ -1754,6 +2374,11 @@ class Workbench:
                 self._sync_local_sandbox_autopilot(store, team_store)
                 return res
         if action == "local_sandbox_resume":
+            if (self.application is not None
+                    and self.application._scheduler.emergency_stop_status()["record"] is not None):
+                raise LocalSandboxError(
+                    "PAPER_EMERGENCY_STOP_ACTIVE", "账户级急停已锁定，请先解除急停后再恢复沙盒。"
+                )
             res = store.resume()
             self._sync_local_sandbox_autopilot(store, team_store)
             return res
@@ -1806,6 +2431,8 @@ class Workbench:
                 worker_running=is_autopilot_worker_running(self.root, store.account_id)
             )
         if action == "local_sandbox_team_config":
+            from aq_next.sandbox_agent_tools import _AUTOPILOT_FIELDS
+
             notice = None
             selection = body.get("default_chat_model")
             if isinstance(selection, dict) and selection.get("model") and selection.get("service_id"):
@@ -1825,6 +2452,11 @@ class Workbench:
                 team_store.reset_circuit(
                     snapshot["sandbox_day"], snapshot["total_equity"], net_cash_flows=snapshot["net_cash_flows"],
                 )
+            elif (set(body) == {"autopilot"} and isinstance(body["autopilot"], dict)
+                  and set(body["autopilot"]) <= _AUTOPILOT_FIELDS.keys() | {"price_alert_pct"}):
+                from aq_next.sandbox_chat_actions import change_config
+
+                change_config(team_store, body["autopilot"], confirmed=True)
             else:
                 team_store.update_config(body, preserve_circuit=True)
             worker_running = (
@@ -1926,7 +2558,7 @@ class Workbench:
                     self._check_local_sandbox_proposal_buy_limits(
                         sandbox, ledger["orders"], team_state, proposal, terms,
                     )
-            order_res = store.submit_order(request)
+            order_res = store.submit_order(request, trusted_decision_ref=proposal.get("run_id"))
             ord_obj = order_res.get("order") or {}
             resolved = team_store.resolve_proposal(
                 proposal_id,
@@ -1987,8 +2619,11 @@ class Workbench:
 
     @staticmethod
     def _sandbox_thread_account(store):
-        if not store.status()["enabled"]:
-            raise ValueError("SANDBOX_NOT_ENABLED")
+        from aq_next.local_sandbox_paper import chat_projection
+
+        with chat_projection():
+            if not store.status()["enabled"]:
+                raise ValueError("SANDBOX_NOT_ENABLED")
         return "sandbox:" + store.account_id
 
     @staticmethod
@@ -2001,14 +2636,23 @@ class Workbench:
     def _sandbox_dispatch_projection(self, rows, store, *, weixin_pending=None):
         context = {}
         pending = {}
+        receipt_items = None
         for row in rows:
-            saved = row["evidence"].get("sandbox_chat_result")
+            evidence = row["evidence"]
+            saved = evidence.get("sandbox_chat_result") or evidence.get("ACTION_RECEIPT")
             if not isinstance(saved, dict):
                 continue
             persisted = saved.get("_dispatch_context")
             if isinstance(persisted, dict):
                 context = dict(persisted)
                 pending = {item["id"]: dict(item) for item in context.get("pending_confirmations", ())}
+            order = saved.get("order") or {}
+            if ((saved.get("kind") == "ACTION_RECEIPT" or "ACTION_RECEIPT" in evidence)
+                    and order.get("order_id") and order.get("symbol")):
+                receipt_items = saved.get("last_listed_items") or [
+                    {"symbol": order["symbol"], "name": order.get("name") or saved.get("symbol_name") or order["symbol"]},
+                ]
+            if isinstance(persisted, dict):
                 continue
             if saved.get("kind") == "ACTION_CONFIRM" and saved.get("action") == "order" and saved.get("command_key"):
                 key = saved["command_key"]
@@ -2021,6 +2665,9 @@ class Workbench:
                             identifier, order, status=str(saved.get("status", "submitted")).lower(),
                         )}
                         break
+        if receipt_items and not context.get("last_listed_items"):
+            context["last_listed_items"] = receipt_items
+            context["_listed_from_working_memory"] = True
         if weixin_pending is not None:
             by_card = {item["card_key"]: item for item in weixin_pending}
             combined = {}
@@ -2093,7 +2740,7 @@ class Workbench:
 
     def _sandbox_thread_dispatch(self, body, store, team_store, settings_store, *, weixin_pending=None):
         from aq_next.home_conversation import contains_sensitive_home_text, internal_command_key, stable_blocker
-        from aq_next.sandbox_chat_knowledge import knowledge_command, list_knowledge
+        from aq_next.sandbox_chat_knowledge import knowledge_command
         from aq_next.sandbox_chat_router import _chat_continuation, _read_continuation, bind_sandbox_thread_followup
         from aq_next.sandbox_agent_runtime import _check_cancelled, agent_stream_hooks
 
@@ -2102,7 +2749,7 @@ class Workbench:
         account = self._sandbox_thread_account(store)
         thread = body["thread_id"]
         conversation = self.strategy_store
-        conversation.require_home_thread(account_id=account, thread_id=thread)
+        owned_thread = conversation.require_home_thread(account_id=account, thread_id=thread)
         client_command = body.get("command_key")
         command = "SANDBOX-" + internal_command_key(client_command)
         message = str(body.get("message") or "").strip()
@@ -2190,6 +2837,7 @@ class Workbench:
                         if staged["command_key"] in dispatch_context.get("_consumed_continuations", ()):
                             result = {"kind": "STATUS", "summary": "这张委托卡的后续指令已处理。"}
                             conversation.complete_sandbox_home_thread(**binding, result=public_reply(result))
+                            self._roll_sandbox_thread_memory(account, thread)
                             return result
                         receipt = next((saved for row in reversed(rows)
                                         if isinstance((saved := row["evidence"].get("sandbox_chat_result")), dict)
@@ -2206,6 +2854,7 @@ class Workbench:
                                 "上一笔委托尚未有成交回执，剩余指令未继续；请先在账本核对成交状态。"
                             )}
                             conversation.complete_sandbox_home_thread(**binding, result=public_reply(result))
+                            self._roll_sandbox_thread_memory(account, thread)
                             return result
                         bound_rows = [row for row in rows if (
                             (saved := row["evidence"].get("sandbox_chat_result")) is staged
@@ -2249,13 +2898,31 @@ class Workbench:
                             result = {"kind": "STATUS", "summary": "后续委托草稿已撤销。"}
                         else:
                             bound_body["continuation"] = _chat_continuation(pending_steps)
-                memory = conversation.read_home_thread_memory(account_id=account, thread_id=thread, limit=9)
+                hint = body.get("market_hint")
+                symbols = body.get("symbols")
+                memory = assemble_unified_memory(
+                    conversation, profile_root=self.root, account_id=account, thread_id=thread,
+                    message=message, team_store=team_store, exclude_request_id=command,
+                    chart_symbol=dispatch_context.get("active_chart_symbol"), history=history,
+                    symbols=(*(symbols[:32] if isinstance(symbols, list) else ()), body.get("symbol"),
+                             hint.get("symbol") if isinstance(hint, Mapping) else None,
+                             owned_thread.get("instrument_id"), dispatch_context.get("active_chart_symbol")),
+                )
+                working_memory = memory["working_memory"]
+                if ((not dispatch_context.get("last_listed_items") or dispatch_context.get("_listed_from_working_memory"))
+                        and working_memory["active_symbols"]):
+                    dispatch_context["last_listed_items"] = [
+                        {"symbol": item["symbol"], "name": item["name"] or item["symbol"]}
+                        for item in working_memory["active_symbols"]
+                    ]
+                    dispatch_context["_listed_from_working_memory"] = True
                 context = {
-                    "preferences": conversation.list_account_preferences(account_id=account),
-                    "knowledge": list_knowledge(self.root, account, limit=8),
-                    "messages": [row for row in memory["items"] if row.get("request_id") != command],
-                    "document_account": account,
-                    "summary": memory["summary"],
+                    "preferences": memory["preferences"],
+                    "knowledge": memory["knowledge_notes"],
+                    "messages": memory["recent_messages"],
+                    "summary": memory["thread_summary"],
+                    "unified_memory": memory,
+                    "working_memory": working_memory,
                     "allow_remote": body.get("allow_remote") is True,
                     "_cloud_grant_check": body.get("_cloud_grant_check"),
                     "connection_id": body.get("connection_id"),
@@ -2264,6 +2931,7 @@ class Workbench:
                     "previous_sandbox_result": previous,
                     "dispatch_context": dispatch_context,
                     "execute_knowledge": execute_knowledge,
+                    "sync_intraday_worker": lambda: self._sync_local_sandbox_autopilot(store, team_store),
                 }
                 if result is None:
                     result = self._execute_sandbox_console(
@@ -2311,6 +2979,7 @@ class Workbench:
                             })
             listed = result.get("last_listed_items", result.get("watchlist_reference", result.get("candidates")))
             if isinstance(listed, list):
+                dispatch_context.pop("_listed_from_working_memory", None)
                 dispatch_context["last_listed_items"] = [
                     {"symbol": row["symbol"], "name": row.get("name") or row["symbol"]}
                     for row in listed if isinstance(row, dict) and row.get("symbol")
@@ -2320,6 +2989,7 @@ class Workbench:
             conversation.complete_sandbox_home_thread(
                 **binding, result=public_reply({**result, "_dispatch_context": dispatch_context}),
             )
+            self._roll_sandbox_thread_memory(account, thread)
             return result
         except Exception as exc:
             conversation.fail_personal_home_thread(command, stable_blocker(getattr(exc, "code", str(exc))))
@@ -2373,28 +3043,40 @@ class Workbench:
         submitted = {key: value for key, value in body.items() if key not in {"thread_id", "command_key", "chat_command_key"}}
         prior = conversation.claim_sandbox_home_thread(**binding, message=message, request_options={**submitted, "implicit_confirmation": True})
         if prior is not None:
+            batch_rows = _refresh_batch_orders(prior.get("per_symbol_results"), store)
+            if batch_rows:
+                prior = {**prior, "per_symbol_results": batch_rows}
             if (prior.get("order") or {}).get("order_id"):
                 current = store.order_receipt(prior["order"]["order_id"])
                 if current:
-                    prior = {**prior, **current, "summary": f"沙盒委托 {current['order']['order_id']} · {current['status']}"}
-            if prior.get("per_symbol_results"):
-                prior = {**prior, "per_symbol_results": _refresh_batch_orders(prior["per_symbol_results"], store)}
+                    from aq_next.sandbox_chat_actions import action_reply
+
+                    current = {**current, "per_symbol_results": batch_rows} if batch_rows else current
+                    prior = {**prior, **action_reply(current, action="order_submitted", targets=prior.get("targets"))}
             return {**prior, "command_key": client_command, "sandbox": store.status()}
         try:
             if not saved:
                 store.preview_order(request)
             receipt = store.submit_order({**request, "command_key": command})
-            result = {**receipt, "kind": "ACTION_RECEIPT", "action": "order_submitted",
-                      "summary": f"沙盒委托 {receipt['order']['order_id']} · {receipt['status']}",
-                      "thread_id": thread, "command_key": client_command, "chat_command_key": card_key}
+            symbol = receipt["order"]["symbol"]
+            name = order.get("name") or card.get("symbol_name") or symbol
+            from aq_next.sandbox_chat_actions import action_reply
+
+            targets = [{"symbol": symbol, "name": name}]
             batch_rows = _refresh_batch_orders(card.get("per_symbol_results"), store)
             if isinstance(batch_rows, list):
                 from aq_next.sandbox_chat_router import _batch_summary, _update_batch_receipt
+
                 batch_rows = _update_batch_receipt(batch_rows, receipt)
-                result["per_symbol_results"] = batch_rows
+                receipt = {**receipt, "per_symbol_results": batch_rows}
+            result = {**action_reply(receipt, action="order_submitted", targets=targets),
+                      "thread_id": thread, "command_key": client_command, "chat_command_key": card_key,
+                      "last_listed_items": targets}
+            if isinstance(batch_rows, list):
                 result["retry_symbols"] = [row["symbol"] for row in batch_rows if row.get("status") == "REJECTED"]
                 result["summary"] += " " + _batch_summary(batch_rows)
             conversation.complete_sandbox_home_thread(**binding, result={k: v for k, v in result.items() if k != "sandbox"})
+            self._roll_sandbox_thread_memory(account, thread)
             return result
         except LocalSandboxError as exc:
             if exc.code == "SANDBOX_LEDGER_RECOVERY_REQUIRED":
@@ -2417,18 +3099,20 @@ class Workbench:
                     },
                 }
                 batch_rows = _update_batch_receipt(batch_rows, rejected)
+                from aq_next.sandbox_chat_actions import action_reply
+
                 result = {
-                    **rejected, "kind": "ACTION_RECEIPT", "action": "order_submitted",
-                    "summary": f"沙盒委托未受理（{exc.code}）：{exc}",
+                    **action_reply({**rejected, "summary": f"沙盒委托未受理：{exc}",
+                                    "per_symbol_results": batch_rows}, action="order_submitted"),
                     "thread_id": thread, "command_key": client_command, "chat_command_key": card_key,
                     "sandbox_order_recorded": False, "sandbox": store.status(),
-                    "per_symbol_results": batch_rows,
                     "retry_symbols": [row["symbol"] for row in batch_rows if row.get("status") == "REJECTED"],
                 }
                 result["summary"] += " " + _batch_summary(batch_rows)
                 conversation.complete_sandbox_home_thread(
                     **binding, result={k: v for k, v in result.items() if k != "sandbox"},
                 )
+                self._roll_sandbox_thread_memory(account, thread)
                 return result
             conversation.fail_personal_home_thread(command, stable_blocker(exc.code))
             raise
@@ -3599,7 +4283,7 @@ class Workbench:
     def _home_threads(self, action, payload):
         allowed = {
             "home_thread_create": {"title", "instrument_id"},
-            "home_thread_list": set(),
+            "home_thread_list": {"include_roles"},
             "home_thread_open": {"thread_id", "limit", "cursor"},
         }[action]
         if type(payload) is not dict or set(payload) - (allowed | {"scope"}) or (
@@ -3613,7 +4297,13 @@ class Workbench:
             return {"status": "CREATED",
                     "thread": self.strategy_store.create_home_thread(account_id=account_id, **payload)}
         if action == "home_thread_list":
-            result = {"status": "READY", "items": self.strategy_store.list_home_threads(account_id=account_id)}
+            include_roles = payload.get("include_roles", False)
+            if type(include_roles) is not bool:
+                raise ValueError("HOME_THREAD_REQUEST_INVALID")
+            threads = self.strategy_store.list_home_threads(account_id=account_id)
+            result = {"status": "READY", "items": threads if include_roles else [
+                row for row in threads if not row["thread_id"].startswith("role:")
+            ]}
             if scope == "sandbox":
                 result["wechat_thread_id"] = self.personal_weixin.conversation_thread(account_id.removeprefix("sandbox:"))
             return result
@@ -5231,6 +5921,34 @@ class Workbench:
         if action in SANDBOX_ACTIONS or action == "local_sandbox_scheduled_tasks_runs":
             return self._execute_local_sandbox(action, payload)
 
+        workspace_actions = {
+            "sandbox_model_routing": self._sandbox_model_routing,
+            "sandbox_model_routing_save": partial(self._sandbox_model_routing, save=True),
+            "sandbox_data_pool": self._sandbox_data_pool,
+            "sandbox_data_pool_save": partial(self._sandbox_data_pool, save=True),
+            "sandbox_strategy_presets": self._sandbox_strategy_presets,
+            "sandbox_strategy_presets_save": partial(self._sandbox_strategy_presets, save=True),
+            "sandbox_dispatch_tasks": self._sandbox_dispatch_tasks,
+            "sandbox_dispatch_task_submit": partial(self._sandbox_dispatch_tasks, submit=True),
+            "sandbox_dispatch_task_cancel": partial(self._sandbox_dispatch_tasks, cancel=True),
+            "sandbox_execution_cards": self._sandbox_execution_cards,
+            "sandbox_execution_card_html": partial(self._sandbox_execution_cards, html=True),
+            "sandbox_factor_read": partial(self._sandbox_factor, operation="read"),
+            "sandbox_factor_list": partial(self._sandbox_factor, operation="list"),
+            "sandbox_factor_preview": partial(self._sandbox_factor, operation="preview"),
+            "sandbox_factor_save": partial(self._sandbox_factor, operation="save"),
+            "sandbox_mcp_presets": self._sandbox_mcp_presets,
+            "sandbox_memory_workspace": self._sandbox_memory_workspace,
+        }
+        if action in workspace_actions:
+            if self.validation_session is not None:
+                raise ValueError("VALIDATION_SESSION_COMMAND_REQUIRED")
+            if action.endswith(("_save", "_submit")):
+                from aq_next.persistence.profile_cut_authority import assert_profile_transfer_execution_allowed
+
+                assert_profile_transfer_execution_allowed(profile_lease=self._profile_lease)
+            return workspace_actions[action](payload)
+
         if action in {"home_thread_memory_read", "home_thread_summary_save", "home_thread_summary_delete",
                       "home_account_preferences_read", "home_account_preference_save", "home_account_preference_delete"}:
             if self.validation_session is not None:
@@ -6612,15 +7330,32 @@ class Workbench:
             self.graph_records = list(self.graph_record_store.list())
         return {"status": "COMPLETED", "graph_records": records}
 
+    def _drain_agent_dispatch(self, timeout: float) -> bool:
+        root = getattr(self, "root", None)
+        lease = getattr(self, "_profile_lease", None)
+        if root is None:
+            return True
+
+        from time import monotonic
+        from aq_next.agent_task_dispatch import drain_owned_dispatch_center
+        from aq_next.sandbox_scheduled_tasks import cancel_all_delivery_fallbacks
+
+        deadline = monotonic() + timeout
+        dispatch_drained = drain_owned_dispatch_center(root, timeout=timeout, profile_lease=lease)
+        fallbacks_drained = cancel_all_delivery_fallbacks(
+            profile_root=root, timeout=max(0.0, deadline - monotonic()),
+        )
+        return dispatch_drained and fallbacks_drained
+
     def close(self):
         if not self.personal_weixin.close():
             raise RuntimeError("PERSONAL_WEIXIN_SHUTDOWN_BUSY")
-        try:
-            from aq_next.sandbox_multi_agent import stop_autopilot_workers
+        if not self._drain_agent_dispatch(15.0):
+            raise RuntimeError("AGENT_TASK_DISPATCH_SHUTDOWN_BUSY")
+        from aq_next.sandbox_analytics import close_profile_risk_scans
 
-            stop_autopilot_workers(self.root)
-        except Exception:
-            pass
+        if not close_profile_risk_scans(self.root, 15.0):
+            raise RuntimeError("RISK_SCAN_SHUTDOWN_BUSY")
         if self.application is not None:
             self.application.close()
         if self.validation_session is not None:
@@ -6645,6 +7380,7 @@ class Workbench:
                     record["stop_sent"] = True
                     stop_event.set()
 
+        dispatch_drained = self._drain_agent_dispatch(min(15.0, deadline.remaining_seconds()))
         threads = []
         for record in records:
             thread = record.get("thread")
@@ -6706,7 +7442,7 @@ class Workbench:
                 unverified_scopes += 1
 
         reason = None
-        if running_threads:
+        if running_threads or not dispatch_drained:
             reason = "PAPER_CLOSE_DEADLINE"
         elif unverified_scopes:
             reason = "BACKTEST_SCOPE_UNVERIFIED"
@@ -6714,6 +7450,11 @@ class Workbench:
             reason = "SUBMISSION_OUTCOME_UNKNOWN"
         elif nonterminal_runs:
             reason = "RUNNER_NONTERMINAL"
+        elif getattr(self, "root", None) is not None:
+            from aq_next.sandbox_analytics import close_profile_risk_scans
+
+            if not close_profile_risk_scans(self.root, deadline.remaining_seconds()):
+                reason = "PAPER_CLOSE_DEADLINE"
         state = "DRAINED" if reason is None else "BUSY"
         return WorkbenchDrainStatus(
             schema="AQN-PAPER-WORKBENCH-DRAIN/1",

@@ -139,6 +139,30 @@ def test_static_mode_routes_keep_host_guard_and_bypass_only_exact_bundled_paths(
         assert server.restore_reads == list(disallowed)
 
 
+def test_v4_static_mime_root_guard_and_terminal_token(tmp_path, monkeypatch):
+    from aq_next import web
+
+    static = tmp_path / "static"
+    v4 = static / "assets" / "v4"
+    v4.mkdir(parents=True)
+    monkeypatch.setattr(web, "ROOT", static)
+    (tmp_path / "outside.js").write_text("outside", encoding="utf-8")
+    js = static / "js"
+    js.mkdir()
+    (js / "terminal.js").write_text("// terminal", encoding="utf-8")
+    with mode_server() as server:
+        for suffix, mime in {"js": "text/javascript", "css": "text/css", "json": "application/json",
+                             "svg": "image/svg+xml", "woff2": "font/woff2"}.items():
+            (v4 / f"test.{suffix}").write_text("bundle", encoding="utf-8")
+            status, headers, body = _get(server, f"/assets/v4/test.{suffix}")
+            assert status == 200 and headers["Content-Type"].split(";")[0] == mime
+            assert body == "bundle"
+        assert _get(server, "/assets/v4/../../../outside.js")[0] == 404
+        status, headers, body = _get(server, "/js/terminal.js")
+        assert status == 200 and body.startswith("window.__AQN_TOKEN=") and body.endswith("// terminal")
+        assert "script-src 'self'" in headers["Content-Security-Policy"]
+
+
 def test_offline_does_not_examine_restore_state_and_account_api_does():
     with mode_server() as server:
         server.restore_marker = "PENDING"
@@ -165,7 +189,7 @@ def test_explicit_legacy_research_link_still_loads_formal_team_terminal():
         link = "/app/?mode=paper#/team"
         assert link in links
         status, _, terminal = _get(server, link.split("#")[0])
-        assert status == 200 and 'data-page="terminal"' in terminal and 'data-nav="home"' in terminal
+        assert status == 200 and 'data-page="terminal"' in terminal and 'id="v3-app"' in terminal
         assert not server.workbench_touches
 
 

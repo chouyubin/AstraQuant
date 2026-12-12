@@ -23,8 +23,12 @@ Discipline follows the sibling stores:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 import json
+import re
 from pathlib import Path
 import sqlite3
 from threading import RLock, local
@@ -33,7 +37,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from aq_next.contracts import digest
 from aq_next.persistence.path_guard import assert_owned_directory, assert_sqlite_owned_paths
 from aq_next.persistence.profile_lease import (
-    ProfileLease,
+    ProfileLease, ProfileLeaseError,
     bind_profile_store_target,
     profile_store_sqlite_commit,
     profile_store_sqlite_operation,
@@ -49,6 +53,195 @@ OUTCOME_UNKNOWN = "UNKNOWN"
 MAX_RECALL_LESSONS = 5
 MAX_RATIONALE_CHARS = 400
 MAX_ITEM_CHARS = 240
+
+_PNL_FACT = "FILL_REALIZED_PNL_V1"
+_EDGE_FIELDS = (
+    "edge_id", "account_id", "ledger_source", "decision_ref", "instrument_id",
+    "outcome_type", "outcome_ref", "relation", "evidence_ref", "observed_at",
+    "weight", "invalidated_at", "invalidated_by", "window_evidence", "decision_action",
+    "trade_day", "segment_id", "content_hash",
+)
+_LEGACY_DDL = (
+    "CREATE TABLE knowledge_lessons ("
+    "lesson_id TEXT PRIMARY KEY, instrument_id TEXT NOT NULL, run_id TEXT NOT NULL, "
+    "action TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL)",
+    "CREATE INDEX idx_knowledge_instrument ON knowledge_lessons(instrument_id, created_at)",
+    "CREATE TABLE knowledge_outcomes ("
+    "outcome_id TEXT PRIMARY KEY, lesson_id TEXT NOT NULL, outcome TEXT NOT NULL, "
+    "realized_pnl TEXT, resolved_at TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL)",
+)
+_EDGES_SQL = (
+    "CREATE TABLE IF NOT EXISTS knowledge_edges ("
+    "edge_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, ledger_source TEXT NOT NULL, "
+    "decision_ref TEXT NOT NULL, instrument_id TEXT NOT NULL, outcome_type TEXT NOT NULL, "
+    "outcome_ref TEXT NOT NULL, relation TEXT NOT NULL, evidence_ref TEXT NOT NULL, "
+    "observed_at TEXT NOT NULL, weight REAL NOT NULL, invalidated_at TEXT, invalidated_by TEXT, "
+    "window_evidence TEXT, decision_action TEXT, trade_day TEXT, segment_id TEXT, content_hash TEXT NOT NULL)"
+)
+
+
+def _edge_id(edge):
+    keys = ("account_id", "ledger_source", "decision_ref", "instrument_id", "outcome_type",
+            "outcome_ref", "relation")
+    if edge["trade_day"] is not None:
+        keys += ("trade_day", "segment_id")
+    return "KE-" + digest({k: edge[k] for k in keys})[:32]
+
+
+def _checked_payload(raw, stored_hash):
+    value = json.loads(raw)
+    if type(value) is not dict or digest(value) != stored_hash:
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_OUTCOME_INVALID")
+    return value
+
+
+def _fact_id(parent):
+    return "KO-" + digest({"schema": _PNL_FACT, "original_outcome_id": parent})[:24]
+
+
+def _merge_pnl_fact(db, fact):
+    detail = fact["detail"]
+    if type(detail) is not dict or set(detail) != {"original_outcome_id", "base_hash", "updated_detail"}:
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_FACT_INVALID")
+    parent = detail["original_outcome_id"]
+    row = db.execute("SELECT payload,payload_hash FROM knowledge_outcomes WHERE outcome_id=?", (parent,)).fetchone()
+    if not row or row[1] != detail["base_hash"]:
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_FACT_INVALID")
+    original = _checked_payload(*row)
+    updated = {**original, "realized_pnl": fact["realized_pnl"], "detail": detail["updated_detail"]}
+    if (fact["lesson_id"] != original["lesson_id"] or fact["resolved_at"] != original["resolved_at"]
+            or fact["outcome_id"] != _fact_id(parent) or not _pnl_enrichment(original, updated)):
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_FACT_INVALID")
+    return updated
+
+
+def _instant(value):
+    if type(value) is not str:
+        raise ValueError("KNOWLEDGE_EDGE_TIME_INVALID")
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None:
+        raise ValueError("KNOWLEDGE_EDGE_TIME_INVALID")
+    return instant
+
+
+def _validate_window(proof, edge):
+    error = "PROFILE_BACKUP_KNOWLEDGE_EDGE_WINDOW_INVALID"
+    if type(proof) is not dict or set(proof) != {"start", "end", "coverage"}:
+        raise ValueError(error)
+    coverage = proof["coverage"]
+    if (edge["ledger_source"] != "PAPER_DEFAULT" or type(coverage) is not dict
+            or coverage.get("complete") is not True or type(coverage.get("page_count")) is not int
+            or coverage["page_count"] < 1 or coverage.get("coverage_start") != proof["start"]
+            or coverage.get("coverage_end") != proof["end"]
+            or not re.fullmatch("[0-9a-f]{64}", str(coverage.get("cursor_chain_sha256", "")))):
+        raise ValueError(error)
+    start, end = _instant(proof["start"]), _instant(proof["end"])
+    observed = _instant(edge["observed_at"])
+    if (start >= end or not end <= _instant(coverage.get("revision_ledger_through")) <= observed
+            or _instant(coverage.get("publisher_available_at")) > observed):
+        raise ValueError(error)
+
+
+def _lesson_action(db, edge):
+    row = db.execute("SELECT payload,payload_hash FROM knowledge_lessons WHERE lesson_id=? AND instrument_id=?",
+                     (edge["decision_ref"], edge["instrument_id"])).fetchone()
+    if row is None:
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_EDGE_INVALID")
+    lesson = _checked_payload(*row)
+    if lesson["lesson_id"] != edge["decision_ref"] or lesson["instrument_id"] != edge["instrument_id"]:
+        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_EDGE_INVALID")
+    return {"BUY": "BUY", "ADD": "BUY", "EXIT": "SELL", "REDUCE": "SELL",
+            "SELL": "SELL", "HOLD": "HOLD"}.get(lesson["action"])
+
+
+def _validate_edge(db, edge):
+    error = "PROFILE_BACKUP_KNOWLEDGE_EDGE_INVALID"
+    segment = (edge["trade_day"], edge["segment_id"])
+    if segment != (None, None) and not all(isinstance(v, str) and v.strip() for v in segment):
+        raise ValueError(error)
+    if (any(not isinstance(edge[k], str) or not edge[k].strip() for k in _EDGE_FIELDS[:10])
+            or edge["ledger_source"] not in {"PAPER_DEFAULT", "LOCAL_SANDBOX"}
+            or edge["relation"] not in {"caused", "enabled", "prevented", "no_effect"}
+            or edge["decision_action"] not in (None, "BUY", "SELL", "HOLD")
+            or type(edge["weight"]) not in (int, float) or not 0 <= edge["weight"] <= 1
+            or edge["edge_id"] != _edge_id(edge)
+            or edge["content_hash"] != digest({k: edge[k] for k in _EDGE_FIELDS[:-1]})):
+        raise ValueError(error)
+    observed = _instant(edge["observed_at"])
+    if edge["invalidated_at"] is not None:
+        if (not isinstance(edge["invalidated_by"], str) or not edge["invalidated_by"].strip()
+                or _instant(edge["invalidated_at"]) < observed):
+            raise ValueError(error)
+    elif edge["invalidated_by"] is not None:
+        raise ValueError(error)
+    relation = edge["relation"]
+    if relation == "no_effect":
+        if edge["outcome_type"] != "NO_EVENT" or not edge["window_evidence"]:
+            raise ValueError(error)
+        _validate_window(json.loads(edge["window_evidence"]), edge)
+        if edge["decision_action"] != _lesson_action(db, edge):
+            raise ValueError(error)
+    elif edge["window_evidence"] is not None:
+        raise ValueError(error)
+    if relation == "prevented":
+        if edge["outcome_type"] != "RISK_REJECTED":
+            raise ValueError(error)
+        if edge["ledger_source"] == "LOCAL_SANDBOX" and (
+            edge["evidence_ref"] != edge["outcome_ref"] or edge["outcome_ref"] != "RISK-" + edge["decision_ref"]
+        ):
+            raise ValueError(error)
+    if relation == "caused":
+        if edge["outcome_type"] != "FILL_CONFIRMED":
+            raise ValueError(error)
+        if edge["ledger_source"] == "PAPER_DEFAULT":
+            row = db.execute(
+                "SELECT payload,payload_hash FROM knowledge_outcomes "
+                "WHERE outcome_id=? AND lesson_id=? AND outcome=?",
+                (edge["outcome_ref"], edge["decision_ref"], edge["outcome_type"]),
+            ).fetchone()
+            if not row:
+                raise ValueError(error)
+            outcome = _checked_payload(*row)
+            detail = outcome["detail"]
+            if (detail.get("account_id") != edge["account_id"]
+                    or detail.get("instrument_id") != edge["instrument_id"]
+                    or detail.get("ledger_origin") != edge["ledger_source"]
+                    or detail.get("receipt_digest") != edge["evidence_ref"]):
+                raise ValueError(error)
+        elif (edge["outcome_ref"] != edge["evidence_ref"]
+              or not edge["outcome_ref"].startswith("SBX-F-")):
+            raise ValueError(error)
+
+
+def _pnl_enrichment(base, updated):
+    if (base["outcome"] != "FILL_CONFIRMED" or base["realized_pnl"] is not None
+            or updated["realized_pnl"] is None):
+        return False
+    old_detail = base["detail"]
+    new_detail = updated["detail"]
+    if not isinstance(old_detail, dict) or not isinstance(new_detail, dict):
+        return False
+    if old_detail.get("side") != "SELL":
+        return False
+    try:
+        pnl = Decimal(updated["realized_pnl"])
+        gross, fees, cost = (Decimal(old_detail[k]) for k in ("gross", "fees", "cost_basis"))
+        if not all(v.is_finite() for v in (pnl, gross, fees, cost)) or pnl != gross - fees - cost:
+            return False
+    except (InvalidOperation, KeyError, TypeError):
+        return False
+    allowed = {"realized_pnl", "unknown_fields"}
+    return (
+        {k: v for k, v in base.items() if k not in {"realized_pnl", "detail"}}
+        == {k: v for k, v in updated.items() if k not in {"realized_pnl", "detail"}}
+        and {k: v for k, v in old_detail.items() if k not in allowed}
+        == {k: v for k, v in new_detail.items() if k not in allowed}
+        and old_detail.get("realized_pnl") is None
+        and new_detail.get("realized_pnl") == updated["realized_pnl"]
+        and new_detail.get("unknown_fields", []) == [
+            k for k in old_detail.get("unknown_fields", []) if k != "realized_pnl"
+        ]
+    )
 
 
 @dataclass(frozen=True)
@@ -95,39 +288,61 @@ class KnowledgeStore:
             profile_root=profile,
         )
         self.path = self._profile_store_target
+        self._schema_file = self._schema_version = None
+
+    @contextmanager
+    def try_feedback_projection(self):
+        """Defer optional feedback immediately when another profile operation owns the gate."""
+        gate = self._profile_lease._store_scope_order_lock
+        if not gate.acquire(blocking=False):
+            raise ProfileLeaseError("KNOWLEDGE_FEEDBACK_BUSY", "profile store is busy")
+        try:
+            yield
+        finally:
+            gate.release()
 
     @profile_store_sqlite_commit
-    def _ensure(self) -> None:
-        self._profile_lease.assert_store_path(self.path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _ensure(self):
+        with self._write_connection():
+            pass
+
+    @contextmanager
+    def _write_connection(self):
+        """Inspect the full schema only on first use or after a schema or file change."""
         with closing(self._connect()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS knowledge_lessons ("
-                "lesson_id TEXT PRIMARY KEY, instrument_id TEXT NOT NULL, run_id TEXT NOT NULL, "
-                "action TEXT NOT NULL, created_at TEXT NOT NULL, "
-                "payload TEXT NOT NULL, payload_hash TEXT NOT NULL)"
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_knowledge_instrument "
-                "ON knowledge_lessons(instrument_id, created_at)"
-            )
-            # Outcomes are appended, never updated onto the lesson row: the
-            # lesson text must stay exactly what the team believed at the time.
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS knowledge_outcomes ("
-                "outcome_id TEXT PRIMARY KEY, lesson_id TEXT NOT NULL, outcome TEXT NOT NULL, "
-                "realized_pnl TEXT, resolved_at TEXT NOT NULL, "
-                "payload TEXT NOT NULL, payload_hash TEXT NOT NULL)"
-            )
-            db.commit()
+            stat = self.path.stat()
+            file_key = (stat.st_dev, stat.st_ino)
+            if file_key != self._schema_file:
+                db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA schema_version").fetchone()[0]
+            if file_key != self._schema_file or version != self._schema_version:
+                schema = _schema_rows(db)
+                legacy, current = _known_schemas()
+                if schema != current:
+                    if not schema:
+                        for statement in _LEGACY_DDL:
+                            db.execute(statement)
+                    elif schema != legacy or db.execute(
+                        "SELECT 1 FROM knowledge_outcomes WHERE outcome=? LIMIT 1", (_PNL_FACT,)
+                    ).fetchone():
+                        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_SCHEMA_INVALID")
+                    db.execute(_EDGES_SQL)
+                    db.commit()
+                    db.execute("BEGIN IMMEDIATE")
+                    if _schema_rows(db) != current:
+                        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_SCHEMA_INVALID")
+                    version = db.execute("PRAGMA schema_version").fetchone()[0]
+                self._schema_file = file_key
+                self._schema_version = version
+            yield db
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         self._profile_lease.assert_store_path(self.path)
         assert_owned_directory(self.path.parent)
         assert_sqlite_owned_paths(self.path, allow_missing=not read_only)
         target = self.path.as_uri() + "?mode=ro" if read_only else self.path
-        db = sqlite3.connect(target, uri=read_only)
+        db = sqlite3.connect(target, uri=read_only, timeout=0)
         try:
             assert_sqlite_owned_paths(self.path, allow_missing=False)
             if read_only:
@@ -182,10 +397,9 @@ class KnowledgeStore:
             limitations=_clip_all(limitations),
             created_at=str(created_at),
         )
-        self._ensure()
         payload = json.dumps(asdict(lesson), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         payload_hash = digest(asdict(lesson))
-        with closing(self._connect()) as db:
+        with self._write_connection() as db:
             row = db.execute(
                 "SELECT payload_hash, payload FROM knowledge_lessons WHERE lesson_id=?",
                 (lesson.lesson_id,),
@@ -222,9 +436,10 @@ class KnowledgeStore:
         Legacy callers retain their time-based identity. A producer with an
         original fill identity must use that identity, never the retry clock.
         """
+        if outcome == _PNL_FACT:
+            raise ValueError("KNOWLEDGE_OUTCOME_KIND_RESERVED")
         if outcome_key is not None and (type(outcome_key) is not str or not outcome_key):
             raise ValueError("KNOWLEDGE_OUTCOME_KEY_INVALID")
-        self._ensure()
         record = {
             "outcome_id": "KO-" + digest(
                 {"lesson_id": lesson_id, "outcome_key": outcome_key}
@@ -239,8 +454,7 @@ class KnowledgeStore:
         }
         payload = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         payload_hash = digest(record)
-        with closing(self._connect()) as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write_connection() as db:
             if db.execute(
                 "SELECT 1 FROM knowledge_lessons WHERE lesson_id=?", (lesson_id,),
             ).fetchone() is None:
@@ -251,15 +465,32 @@ class KnowledgeStore:
             ).fetchone()
             if row is not None:
                 if row[0] != payload_hash or row[1] != payload:
-                    raise ValueError(IMMUTABILITY_VIOLATION)
-                return record
+                    base = json.loads(row[1])
+                    if (outcome_key is None or digest(base) != row[0]
+                            or not _pnl_enrichment(base, record)):
+                        raise ValueError(IMMUTABILITY_VIOLATION)
+                    stored = {**record, "outcome_id": _fact_id(record["outcome_id"]), "outcome": _PNL_FACT,
+                              "detail": {"original_outcome_id": record["outcome_id"], "base_hash": row[0],
+                                         "updated_detail": record["detail"]}}
+                    payload = json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    payload_hash = digest(stored)
+                    existing = db.execute("SELECT payload_hash,payload FROM knowledge_outcomes WHERE outcome_id=?",
+                                          (stored["outcome_id"],)).fetchone()
+                    if existing:
+                        if existing != (payload_hash, payload):
+                            raise ValueError(IMMUTABILITY_VIOLATION)
+                        return record
+                else:
+                    return record
+            else:
+                stored = record
             db.execute(
                 "INSERT INTO knowledge_outcomes"
                 "(outcome_id,lesson_id,outcome,realized_pnl,resolved_at,payload,payload_hash)"
                 " VALUES(?,?,?,?,?,?,?)",
                 (
-                    record["outcome_id"], record["lesson_id"], record["outcome"],
-                    record["realized_pnl"], record["resolved_at"], payload, payload_hash,
+                    stored["outcome_id"], stored["lesson_id"], stored["outcome"],
+                    stored["realized_pnl"], stored["resolved_at"], payload, payload_hash,
                 ),
             )
             db.commit()
@@ -307,11 +538,16 @@ class KnowledgeStore:
         if not self.path.is_file():
             return ()
         with closing(self._connect(read_only=True)) as db:
-            rows = db.execute(
-                "SELECT payload FROM knowledge_outcomes WHERE lesson_id=? ORDER BY resolved_at, outcome_id",
+            rows = [_checked_payload(*row) for row in db.execute(
+                "SELECT payload,payload_hash FROM knowledge_outcomes WHERE lesson_id=? ORDER BY resolved_at,outcome_id",
                 (lesson_id,),
-            ).fetchall()
-        return tuple(json.loads(row[0]) for row in rows)
+            )]
+            upgrades = {}
+            for row in rows:
+                if row["outcome"] == _PNL_FACT:
+                    updated = _merge_pnl_fact(db, row)
+                    upgrades[updated["outcome_id"]] = updated
+            return tuple(upgrades.get(row["outcome_id"], row) for row in rows if row["outcome"] != _PNL_FACT)
 
     @profile_store_sqlite_operation
     def recall(
@@ -349,6 +585,107 @@ class KnowledgeStore:
             lesson["outcomes"] = [dict(item) for item in outcomes]
             out.append(lesson)
         return tuple(out)
+
+    def _record_verified_no_effect(
+        self, *, account_id, ledger_source, decision_ref, instrument_id, outcome_ref, evidence_ref,
+        observed_at, weight, window_start, window_end, coverage,
+    ):
+        """Persist the completed phase observation supplied by the verified Paper receipt path."""
+        proof = {"start": window_start, "end": window_end, "coverage": coverage}
+        return self._append_edge(dict(
+            account_id=account_id, ledger_source=ledger_source, decision_ref=decision_ref,
+            instrument_id=instrument_id, outcome_type="NO_EVENT", outcome_ref=outcome_ref,
+            relation="no_effect", evidence_ref=evidence_ref, observed_at=observed_at,
+            weight=weight, decision_action=None, trade_day=None, segment_id=None,
+            window_evidence=json.dumps(proof, sort_keys=True, separators=(",", ":")),
+        ))
+
+    def _record_verified_edge(
+        self, *, account_id, ledger_source, decision_ref, instrument_id, outcome_type,
+        outcome_ref, relation, evidence_ref, observed_at, weight, decision_action=None,
+        trade_day=None, segment_id=None,
+    ):
+        """Called by the ledger owner after walking its persisted receipt references."""
+        return self._append_edge(dict(
+            account_id=account_id, ledger_source=ledger_source, decision_ref=decision_ref,
+            instrument_id=instrument_id, outcome_type=outcome_type, outcome_ref=outcome_ref,
+            relation=relation, evidence_ref=evidence_ref, observed_at=observed_at,
+            weight=weight, decision_action=decision_action, trade_day=trade_day, segment_id=segment_id,
+            window_evidence=None,
+        ))
+
+    @profile_store_sqlite_commit
+    def _append_edge(self, edge):
+        edge.update(edge_id=_edge_id(edge), invalidated_at=None, invalidated_by=None)
+        if type(edge["weight"]) not in (float, int):
+            raise ValueError("KNOWLEDGE_EDGE_WEIGHT_INVALID")
+        edge["weight"] = float(edge["weight"])
+        with self._write_connection() as db:
+            if edge["relation"] == "no_effect":
+                edge["decision_action"] = _lesson_action(db, edge)
+            edge["content_hash"] = digest(edge)
+            _validate_edge(db, edge)
+            prior = db.execute("SELECT * FROM knowledge_edges WHERE edge_id=?", (edge["edge_id"],)).fetchone()
+            if prior:
+                stored = dict(zip(_EDGE_FIELDS, prior))
+                _validate_edge(db, stored)
+                if any(stored[k] != edge[k] for k in _EDGE_FIELDS
+                       if k not in {"invalidated_at", "invalidated_by", "content_hash"}):
+                    raise ValueError(IMMUTABILITY_VIOLATION)
+                return stored
+            db.execute("INSERT INTO knowledge_edges VALUES(" + ",".join("?" for _ in _EDGE_FIELDS) + ")",
+                       tuple(edge[k] for k in _EDGE_FIELDS))
+            db.commit()
+        return edge
+
+    @profile_store_sqlite_commit
+    def invalidate_edge(self, *, account_id, edge_id, invalidated_at, invalidated_by):
+        with self._write_connection() as db:
+            row = db.execute("SELECT * FROM knowledge_edges WHERE edge_id=? AND account_id=?",
+                             (edge_id, account_id)).fetchone()
+            if row is None:
+                raise ValueError("KNOWLEDGE_EDGE_NOT_FOUND")
+            edge = dict(zip(_EDGE_FIELDS, row))
+            _validate_edge(db, edge)
+            if edge["invalidated_at"] is not None:
+                if (edge["invalidated_at"], edge["invalidated_by"]) != (invalidated_at, invalidated_by):
+                    raise ValueError(IMMUTABILITY_VIOLATION)
+                return edge
+            if not invalidated_at:
+                raise ValueError("KNOWLEDGE_EDGE_TIME_INVALID")
+            edge.update(invalidated_at=invalidated_at, invalidated_by=invalidated_by)
+            edge["content_hash"] = digest({k: edge[k] for k in _EDGE_FIELDS[:-1]})
+            _validate_edge(db, edge)
+            db.execute("UPDATE knowledge_edges SET invalidated_at=?,invalidated_by=?,content_hash=? WHERE edge_id=?",
+                       (invalidated_at, invalidated_by, edge["content_hash"], edge_id))
+            db.commit()
+            return edge
+
+    @profile_store_sqlite_operation
+    def causal_graph(self, account_id, instrument_ids=(), include_invalidated=False):
+        edges = []
+        nodes = {}
+        if self.path.is_file():
+            with closing(self._connect(read_only=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='knowledge_edges'").fetchone():
+                    query = "SELECT * FROM knowledge_edges WHERE account_id=?"
+                    params = [account_id]
+                    if instrument_ids:
+                        query += " AND instrument_id IN (" + ",".join("?" for _ in instrument_ids) + ")"
+                        params.extend(instrument_ids)
+                    if not include_invalidated:
+                        query += " AND invalidated_at IS NULL"
+                    for row in db.execute(query + " ORDER BY observed_at DESC, edge_id", params):
+                        edge = dict(zip(_EDGE_FIELDS, row))
+                        _validate_edge(db, edge)
+                        for key, kind, end in (("decision_ref", "decision", "source"), ("outcome_ref", "outcome", "target")):
+                            node_id = "KN-" + digest([account_id, edge["ledger_source"], kind, edge[key],
+                                                       edge["instrument_id"]])[:32]
+                            nodes[node_id] = {"id": node_id, "ref": edge[key], "type": kind,
+                                              "ledger_source": edge["ledger_source"], "instrument_id": edge["instrument_id"]}
+                            edge[end] = node_id
+                        edges.append(edge)
+        return {"nodes": list(nodes.values()), "edges": edges}
 
     def capture_profile_backup_v8_cut_owner_row(
         self, *, snapshot_cut: object, expected_account_id: str,
@@ -656,38 +993,30 @@ __all__ = [
 ]
 
 
+def _schema_rows(db):
+    return tuple(tuple(row) for row in db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY name"
+    ))
+
+
+@lru_cache(maxsize=1)
+def _known_schemas():
+    with closing(sqlite3.connect(":memory:")) as expected_db:
+        for statement in _LEGACY_DDL:
+            expected_db.execute(statement)
+        legacy = _schema_rows(expected_db)
+        expected_db.execute(_EDGES_SQL)
+        return legacy, _schema_rows(expected_db)
+
+
 def verify_profile_backup_connection(db: sqlite3.Connection) -> dict[str, Any]:
-    """Validate immutable knowledge rows without calling ``_ensure``."""
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required = {"knowledge_lessons", "knowledge_outcomes"}
-    if not tables & required:
+    """Validate an exact old or current immutable knowledge store without upgrading it."""
+    schema = _schema_rows(db)
+    if not schema:
         return {"validator_id": "KnowledgeStore.immutable_rows/1", "result": "UNVERIFIED",
                 "detail_code": "PROFILE_BACKUP_LAZY_STORE_UNPROVEN", "facts": {"lesson_count": 0, "outcome_count": 0}}
-    if not required <= tables:
-        raise ValueError("PROFILE_BACKUP_KNOWLEDGE_SCHEMA_INVALID")
-    actual_schema = tuple(tuple(row) for row in db.execute(
-        "SELECT type,name,tbl_name,sql FROM sqlite_master "
-        "WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
-    ))
-    with closing(sqlite3.connect(":memory:")) as expected_db:
-        expected_db.execute(
-            "CREATE TABLE knowledge_lessons ("
-            "lesson_id TEXT PRIMARY KEY, instrument_id TEXT NOT NULL, run_id TEXT NOT NULL, "
-            "action TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL)"
-        )
-        expected_db.execute(
-            "CREATE INDEX idx_knowledge_instrument ON knowledge_lessons(instrument_id, created_at)"
-        )
-        expected_db.execute(
-            "CREATE TABLE knowledge_outcomes ("
-            "outcome_id TEXT PRIMARY KEY, lesson_id TEXT NOT NULL, outcome TEXT NOT NULL, "
-            "realized_pnl TEXT, resolved_at TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL)"
-        )
-        expected_schema = tuple(tuple(row) for row in expected_db.execute(
-            "SELECT type,name,tbl_name,sql FROM sqlite_master "
-            "WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
-        ))
-    if actual_schema != expected_schema:
+    legacy, current = _known_schemas()
+    if schema not in (legacy, current):
         raise ValueError("PROFILE_BACKUP_KNOWLEDGE_SCHEMA_INVALID")
     lessons: set[str] = set()
     for lesson_id, instrument_id, run_id, action, created_at, raw, stored_hash in db.execute(
@@ -727,7 +1056,14 @@ def verify_profile_backup_connection(db: sqlite3.Connection) -> dict[str, Any]:
             or lesson_id not in lessons
         ):
             raise ValueError("PROFILE_BACKUP_KNOWLEDGE_OUTCOME_INVALID")
+        if outcome == _PNL_FACT:
+            if schema != current:
+                raise ValueError("PROFILE_BACKUP_KNOWLEDGE_FACT_INVALID")
+            _merge_pnl_fact(db, payload)
         outcome_count += 1
+    if schema == current:
+        for row in db.execute("SELECT * FROM knowledge_edges"):
+            _validate_edge(db, dict(zip(_EDGE_FIELDS, row)))
     return {"validator_id": "KnowledgeStore.immutable_rows/1", "result": "PASS",
             "detail_code": None,
             "facts": {"lesson_count": len(lessons), "outcome_count": outcome_count,

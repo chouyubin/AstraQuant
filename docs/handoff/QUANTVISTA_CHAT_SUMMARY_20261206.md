@@ -1,10 +1,10 @@
 # QuantVista 对话与交付总结（截至 2026-12-06）
 
-> 这份总结把历史需求、转述数字、已留存验收、隔离实机报告、本地未测改动和仅提案分开记录。历史对话来自 `C:\Users\Administrator\Downloads\conversation_timeline_after_2000.md`；产品状态以本工作树交接文档及发包回执为准。此总结不表示真机、券商或用户账户验收通过。
+> 这份总结把历史需求、转述数字、已留存验收、隔离实机报告、本地未测改动和仅提案分开记录。历史对话来自 `%USERPROFILE%\Downloads\conversation_timeline_after_2000.md`；产品状态以本工作树交接文档及发包回执为准。此总结不表示真机、券商或用户账户验收通过。
 
 ## 当前状态
 
-- 当前工作范围是 `C:\Users\Administrator\aq-wt\route-a-contracts-d307d00`。截至本总结，最近的产品问题是个人微信自然语言查询误走 `TOPIC` 路由，并在没有有效候选时要求用户重新输入证券代码。
+- 当前工作范围是 `<WORKSPACE>`。截至本总结，最近的产品问题是个人微信自然语言查询误走 `TOPIC` 路由，并在没有有效候选时要求用户重新输入证券代码。
 - 工作树已有四文件窄改：`src/aq_next/sandbox_chat_router.py`、`src/aq_next/personal_weixin.py`、`tests/test_local_sandbox_paper.py`、`tests/test_personal_weixin.py`。用户已叫停继续实施；这些改动**没有运行定向测试、没有构建新包，也没有新的发布验收回执**。
 - 最新留存候选包为 `20261206T072617874Z-aa91c21a`，主要处理旧 Paper、沙盒和个人微信共用资料目录时的覆盖升级布局问题。它的隔离升级回执通过，但 `source_freshness=NOT_CHECKED`、`user_paper_uat=NOT_READY`，不能据此宣称用户安装或验收完成。
 - 本轮仅整理文档；没有运行测试、构建、安装、覆盖用户账户或访问真实 `LOCALAPPDATA`。

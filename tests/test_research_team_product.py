@@ -29,7 +29,8 @@ from aq_next.providers.budgeted import (
 )
 from aq_next.providers.openai_compatible import LLMProviderConfig
 from aq_next.research.decision_pipeline import ResearchTask
-from aq_next.research.team import DEFAULT_ROLE_SPECS, ResearchTeamRunner
+from aq_next.research.team import ROLE_SPEC_VERSION, V2_ROLE_SPECS
+from test_research_team_runtime import _bound_runner, _run
 from aq_next.research.team_records import TeamRecordStore
 from aq_next.runtime import ShadowResearchRuntime
 from aq_next.validation_session import create_validation_session
@@ -39,7 +40,7 @@ from aq_next.workbench import Workbench
 INSTRUMENT = "CN.SH.600000"
 NOW = "2026-09-14T18:01:00+08:00"
 DONE = "2026-09-14T18:02:00+08:00"
-REAL_MODEL = "aqn-qwen3-4b-pinned-candidate"
+REAL_MODEL = "source-model@1"
 
 
 # --- fixtures ----------------------------------------------------------------
@@ -63,6 +64,11 @@ def _evidence() -> dict:
          "value": {"reports": [{"period_end": "2026-06-30", "available_at": "2026-08-30T18:01:00+08:00",
                                 "fields": {"revenue": "100.00"}}]}},
     ]
+    entries.append({
+        "evidence_ref": f"news:h:{INSTRUMENT}", "kind": "NEWS_ANNOUNCEMENT", "instrument_id": INSTRUMENT,
+        "value": {"status": "NO_EVENT", "available_at": "2026-09-14T17:59:00+08:00",
+                  "coverage_start": "2026-09-14", "coverage_end": "2026-09-14", "events": []},
+    })
     return {
         "schema": "AQN-RUNTIME-EVIDENCE/0.1",
         "snapshot_ref": "snap:team:product",
@@ -78,7 +84,7 @@ def _task(evidence: dict) -> ResearchTask:
     refs = tuple(entry["evidence_ref"] for entry in evidence["entries"])
     return ResearchTask(
         "t1", evidence["snapshot_ref"], "B@1", (INSTRUMENT,), refs,
-        NOW, "2026-09-15T09:15:00+08:00", "SYNTHETIC",
+        NOW, "2026-09-15T09:15:00+08:00", "SYNTHETIC", decision_schema_version=2,
     )
 
 
@@ -91,7 +97,7 @@ def _team_response(request_id: str, messages: list[dict], response_format: dict)
     role = binding["role_id"]
     first_ref = binding["evidence_refs"][0] if binding["evidence_refs"] else "missing"
     compact = "compact" in response_format["json_schema"]["name"]
-    if role in ("market_analyst", "fundamental_analyst"):
+    if role in ("market_analyst", "fundamental_analyst", "news_announcement_analyst"):
         return json.dumps({
             "role_id": role, "instrument_id": binding["instrument_id"], "direction": "BUY",
             "rationale": f"{role} view", "evidence_refs": [first_ref],
@@ -115,11 +121,13 @@ def _team_response(request_id: str, messages: list[dict], response_format: dict)
         return json.dumps({
             "task_id": binding["task_id"], "snapshot_id": binding["snapshot_id"],
             "strategy_version": binding["strategy_version"],
+            "next_research": {"next_research_delay_seconds": 3600, "reason": "review new evidence"},
             "intents": [
                 {
                     "instrument_id": instrument_id, "action": "BUY", "rationale": "synthesis",
                     "evidence_refs": [binding["evidence_refs"][0]],
                     "counter_evidence_refs": [1], "invalidation_conditions": ["synthesis invalidation"],
+                    "target_weight_bps": 2500,
                 }
                 for instrument_id in binding["instruments"]
             ],
@@ -154,13 +162,11 @@ def _resource_configuration(**overrides) -> dict:
 
 
 def _run_team(profile: Path, *, isolated_profile_lease_factory) -> None:
-    runner = ResearchTeamRunner(record_store=TeamRecordStore(profile, profile_lease=isolated_profile_lease_factory(profile)))
+    store = TeamRecordStore(profile, profile_lease=isolated_profile_lease_factory(profile))
+    fake = _FakeComplete()
+    runner = _bound_runner(store, fake)
     evidence = _evidence()
-    task = _task(evidence)
-    result = runner.run(
-        task=task, evidence=evidence, evidence_refs=task.evidence_refs,
-        complete=_FakeComplete(), now=NOW, completion_clock=lambda: DONE, local_projection=None,
-    )
+    result = _run(runner, fake, evidence, task=_task(evidence))
     runner.finalize_run(result.run_record, "result-abc")
 
 
@@ -185,7 +191,7 @@ def test_resources_enable_the_team_by_default_and_allow_explicit_opt_out(
     )
     try:
         assert resources.research_team_runner is not None
-        assert resources.research_team_runner.role_spec_version == "research-team-roles@1"
+        assert resources.research_team_runner.role_spec_version == ROLE_SPEC_VERSION
         # building resources must not create the team database.
         assert not (profile / "research-team-records.sqlite3").exists()
     finally:
@@ -215,8 +221,8 @@ def test_workbench_reports_honest_empty_team_state_without_records(
     assert team["status"] == "NO_TEAM_RUN_YET"
     assert team["latest_run"] is None
     assert team["roles_latest"] == []
-    assert [spec["role_id"] for spec in team["roles"]] == [spec.role_id for spec in DEFAULT_ROLE_SPECS]
-    assert len(team["roles"]) == 5
+    assert [spec["role_id"] for spec in team["roles"]] == [spec.role_id for spec in V2_ROLE_SPECS]
+    assert len(team["roles"]) == 6
     assert not (profile / "research-team-records.sqlite3").exists()
 
 
@@ -228,7 +234,7 @@ def test_workbench_exposes_persisted_team_run_and_survives_restart(tmp_path: Pat
 
     first = Workbench(profile, profile_lease=profile_lease).status()["research_team"]
     assert first["status"] == "COMPLETED"
-    assert len(first["roles_latest"]) == 5
+    assert len(first["roles_latest"]) == 6
     service = next(record for record in first["roles_latest"] if record["role_id"] == "evidence_service")
     assert service["role_kind"] == "PROGRAM_SERVICE"
     assert service["model_version"] is None
@@ -236,16 +242,16 @@ def test_workbench_exposes_persisted_team_run_and_survives_restart(tmp_path: Pat
     assert first["latest_run"]["task_id"] == "t1"
     # every model role exposes the real receipt model, never a placeholder.
     model_roles = [record for record in first["roles_latest"] if record["role_kind"] == "MODEL"]
-    assert len(model_roles) == 4
+    assert len(model_roles) == 5
     for record in model_roles:
         assert record["model_version"] == REAL_MODEL
         assert record["model_version"] != "budgeted-model"
-        assert record["provider_id"] == "STUB"
+        assert record["provider_id"] == "provider.fixture"
 
     # R7: a fresh workbench restores the same run from persistence.
     second = Workbench(profile, profile_lease=profile_lease).status()["research_team"]
     assert second["latest_run"]["run_id"] == first["latest_run"]["run_id"]
-    assert len(second["roles_latest"]) == 5
+    assert len(second["roles_latest"]) == 6
     assert second["status"] == "COMPLETED"
 
 

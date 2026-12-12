@@ -387,7 +387,7 @@ export function hasNewerEvents(events, latestEventId, options = {}) {
 }
 
 // 研究角色词表（PLAN: role 取自 RESEARCH_ROLE_VIEW/DECISION_PRODUCED payload.roles;
-// 角色名 = research/team.py DEFAULT_ROLE_SPECS 逐字。role 是后端过滤参数, 前端
+// 角色名 = research/team.py V2_ROLE_SPECS 逐字。role 是后端过滤参数, 前端
 // 只透传 id, 不做客户端过滤。）
 export const ROLE_OPTIONS = [
   { value: 'evidence_service', label: '程序证据服务' },

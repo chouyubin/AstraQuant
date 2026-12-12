@@ -25,6 +25,55 @@ import { renderTeam } from './views/team.js';
 import { renderLedger } from './views/ledger.js';
 import { renderSetup, continueInitialPreparation } from './views/setup.js';
 
+const v3Root = document.getElementById('v3-app');
+if (v3Root) {
+  bootWorkbench(v3Root).catch(() => {
+    v3Root.textContent = '工作台加载失败，请刷新页面。';
+  });
+}
+
+async function bootWorkbench(root) {
+  const link = document.createElement('link');
+  let unmountV4;
+  let switching = false;
+  async function switchToClassic() {
+    if (switching) return;
+    switching = true;
+    try {
+      unmountV4?.();
+      link.remove?.();
+      root.classList?.remove('v4-shell');
+      const { mountV3App } = await import('./v3/app_shell.js');
+      mountV3App(root);
+    } catch {
+      root.textContent = '经典界面未能打开，请刷新页面重试。';
+    }
+  }
+  if (typeof window.__AQN_TOKEN !== 'string' || !window.__AQN_TOKEN.trim()) {
+    root.textContent = '页面校验已失效，请刷新后重试。';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = '切换到经典界面 (V3)';
+    button.addEventListener('click', switchToClassic);
+    root.append(button);
+    return;
+  }
+  try {
+    root.textContent = '正在打开工作台…';
+    link.rel = 'stylesheet';
+    link.href = '/assets/v4/v4-app.css';
+    const stylesheet = new Promise((resolve, reject) => {
+      link.onload = resolve;
+      link.onerror = reject;
+      document.head.append(link);
+    });
+    const [app] = await Promise.all([import('/assets/v4/v4-app.js'), stylesheet]);
+    unmountV4 = app.mountV4App(root, window.__AQN_TOKEN, switchToClassic);
+  } catch {
+    await switchToClassic();
+  }
+}
+
 const VIEWS = {
   home: renderHome,
   strategy: renderStrategy,
@@ -349,6 +398,7 @@ function bindShell() {
 }
 
 async function start() {
+  if (v3Root) return;
   const { initTheme } = await import('./state.js');
   initTheme();
   bindShell();

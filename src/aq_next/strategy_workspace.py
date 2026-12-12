@@ -63,7 +63,8 @@ STRATEGY_MESSAGES_PAGE_SIZE = 32
 STRATEGY_MESSAGES_PAGE_MAX = 100
 _STRATEGY_MESSAGES_CURSOR_KEY = secrets.token_bytes(32)
 _HOME_THREAD_PREFIX = "HOME-THREAD-"
-_HOME_THREAD_ID = re.compile(r"HOME-THREAD-[0-9a-f]{32}")
+_HOME_THREAD_PREFIXES = (_HOME_THREAD_PREFIX, "role:")
+_HOME_THREAD_ID = re.compile(r"HOME-THREAD-[0-9a-f]{32}|role:(.{1,256}):(?:assistant|watcher|researcher|reviewer)", re.DOTALL)
 _HOME_THREAD_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS home_threads ("
     "thread_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, title TEXT NOT NULL, "
@@ -1050,12 +1051,12 @@ class StrategyWorkspaceStore:
         assert_owned_directory(self.profile, allow_missing=True)
         assert_sqlite_owned_paths(self.path, allow_missing=True)
 
-    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+    def _connect(self, *, read_only: bool = False, timeout: float = 5) -> sqlite3.Connection:
         self._profile_lease.assert_store_path(self.path)
         assert_owned_directory(self.profile)
         assert_sqlite_owned_paths(self.path, allow_missing=not read_only)
-        db = (sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
-              if read_only else sqlite3.connect(self.path, timeout=5))
+        db = (sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
+              if read_only else sqlite3.connect(self.path, timeout=timeout))
         try:
             assert_sqlite_owned_paths(self.path, allow_missing=False)
             if read_only:
@@ -1818,6 +1819,38 @@ class StrategyWorkspaceStore:
             db.commit()
         return thread
 
+    @profile_store_commit
+    def ensure_role_thread(self, account_id: str, role_key: str, *, title: str | None = None) -> dict[str, Any]:
+        """Return the account's stable continuing conversation for this role."""
+        from aq_next.unified_memory import ROLE_KEYS
+
+        account = _text(account_id, "HOME_CHAT_ACCOUNT_INVALID", maximum=256)
+        if role_key not in ROLE_KEYS:
+            raise StrategyWorkspaceError("HOME_THREAD_NOT_FOUND")
+        session = f"role:{account}:{role_key}"
+        if title is None:
+            title = {"assistant": "助手主会话", "watcher": "盯盘主会话",
+                     "researcher": "研究主会话", "reviewer": "复盘主会话"}[role_key]
+        caption = _text(title, "HOME_THREAD_TITLE_INVALID", maximum=MAX_TITLE)
+        if self.path.is_file():
+            with closing(self._connect(read_only=True)) as db:
+                if self._home_threads_exist(db):
+                    row = db.execute("SELECT * FROM home_threads WHERE thread_id=? AND account_id=?",
+                                     (session, account)).fetchone()
+                    if row is not None:
+                        return dict(row)
+        self._ensure()
+        stamp = _now()
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _HOME_THREAD_SCHEMA:
+                db.execute(statement)
+            db.execute("INSERT INTO home_threads VALUES(?,?,?,NULL,?,?) ON CONFLICT(thread_id) DO NOTHING",
+                       (session, account, caption, stamp, stamp))
+            thread = dict(self._owned_home_thread(db, session, account))
+            db.commit()
+        return thread
+
     @profile_store_operation
     def list_home_threads(self, *, account_id: str) -> list[dict[str, Any]]:
         """Return more recently used threads first, with a read-only legacy entry if owned."""
@@ -1941,28 +1974,36 @@ class StrategyWorkspaceStore:
     @profile_store_operation
     def read_home_thread_memory(self, *, account_id: str, thread_id: str, limit: int = 8) -> dict[str, Any]:
         """A local summary and owned messages after its anchor, or recent messages if unsummarized."""
-        account = _text(account_id, "HOME_CHAT_ACCOUNT_INVALID", maximum=256)
-        session = self._home_thread_id(thread_id)
         if type(limit) is not int or not 1 <= limit <= STRATEGY_MESSAGES_PAGE_MAX:
             raise StrategyWorkspaceError("STRATEGY_MESSAGES_PAGE_REQUEST_INVALID")
+        return self._read_home_thread_memory(account_id, thread_id, limit, timeout=5)
+
+    @profile_store_operation
+    def read_uncompacted_home_thread(self, *, account_id: str, thread_id: str) -> dict[str, Any]:
+        """Take a consistent read of the summary and its entire unsummarized suffix."""
+        return self._read_home_thread_memory(account_id, thread_id, None, timeout=0)
+
+    def _read_home_thread_memory(self, account_id, thread_id, limit, *, timeout):
+        account = _text(account_id, "HOME_CHAT_ACCOUNT_INVALID", maximum=256)
+        session = self._home_thread_id(thread_id)
         if not self.path.is_file():
             raise StrategyWorkspaceError("HOME_THREAD_NOT_FOUND")
-        with closing(self._connect(read_only=True)) as db:
+        with closing(self._connect(read_only=True, timeout=timeout)) as db:
             db.execute("BEGIN")
             self._owned_home_thread(db, session, account)
             memory, boundary = self._home_summary_boundary(db, session, account)
             recent = db.execute(
                 "SELECT * FROM strategy_messages WHERE session_id=? AND " + _HOME_OWNER_SQL
                 + "=? AND rowid>? ORDER BY rowid DESC LIMIT ?",
-                (session, account, boundary, limit + 1),
+                (session, account, boundary, -1 if limit is None else limit + 1),
             ).fetchall()
         return {"summary": memory, "items": [self._message(row) for row in reversed(recent[:limit])],
-                "has_more": len(recent) > limit}
+                 "has_more": limit is not None and len(recent) > limit}
 
     @profile_store_commit
     def save_home_thread_summary(
         self, *, account_id: str, thread_id: str, through_message_id: str,
-        summary: str, expected_revision: int = 0,
+        summary: str, expected_revision: int = 0, timeout: float = 5,
     ) -> dict[str, Any]:
         """Replace a thread's latest local summary by compare-and-swap, never moving its range back."""
         account = _text(account_id, "HOME_CHAT_ACCOUNT_INVALID", maximum=256)
@@ -1973,7 +2014,7 @@ class StrategyWorkspaceStore:
             raise StrategyWorkspaceError("HOME_THREAD_SUMMARY_REVISION_INVALID")
         if not self.path.is_file():
             raise StrategyWorkspaceError("HOME_THREAD_NOT_FOUND")
-        with closing(self._connect()) as db:
+        with closing(self._connect(timeout=timeout)) as db:
             db.execute("BEGIN IMMEDIATE")
             self._owned_home_thread(db, session, account)
             boundary = self._home_summary_message_sequence(db, session, account, through)
@@ -2241,14 +2282,26 @@ class StrategyWorkspaceStore:
         evidence: Mapping[str, Any] | None = None,
         status: str = "COMPLETED",
         request_id: str | None = None,
+        home_account_id: str | None = None,
     ) -> dict[str, Any]:
-        if session_id.startswith(_HOME_THREAD_PREFIX):
+        if home_account_id is None and session_id.startswith(_HOME_THREAD_PREFIXES):
             raise StrategyWorkspaceError("HOME_THREAD_OWNER_REQUIRED")
-        self._ensure()
+        if home_account_id is None:
+            self._ensure()
+        else:
+            self._home_thread_id(session_id)
         with closing(self._connect()) as db:
+            if home_account_id is not None:
+                db.execute("BEGIN IMMEDIATE")
+                self._owned_home_thread(db, session_id, home_account_id)
+                evidence = {**(evidence or {}), "home_conversation": {"account_id": home_account_id}}
             result = self._append_message(db, session_id=session_id, channel=channel, sender_type=sender_type,
                 sender_id=sender_id, sender_name=sender_name, content=content, evidence=evidence,
                 status=status, request_id=request_id)
+            if home_account_id is not None:
+                if result["session_id"] != session_id:
+                    raise StrategyWorkspaceError("HOME_CHAT_RESULT_ACCOUNT_MISMATCH")
+                self._touch_home_thread(db, session_id)
             db.commit()
             return result
 
@@ -2285,7 +2338,7 @@ class StrategyWorkspaceStore:
 
     @profile_store_operation
     def messages(self, *, session_id: str = "default", channel: str | None = None) -> list[dict[str, Any]]:
-        if session_id.startswith(_HOME_THREAD_PREFIX):
+        if session_id.startswith(_HOME_THREAD_PREFIXES):
             raise StrategyWorkspaceError("HOME_THREAD_OWNER_REQUIRED")
         if not self.path.is_file():
             return []
@@ -2519,7 +2572,7 @@ class StrategyWorkspaceStore:
                 row = db.execute("SELECT COALESCE(MAX(rowid),0) FROM strategy_messages").fetchone()
                 through = int(row[0])
             clauses = [
-                "rowid<=?", "session_id NOT GLOB 'HOME-THREAD-*'",
+                "rowid<=?", "session_id NOT GLOB 'HOME-THREAD-*'", "session_id NOT GLOB 'role:*'",
                 "CASE WHEN json_valid(evidence) THEN (json_type(evidence,'$.home_conversation') IS NULL OR "
                 + _HOME_OWNER_SQL + "=?) ELSE 0 END",
             ]
@@ -4275,9 +4328,10 @@ def verify_profile_backup_connection(
     except StrategyWorkspaceError as exc:
         raise ValueError("PROFILE_BACKUP_STRATEGY_PRESET_INVALID") from exc
     thread_owners = dict(db.execute("SELECT thread_id,account_id FROM home_threads")) if thread_schema else {}
-    if any(_HOME_THREAD_ID.fullmatch(thread_id) is None or not account_id
-           for thread_id, account_id in thread_owners.items()):
-        raise ValueError("PROFILE_BACKUP_HOME_THREAD_INVALID")
+    for thread_id, account_id in thread_owners.items():
+        match = _HOME_THREAD_ID.fullmatch(thread_id)
+        if match is None or not account_id or match[1] not in (None, account_id):
+            raise ValueError("PROFILE_BACKUP_HOME_THREAD_INVALID")
     message_count = 0
     for message_id, session, evidence, status in db.execute(
         "SELECT message_id,session_id,evidence,status FROM strategy_messages"
@@ -4288,7 +4342,7 @@ def verify_profile_backup_connection(
             raise ValueError("PROFILE_BACKUP_STRATEGY_MESSAGE_INVALID") from exc
         if not message_id or type(decoded) is not dict or not status:
             raise ValueError("PROFILE_BACKUP_STRATEGY_MESSAGE_INVALID")
-        if session.startswith(_HOME_THREAD_PREFIX):
+        if session.startswith(_HOME_THREAD_PREFIXES):
             home = decoded.get("home_conversation")
             if (session not in thread_owners or type(home) is not dict
                     or home.get("account_id") != thread_owners[session]):

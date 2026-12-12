@@ -12,7 +12,9 @@ from typing import Callable, Mapping
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from aq_next.execution.lot_rules import price_tick_for
+from aq_next.execution.ashare_market_rules import board_daily_price_band
+from aq_next.execution.lot_rules import price_tick_for, quantity_rule_for
+from aq_next.persistence.ledger import LedgerError
 from aq_next.sandbox_calendar import trading_day
 from aq_next.data.personal_research_policy import TENCENT_QUOTE_ENDPOINT
 
@@ -68,6 +70,10 @@ class SandboxExecutionQuote:
         return levels or ((top,) if top is not None else ())
 
 
+class _SilentPoolExecutionQuote(SandboxExecutionQuote):
+    """Local practice capacity at the last trade price."""
+
+
 def _aware(moment: object) -> bool:
     return isinstance(moment, datetime) and moment.utcoffset() is not None
 
@@ -110,11 +116,12 @@ def _valid_level(level: object, symbol: str) -> bool:
 
 
 def _valid_quote(quote: SandboxExecutionQuote) -> bool:
+    reference = isinstance(quote, _SilentPoolExecutionQuote)
     if not (
         isinstance(quote.symbol, str) and _SYMBOL.fullmatch(quote.symbol) is not None
         and isinstance(quote.source, str) and _SOURCE.fullmatch(quote.source) is not None
-        and quote.source.upper() not in _DISPLAY_ONLY_SOURCES
-        and quote.practice_public_l1 == (quote.source in _PUBLIC_SOURCES)
+        and (reference or quote.source.upper() not in _DISPLAY_ONLY_SOURCES)
+        and quote.practice_public_l1 == (reference or quote.source in _PUBLIC_SOURCES)
         and quote.practice_public_l1 == (quote.quote_tier == "PUBLIC_L1_PRACTICE")
         and _aware(quote.as_of) and type(quote.trade_date) is date
         and isinstance(quote.observation_id, str) and 0 < len(quote.observation_id) <= 160
@@ -144,7 +151,62 @@ def _valid_quote(quote: SandboxExecutionQuote) -> bool:
         if any((left.price >= right.price if ascending else left.price <= right.price)
                for left, right in zip(levels, levels[1:])):
             return False
-    return bool(bids or asks) and (not bids or not asks or bids[0].price < asks[0].price)
+    return bool(bids or asks) and (not bids or not asks or bids[0].price < asks[0].price
+                                  or reference and bids[0] == asks[0])
+
+
+def quote_from_silent_pool(symbol: str, pool_result: Mapping, *, now: datetime | None = None) -> SandboxExecutionQuote | None:
+    """Project a last trade into one simulated lot per available side."""
+    if (pool_result.get("ok") is not True or not _SYMBOL.fullmatch(symbol)
+            or pool_result.get("symbol", symbol) != symbol):
+        return None
+    try:
+        price = Decimal(str(pool_result.get("price")))
+        observed = pool_result.get("observed_at")
+        as_of = observed if isinstance(observed, datetime) else datetime.fromisoformat(observed)
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if not _aware(as_of) or not _valid_price(price, symbol):
+        return None
+    as_of = as_of.astimezone(_SHANGHAI)
+    session = _continuous_session(as_of)
+    if session is None or (now is not None and (not _aware(now)
+                           or not timedelta(0) <= now - as_of <= _MAX_QUOTE_AGE
+                           or _continuous_session(now.astimezone(_SHANGHAI)) != session)):
+        return None
+    prices = {}
+    for key in ("prev_close", "limit_up_price", "limit_down_price", "day_high", "day_low"):
+        try:
+            value = Decimal(str(pool_result[key])) if pool_result.get(key) is not None else None
+        except InvalidOperation:
+            return None
+        if value is not None:
+            if not _valid_price(value, symbol):
+                return None
+            prices[key] = value
+    name = str(pool_result.get("name") or "").strip().upper()
+    status = pool_result.get("security_status")
+    if status is None:
+        status = "DELISTING_RISK" if name.startswith("*ST") else "ST" if name.startswith("ST") else None
+    if status not in (None, "NORMAL", "ST", "DELISTING_RISK"):
+        return None
+    try:
+        rule = quantity_rule_for(symbol, as_of.date().isoformat(), sandbox=True)
+    except LedgerError:
+        return None
+    band = (board_daily_price_band(prices["prev_close"], rule.board, as_of.date().isoformat(),
+                                   status or "NORMAL", tick=price_tick_for(symbol)) if "prev_close" in prices else None)
+    lower = prices.get("limit_down_price", band.minimum if band else None)
+    upper = prices.get("limit_up_price", band.maximum if band else None)
+    if (lower is not None and price < lower) or (upper is not None and price > upper):
+        return None
+    level = SandboxExecutionLevel(price, rule.buy_minimum)
+    quote = _SilentPoolExecutionQuote(
+        symbol, pool_result.get("source"), as_of, as_of.date(), session, f"last:{as_of.isoformat()}",
+        bid=level if price != lower else None, ask=level if price != upper else None,
+        practice_public_l1=True, quote_tier="PUBLIC_L1_PRACTICE", security_status=status, **prices,
+    )
+    return quote if _valid_quote(quote) else None
 
 
 def _read_level(raw: object, symbol: str) -> SandboxExecutionLevel | None:
@@ -283,13 +345,17 @@ def _fetch_public_book(provider: str, ticker: str) -> str:
     return raw.decode("gb18030")
 
 
-def _public_quote(provider: str, symbol: str, ticker: str, body: str) -> SandboxExecutionQuote | None:
+def _public_quote_fields(provider: str, ticker: str, body: str) -> list[str] | None:
     assignment = ("v_" if provider == "TENCENT" else r"var\s+hq_str_") + ticker
     match = re.fullmatch(rf'\s*{assignment}="([^"\r\n]+)";?\s*', body)
-    if not match:
+    return match[1].split("~" if provider == "TENCENT" else ",") if match else None
+
+
+def _public_quote(provider: str, symbol: str, ticker: str, body: str) -> SandboxExecutionQuote | None:
+    fields = _public_quote_fields(provider, ticker, body)
+    if not fields:
         return None
     if provider == "TENCENT":
-        fields = match[1].split("~")
         if fields[2] != symbol[:6]:
             return None
         moment = datetime.strptime(fields[30], "%Y%m%d%H%M%S")
@@ -300,7 +366,6 @@ def _public_quote(provider: str, symbol: str, ticker: str, body: str) -> Sandbox
         name = fields[1]
         multiplier = 100
     else:
-        fields = match[1].split(",")
         moment = datetime.strptime(f"{fields[30]} {fields[31]}", "%Y-%m-%d %H:%M:%S")
         bid_pairs = [(fields[i + 1], fields[i]) for i in range(10, 20, 2)]
         ask_pairs = [(fields[i + 1], fields[i]) for i in range(20, 30, 2)]
@@ -337,7 +402,7 @@ def select_execution_quote(
     profile_root: Path, symbol: str, *, now: datetime, mode: str, allow_network: bool,
     bridge_fetcher: Callable | None = None, commercial_fetcher: Callable | None = None,
     commercial_snapshot: SandboxExecutionQuote | None = None, public_fetcher: Callable | None = None,
-    clock: Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None, silent_quote_fetcher: Callable | None = None,
 ) -> SandboxExecutionQuote | None:
     """Use the first fresh profile bridge, entitled adapter, or sandbox practice book."""
     if not _SYMBOL.fullmatch(symbol) or not exchange_session_open(now, profile_root):
@@ -372,6 +437,13 @@ def select_execution_quote(
                 return quote
         except (OSError, HTTPException, ValueError, InvalidOperation, IndexError):
             continue
+    if silent_quote_fetcher is not None:
+        def usable(result):
+            return eligible(quote_from_silent_pool(symbol, result))
+
+        quote = quote_from_silent_pool(symbol, silent_quote_fetcher(symbol, accept=usable))
+        if eligible(quote):
+            return quote
     return None
 
 

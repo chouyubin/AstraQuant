@@ -1070,16 +1070,32 @@ def stable_blocker(value: object, *, fallback: str = "HOME_CONVERSATION_UNAVAILA
     return value if isinstance(value, str) and _REASON.fullmatch(value) else fallback
 
 
+_SECRET_FIELD = r"(?:api[_ -]?key|passw(?:or)?d|secret|token|authorization|cookie|credentials?|密码|口令|密钥|私钥|令牌)"
 _HOME_CONTEXT_SECRET = re.compile(
-    r"(?i)(?:bearer\s+\S+|(?:api[_ -]?key|password|secret|token)\s*[:=]\s*\S+|sk-[A-Za-z0-9_-]{16,})"
+    rf"(?i)(?:bearer\s+\S+|{_SECRET_FIELD}['\"]?\s*(?:[:：=]|是|为|叫做?|\bis\b)\s*\S+|(?:密码|口令|password|passwd)\s+\S+|sk-[A-Za-z0-9_-]{{16,}})"
 )
+_SENSITIVE_KEY = re.compile(rf"(?:^|[_ -]|(?<=[a-z])(?=(?-i:[A-Z]))){_SECRET_FIELD}$", re.I)
 _HOME_CONTEXT_SYNTHETIC = {"SYNTHETIC", "TEST_SERVER", "REMOTE_TEST_SERVICE"}
 
 
 def contains_sensitive_home_text(value: object) -> bool:
     """Identify credential-like text before it enters Home chat or its context."""
 
-    return type(value) is str and _HOME_CONTEXT_SECRET.search(value) is not None
+    if isinstance(value, Mapping):
+        return any(_SENSITIVE_KEY.search(str(key).strip()) or contains_sensitive_home_text(item)
+                   for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_sensitive_home_text(item) for item in value)
+    return isinstance(value, str) and _HOME_CONTEXT_SECRET.search(value) is not None
+
+
+def redact_home_data(value):
+    if isinstance(value, Mapping):
+        return {key: redact_home_data(item) for key, item in value.items()
+                if not _SENSITIVE_KEY.search(str(key).strip())}
+    if isinstance(value, (list, tuple)):
+        return [redact_home_data(item) for item in value]
+    return "[敏感内容已省略]" if contains_sensitive_home_text(value) else value
 
 
 def _home_context_text(value: object, maximum: int = 128) -> str | None:

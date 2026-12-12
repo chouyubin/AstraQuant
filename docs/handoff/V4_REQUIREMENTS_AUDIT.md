@@ -4,7 +4,7 @@
 
 ## 一、范围与判定
 
-- 需求来源为用户提供的 [20:00 后会话时间线](<C:/Users/Administrator/Downloads/conversation_timeline_after_2000.md>)。以 21:23–21:45 的八项决策和思考深度追加、23:33–23:43 的多场景全页面补充、23:56 的交接为主。时间线明确有截断处，同时对照 [V4 设计](<C:/Users/Administrator/.gemini/antigravity/brain/e9bd4cb6-f7c2-47fb-8122-f93178613bde/sandbox_team_v4_design.md>)、[续接任务](<C:/Users/Administrator/.gemini/antigravity/brain/e9bd4cb6-f7c2-47fb-8122-f93178613bde/scratch/codex_v4_remaining_prompt.md>)、[全场景任务](<C:/Users/Administrator/.gemini/antigravity/brain/e9bd4cb6-f7c2-47fb-8122-f93178613bde/scratch/codex_v4_full_scenarios_prompt.md>)。这些文件用作需求记录。
+- 需求来源为用户提供的 20:00 后会话时间线（内部资料）。以 21:23–21:45 的八项决策和思考深度追加、23:33–23:43 的多场景全页面补充、23:56 的交接为主。时间线明确有截断处，同时对照 V4 设计（内部资料）、续接任务（内部资料）、全场景任务（内部资料）。这些文件用作需求记录。
 - 全项目边界按 [产品方向](../planning/PRODUCT_DIRECTION_20261201.md)、[交付验收](../delivery/ACCEPTANCE.md)、[当前交接](CURRENT_STATE.md) 和 [后续事项](NEXT_STEPS.md) 判定。旧交付验收中的拒绝码按各自日期与账户归档，当前 QA 未验证消除该拒绝。
 - **已通过**表示有针对性结果，括号说明属于受控测试、真实来源抽样、源码 Chromium 或冻结宿主。**待验收**表示可指认实现，缺对应场景的合格证据。**部分实现**表示需求有可用路径且存在具体功能缺口。**未实现**表示缺少要求的执行分支。**明确排除**表示需求、产品边界或本轮隔离条件明确排除。
 - 合并回归记录为 Node 102/102、Pytest 124/124，指交接列出的候选套件。指定 V4 后端 66 项为首轮 64 项加修复后单独两项，指定前端 25/25。模型目录旧断言单项已修复并通过。这些数据不相加。源码 Edge Chromium 最终通过 7 个场景，其中推理服务为受控模型。公网名称联想抽样与模型推理是独立证据。此次审计读取已有证据，未新增运行结果。 [当前状态](CURRENT_STATE.md) · [浏览器回执](../../dist/qa-20261204T164509414Z-b0aa864b/acceptance/v4_live_receipt.json)

@@ -23,7 +23,7 @@ from aq_next.paper_bootstrap import (
 )
 from aq_next.persistence.profile_lease import ProfileLease
 from aq_next.providers.settings import LLMSettingsStore
-from aq_next.research.team_binding import MODEL_ROLE_IDS
+from aq_next.research.team_binding import MODEL_ROLE_IDS, ROLE_SPEC_VERSION
 
 
 def _save_model(profile, lease) -> None:
@@ -318,7 +318,7 @@ def test_daily_derive_requires_a_current_model_route(tmp_path):
         ("strategy_version", "browser-strategy@1"),
         ("model_provider_id", "browser-provider"),
         ("team_role_routes", []),
-        ("research_team_role_spec_version", "research-team-roles@1"),
+        ("research_team_role_spec_version", ROLE_SPEC_VERSION),
         ("daily_bar_source_provider_contract_ids", []),
         ("daily_execution_bundle", {}),
         ("policy_digest", "a" * 64),

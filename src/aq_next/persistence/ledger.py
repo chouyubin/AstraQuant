@@ -2992,7 +2992,10 @@ def _validate_partial_progress_order(order):
     running_lines = {}
     previous_line_ids = None
     for fill in fills:
-        if type(fill) is not dict or set(fill) != fill_keys:
+        if type(fill) is not dict or not (
+            set(fill) == fill_keys
+            or terms.get("side") == "SELL" and set(fill) == fill_keys | {"realized_pnl"}
+        ):
             raise LedgerError("PARTIAL_FILL_RECORDS_INVALID")
         try:
             price = money(fill["price"])
@@ -3024,6 +3027,7 @@ def _validate_partial_progress_order(order):
             or gross != price * quantity
             or cost_basis < 0
             or terms.get("side") == "BUY" and cost_basis != 0
+            or "realized_pnl" in fill and fill["realized_pnl"] != _signed_money_text(gross - fees - cost_basis)
             or type(delta_lines_raw) is not dict or delta_lines is None
             or len(delta_lines) != len(delta_lines_raw)
             or type(cumulative_lines_raw) is not dict or fill_cumulative_lines is None
@@ -7302,6 +7306,10 @@ class PaperLedgerStore:
                         "evidence": projected,
                         "confirmed_at": confirmed_at,
                     }
+                    if terms.side == "SELL" and "realized_pnl" in actual_fill:
+                        pnl = _signed_money_text(gross - fee_delta - cost_basis)
+                        fill["realized_pnl"] = pnl
+                        expected_result["realized_pnl"] = pnl
                 if expected_terminal is not None:
                     remainder = expected_progress["remaining_quantity"]
                     if remainder != expected_terminal["cancelled_quantity"]:
@@ -7535,6 +7543,7 @@ class PaperLedgerStore:
                 and money(fill.get("gross")) == gross
                 and money(fill.get("fees")) == fee
                 and money(fill.get("cost_basis")) == cost_basis
+                and fill.get("realized_pnl") == result.get("realized_pnl")
                 and fill.get("fee_lines") == result.get("fee_lines")
                 and fill.get("cumulative_quantity") == result.get("filled_quantity")
                 and money(fill.get("cumulative_gross")) == cumulative_gross
@@ -7680,16 +7689,18 @@ class PaperLedgerStore:
     def _verify_partial_lot_projection(state, command_history):
         """Replay admitted fills through the Ledger's own FIFO lot mutators.
 
-        This expensive projection runs only for a ledger containing /6 orders.
-        It uses commands already verified against the audit chain, in audit
-        sequence order, so a final aggregate cost cannot hide redistribution
-        between individual lots.
+        Replay /6 orders and completed PAPER_DEFAULT sales in audit sequence.
+        A final aggregate cost can otherwise hide redistribution between lots.
         """
         partial_orders = {
             order_id for order_id, order in state.get("orders", {}).items()
             if type(order.get("fill_progress")) is dict
         }
-        if not partial_orders:
+        if not partial_orders and not (state.get("origin") == "PAPER_DEFAULT" and any(
+            order.get("state") == "FILLED" and order["terms"]["side"] == "SELL"
+            and ("cost_basis" in order["result"] or "realized_pnl" in order["result"])
+            for order in state["orders"].values()
+        )):
             return
 
         projected = {"lots": [], "orders": {}}
@@ -7843,6 +7854,34 @@ class PaperLedgerStore:
                             invalid()
                     projected_fill_counts[order_id] = len(fills)
                 elif result is not None and fill_quantity != 0:
+                    if (action == "CONFIRM" and receipt.get("state") == "NO_EVENT"
+                            and type(result) is dict and result.get("reason") == "CLOSED_NO_EVENT"):
+                        # The /6 owner closes a proven empty window without a
+                        # fill_quantity field. It must not alter FIFO costs.
+                        evidence = payload.get("evidence")
+                        actual = state["orders"][order_id]
+                        if (type(evidence) is not dict or set(result) != {
+                                "reason", "simulation_closeout_policy_id", "settle_by", "confirmed_at"
+                        }):
+                            invalid()
+                        try:
+                            start, end = instant(evidence["coverage_start"]), instant(evidence["coverage_end"])
+                            available, confirmed = instant(evidence["available_at"]), instant(result["confirmed_at"])
+                        except (KeyError, TypeError, ValueError, LedgerError):
+                            invalid()
+                        if not (terms.simulation_closeout_policy_id == PAPER_SIMULATED_PARTIAL_COMMIT_DEADLINE
+                                and not fills and not progress["event_observations"]
+                                and actual["result"] == result and actual["fill_progress"] == progress
+                                and result.get("simulation_closeout_policy_id") == terms.simulation_closeout_policy_id
+                                and result.get("settle_by") == terms.settle_by
+                                and evidence.get("kind") == "NO_EVENT" and evidence.get("order_id") == order_id
+                                and evidence.get("execution_policy_digest") == actual["execution_policy_digest"]
+                                and evidence.get("timing_policy_id") == terms.timing_policy_id
+                                and start == instant(actual["accepted_at"]) and end == instant(actual["freeze_at"])
+                                and end <= available <= confirmed < instant(terms.settle_by)):
+                            invalid()
+                        close_order(order_id, "NO_EVENT", partial_terminal=True)
+                        continue
                     # A verified /9 or /13 terminal proof closes a remainder
                     # without making another financial fill. Its typed result
                     # deliberately carries no quantity/gross/fee fields.
@@ -7872,7 +7911,14 @@ class PaperLedgerStore:
                     )
                 else:
                     try:
-                        _apply_full_sell_lots(projected, order, terms)
+                        cost = _apply_full_sell_lots(projected, order, terms)
+                        if state["orders"][order_id]["result"] != result:
+                            invalid()
+                        if "cost_basis" in result or "realized_pnl" in result:
+                            if (result.get("cost_basis") != _money_text(cost)
+                                    or result.get("realized_pnl") != _signed_money_text(
+                                        money(result["gross"]) - money(result["fees"]) - cost)):
+                                invalid()
                     except (KeyError, TypeError, ValueError, ArithmeticError, LedgerError, StopIteration):
                         invalid()
                 order["state"] = "FILLED"
@@ -12101,9 +12147,8 @@ class PaperLedgerStore:
             # later fee prefixes; negative proceeds consume the same reserve.
             state["cash"] = _money_text(money(state["cash"]) + cash_delta)
             order["reserved_cash"] = _money_text(next_reserve)
-            state["realized_pnl"] = _signed_money_text(
-                Decimal(state["realized_pnl"]) + gross - fee_delta - cost_basis
-            )
+            fill_pnl = gross - fee_delta - cost_basis
+            state["realized_pnl"] = _signed_money_text(Decimal(state["realized_pnl"]) + fill_pnl)
 
         remaining_quantity = progress["remaining_quantity"] - fill_quantity
         progress["filled_quantity"] = cumulative_quantity
@@ -12128,6 +12173,8 @@ class PaperLedgerStore:
             "available_at": instant(evidence["available_at"]).isoformat(),
             "confirmed_at": reading.upper.isoformat(),
         }
+        if terms.side == "SELL" and state["origin"] == "PAPER_DEFAULT":
+            fill["realized_pnl"] = _signed_money_text(fill_pnl)
         progress["fills"].append(fill)
         order_state = "FILLED" if remaining_quantity == 0 else "PARTIALLY_FILLED"
         order["state"] = order_state
@@ -12152,6 +12199,8 @@ class PaperLedgerStore:
             "evidence": evidence,
             "confirmed_at": reading.upper.isoformat(),
         }
+        if "realized_pnl" in fill:
+            result["realized_pnl"] = fill["realized_pnl"]
         if daily:
             from aq_next.persistence.daily_open_ledger import close_daily_remainder
             return close_daily_remainder(order, result)
@@ -13162,7 +13211,10 @@ class PaperLedgerStore:
                     else:
                         cost = _apply_full_sell_lots(s, o, t)
                         s["cash"] = str(money(s["cash"]) + gross - fee)
-                        s["realized_pnl"] = str(Decimal(s["realized_pnl"]) + gross - fee - cost)
+                        fill_pnl = gross - fee - cost
+                        if s["origin"] == "PAPER_DEFAULT":
+                            result.update(cost_basis=_money_text(cost), realized_pnl=_signed_money_text(fill_pnl))
+                        s["realized_pnl"] = str(Decimal(s["realized_pnl"]) + fill_pnl)
             else:
                 raise LedgerError("INVALID_EVENT_KIND")
             result.update(evidence=evidence, confirmed_at=reading.upper.isoformat())

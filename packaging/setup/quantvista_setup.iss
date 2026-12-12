@@ -174,13 +174,14 @@ begin
   if Result then Value := Copy(Line, Length(Key) + 2, Length(Line));
 end;
 
-function ReadNativeSupport(FileName: String; ExitCode: Integer): String;
+function ReadNativeSupport(FileName: String; ExitCode: Integer; var ValidatedPrepareReason: String): String;
 var
   Size, HelperCode: Integer;
   Lines: TArrayOfString;
   Status, Stage, ErrorCode, Rollback, Identity, BuildId, ManifestHash, PackageHash,
     LicenseHash, EnvironmentHash, HelperExit, PrepareReason, PrepareDetail, TargetReason: String;
 begin
+  ValidatedPrepareReason := '';
   Result := 'native_receipt=UNAVAILABLE';
   if FileName = '' then Exit;
   Result := 'native_receipt=MISSING';
@@ -296,6 +297,7 @@ begin
       Result := Result + #13#10 + 'native_prepare_detail=' + PrepareDetail;
     if TargetReason <> '' then
       Result := Result + #13#10 + 'native_target_reason=' + TargetReason;
+    ValidatedPrepareReason := PrepareReason;
   except
     Result := 'native_receipt=INVALID';
   end;
@@ -416,7 +418,7 @@ var
   InstallerExe: String;
   Arguments: String;
   SupportResultFile: String;
-  NativeDetails: String;
+  NativeDetails, PrepareReason: String;
   ResultCode: Integer;
   IsUpgrade: Boolean;
 begin
@@ -550,17 +552,17 @@ begin
   end;
   if ResultCode <> 0 then
   begin
-    NativeDetails := ReadNativeSupport(SupportResultFile, ResultCode);
+    NativeDetails := ReadNativeSupport(SupportResultFile, ResultCode, PrepareReason);
     if Pos(#13#10 + 'native_prepare_reason=PREASSEMBLY_SOURCE_LAYOUT_UNVERIFIED', NativeDetails) > 0 then
       Result := '升级前备份无法识别现有资料布局，文件尚未切换，请保留原资料并提供下方诊断。' + #13#10 +
         'PREASSEMBLY_SOURCE_LAYOUT_UNVERIFIED' + PreassemblyLayoutHint(NativeDetails)
-    else if (Pos('native_prepare_reason=LEGACY_ASSEMBLED_UPGRADE_SOURCE_BUSY_OR_UNSAFE', NativeDetails) > 0) or
-        (Pos('native_prepare_reason=LEGACY_ASSEMBLED_UPGRADE_SOURCE_CHANGED', NativeDetails) > 0) or
-        (Pos('native_prepare_reason=LEGACY_ASSEMBLED_UPGRADE_CONTENT_CHANGED', NativeDetails) > 0) or
-        (Pos('native_prepare_reason=LEGACY_ASSEMBLED_UPGRADE_SQLITE_VIEW_BUSY', NativeDetails) > 0) then
-      Result := '旧账户文件正在使用、发生变化或无法取得稳定的只读快照。请从托盘安全退出 QuantVista，停止写入该资料的同步程序，再重试。'
-    else if Pos('native_prepare_reason=LEGACY_ASSEMBLED_UPGRADE_SIZE_LIMIT', NativeDetails) > 0 then
-      Result := '旧账户资料超过本版自动备份容量或文件数上限。请保留资料并提供下方诊断。'
+    else if SupportEnum(PrepareReason, 'LEGACY_ASSEMBLED_UPGRADE_SOURCE_BUSY_OR_UNSAFE|' +
+        'LEGACY_ASSEMBLED_UPGRADE_SOURCE_CHANGED|LEGACY_ASSEMBLED_UPGRADE_CONTENT_CHANGED|' +
+        'LEGACY_ASSEMBLED_UPGRADE_SQLITE_VIEW_BUSY') then
+      Result := '旧账户文件正在使用、发生变化或无法取得稳定的只读快照。请从托盘安全退出 QuantVista，停止写入该资料的同步程序，再重试。' + #13#10 +
+        PrepareReason
+    else if PrepareReason = 'LEGACY_ASSEMBLED_UPGRADE_SIZE_LIMIT' then
+      Result := '旧账户资料超过本版自动备份容量或文件数上限。请保留资料并提供下方诊断。' + #13#10 + PrepareReason
     else
       Result := InstallTargetHint(NativeDetails);
     if Result = '' then

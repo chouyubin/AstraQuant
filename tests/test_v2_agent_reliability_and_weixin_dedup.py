@@ -29,6 +29,8 @@ FRIDAY = datetime(2026, 12, 4, 9, 50, tzinfo=SHANGHAI)
 
 
 class _FakePingAn:
+    observed_at = None
+
     def query_hot_stocks(self):
         return {
             "items": [
@@ -42,7 +44,7 @@ class _FakePingAn:
         prices = {"600519.SH": 1500.00, "002023.SZ": 10.20, "000001.SZ": 11.50}
         return {
             "items": [
-                {"code": sym, "price": prices[sym]}
+                {"code": sym, "price": prices[sym], "source": "平安证券", "observed_at": self.observed_at or datetime.now(SHANGHAI).isoformat()}
                 for sym in symbols if sym in prices
             ]
         }
@@ -336,7 +338,16 @@ def test_desktop_run_now_still_pushes_single_weixin_notification(tmp_path):
 # ---------------------------------------------------------------------------
 # 4. Structured sink tool submit_screening_candidates (never buys AVOID stock!)
 # ---------------------------------------------------------------------------
-def test_structured_sink_picks_explicit_buy_and_ignores_rejected_first_symbol(tmp_path):
+def test_structured_sink_picks_explicit_buy_and_ignores_rejected_first_symbol(tmp_path, monkeypatch):
+    from aq_next.data import freshness
+
+    class MarketClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return FRIDAY.astimezone(tz)
+
+    monkeypatch.setattr(freshness, "datetime", MarketClock)
+    monkeypatch.setattr(_FakePingAn, "observed_at", FRIDAY.isoformat())
     store = LocalSandboxStore(tmp_path)
     store.enable(initial_cash="100000.00")
     team = SandboxMultiAgentStore(tmp_path, store.account_id)
@@ -383,6 +394,7 @@ def test_structured_sink_picks_explicit_buy_and_ignores_rejected_first_symbol(tm
     res = manage_scheduled_tasks(
         team, {"action": "run_now", "task_id": task["task_id"]},
         run_agent=run_agent, sandbox_store=store, origin_channel="desktop", now=FRIDAY,
+        quote_fetcher=lambda symbol: {"symbol": symbol, "last_price": "10.20", "source": "fixture", "as_of": FRIDAY.isoformat()},
     )
     assert res["ok"] is True
     assert res["tier_outcome"]["status"] == "COOLDOWN_PENDING"
@@ -497,6 +509,11 @@ def test_weixin_bare_run_now_single_bubble_cooldown_intercept_and_ordinal_follow
                 )
 
             monkeypatch.setattr(wb, "_run_scheduled_research", fake_scheduled_research)
+            observed_at = datetime.now(SHANGHAI).isoformat()
+            monkeypatch.setattr(_FakePingAn, "observed_at", observed_at)
+            monkeypatch.setattr("aq_next.sandbox_execution_quote.read_profile_execution_quote",
+                                lambda _, symbol: {"symbol": symbol, "last_price": "10.20", "source": "TEST_ORDER_BOOK",
+                                                   "as_of": observed_at})
 
             # Exact Weixin flow from user screenshot!
             q1 = send("m1", "再做一个自动化任务，每天早盘九点五十分帮我找3支适合短线买入的股票，发到微信这里")
@@ -515,7 +532,7 @@ def test_weixin_bare_run_now_single_bubble_cooldown_intercept_and_ordinal_follow
 
             # CRITICAL: Weixin outbox poll MUST NOT send a duplicate TASKRUN or COOLDOWN bubble!
             deliveries = bridge("poll")["deliveries"]
-            dup_ids = [d["id"] for d in deliveries if d["id"].startswith(("TASKRUN-", "COOLDOWN-"))]
+            dup_ids = [d["id"] for d in deliveries if d["id"].startswith(("TASKRUN-", "COOLDOWN-", "ASYNC-TASKRUN-"))]
             assert dup_ids == [], f"Unexpected duplicate Weixin bubbles: {deliveries}"
 
             # Bare "取消" immediately intercepts the cooldown registered by synchronous run_now!
@@ -566,6 +583,8 @@ def test_background_tier3_scheduled_run_emits_single_merged_weixin_bubble(tmp_pa
 
             runs = run_due_scheduled_tasks(
                 team, now=FRIDAY, sandbox_store=store,
+                quote_fetcher=lambda symbol: {"symbol": symbol, "last_price": "10.20", "source": "TEST_ORDER_BOOK",
+                                              "as_of": FRIDAY.isoformat()},
                 run_agent=lambda _: {
                     "reply": "候选：海特高新 002023.SZ 10.20 元",
                     "verified_symbols": ["002023.SZ"],
@@ -612,6 +631,7 @@ def test_tier4_manual_run_now_steps_down_to_cooldown_for_safety(tmp_path):
             "screening_candidates": [{"symbol": "002023.SZ", "action": "BUY", "reason": "突破"}],
         },
         sandbox_store=store, now=FRIDAY,
+        quote_fetcher=lambda symbol: {"symbol": symbol, "last_price": "10.00", "source": "fixture", "as_of": FRIDAY.isoformat()},
     )
     assert res["tier_outcome"]["status"] == "COOLDOWN_PENDING"
     assert "手动试跑已自动降级为冷静期保护" in res["summary"]

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+import time
 import uuid
 import zipfile
 
@@ -23,13 +24,14 @@ from aq_next.persistence.path_guard import PathGuardError, assert_owned_director
 from aq_next.persistence.preassembly_upgrade import (
     REFERENCE, PreassemblyUpgradeDetail, PreassemblyUpgradeError,
     _QUOTE_AUTHORIZATION, _QUOTE_AUTHORIZATION_TEMP, _QUOTE_DIR, _QUOTE_SNAPSHOTS, _QUOTE_SNAPSHOT_FILE,
-    _STORE, _binding, _history, _history_fence, _qa_safe_rel, _root, _weixin_layout,
+    _RETRY_DELAYS, _STORE, _binding, _history, _history_fence, _qa_safe_rel, _root, _weixin_layout,
 )
 from aq_next.persistence.profile_lease import CHILD_FAMILY_FILE_NAME, LOCK_FILE_NAME, ProfileLease
 from aq_next.personal_weixin import _protect_directory
 from aq_next.providers.secret_store import _crypt
 
 _SCHEMA = "AQN-LEGACY-ASSEMBLED-INPLACE-UPGRADE/1"
+_WEIXIN_CACHE_RULES = {"weixin_cache_rules": 2}
 _MAGIC = b"AQNLEGACY1\x00"
 _MAX_BYTES = 512 * 1024 * 1024
 _MAX_MANIFEST = 12 * 1024 * 1024
@@ -39,6 +41,11 @@ _CORE = frozenset({
     SCHEDULER_ANCHOR_NAME,
 })
 _SIDECARS = ("-wal", "-shm", "-journal")
+# SQLite rebuilds the WAL index in the private view. The archive keeps the original SHM.
+_VIEW_SIDECARS = ("-wal", "-journal")
+_SNAPSHOT_RETRY_CODES = frozenset("LEGACY_ASSEMBLED_UPGRADE_" + reason for reason in (
+    "SOURCE_BUSY_OR_UNSAFE", "SOURCE_CHANGED", "CONTENT_CHANGED", "SQLITE_VIEW_BUSY",
+))
 _EXCLUDED_FILES = frozenset({LOCK_FILE_NAME, CHILD_FAMILY_FILE_NAME})
 _EXCLUDED_DIRS = frozenset({"webview2-user-data", "personal-weixin/runtime-tools"})
 _BLOCKED = frozenset({"paper-profile.json", "restore_pending.json", "aqn-profile-transfer.json"})
@@ -80,18 +87,20 @@ def _is_excluded_cache_dir(key: str) -> bool:
     return key in _EXCLUDED_DIRS or _weixin_layout(key) == "cache_directory"
 
 
-def _is_excluded_cache_file(key: str) -> bool:
-    return _weixin_layout(key) == "cache_file"
+def _is_excluded_cache_file(key: str, *, legacy_cache_rules: bool) -> bool:
+    return _weixin_layout(key, legacy_cache_rules=legacy_cache_rules) == "cache_file"
 
 
-def _under_excluded_cache(key: str) -> bool:
-    if _is_excluded_cache_dir(key) or _is_excluded_cache_file(key):
+def _under_excluded_cache(key: str, *, legacy_cache_rules: bool) -> bool:
+    if _is_excluded_cache_dir(key) or _is_excluded_cache_file(key, legacy_cache_rules=legacy_cache_rules):
         return True
     parts = key.split("/")
     return any(_is_excluded_cache_dir("/".join(parts[:idx])) for idx in range(1, len(parts)))
 
 
-def _inventory(profile: Path) -> dict[str, tuple[int, int, int, int, int]]:
+def _inventory(
+    profile: Path, *, legacy_cache_rules: bool = False,
+) -> dict[str, tuple[int, int, int, int, int]]:
     entries = {}
     seen = set()
     stack = [profile]
@@ -117,23 +126,19 @@ def _inventory(profile: Path) -> dict[str, tuple[int, int, int, int, int]]:
                 if _is_excluded_cache_dir(key):
                     assert_owned_directory(path)
                     continue
-                if _is_excluded_cache_file(key):
+                is_directory = path.is_dir()
+                if _is_excluded_cache_file(key, legacy_cache_rules=legacy_cache_rules or is_directory):
                     assert_regular_owned_file(path, allow_missing=True)
                     continue
-                if key in {_QUOTE_DIR, _QUOTE_SNAPSHOTS}:
+                if key in {_QUOTE_DIR, _QUOTE_SNAPSHOTS} or (is_directory and key != _QUOTE_AUTHORIZATION):
                     value = assert_owned_directory(path)
                     stack.append(path)
-                    # The publisher replaces packets and authorization temps atomically.
+                    # Excluded caches can change directory timestamps during capture.
                     entries[name + "/"] = (value.st_dev, value.st_ino, 0, 0, 0)
-                    continue
-                if path.is_dir() and key != _QUOTE_AUTHORIZATION:
-                    value = assert_owned_directory(path)
-                    stack.append(path)
-                    name += "/"
                 else:
                     value = assert_regular_owned_file(path)
                     total += value.st_size
-                entries[name] = _marker(value)
+                    entries[name] = _marker(value)
                 if total > _MAX_BYTES or len(seen) > _MAX_ENTRIES:
                     raise LegacyAssembledUpgradeError("SIZE_LIMIT")
     except PathGuardError as exc:
@@ -190,13 +195,15 @@ def _verify_assembly(view: Path) -> str:
     ledger = view / "paper.sqlite3"
     if any(os.path.lexists(str(ledger) + suffix) for suffix in _SIDECARS):
         try:
-            with closing(sqlite3.connect(ledger.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+            with closing(sqlite3.connect(ledger.as_uri() + "?mode=rw", uri=True, timeout=5.0)) as db:
                 db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
                 if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] != 0:
                     raise LegacyAssembledUpgradeError("SQLITE_VIEW_BUSY")
                 if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                     raise LegacyAssembledUpgradeError("SQLITE_VIEW_BUSY")
         except sqlite3.Error as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise LegacyAssembledUpgradeError("SQLITE_VIEW_BUSY") from exc
             raise LegacyAssembledUpgradeError("SQLITE_VIEW_INVALID") from exc
     try:
         assembly = inspect_account_assembly(view)
@@ -250,6 +257,11 @@ def _unpack(bundle: Path, stage: Path, root: Path, reference: str, authority: st
         if (header.get("schema") != _SCHEMA or header.get("reference") != reference
                 or header.get("root") != _binding(root) or header.get("authority") != authority):
             raise LegacyAssembledUpgradeError("BINDING_MISMATCH")
+        # The manifest's optional field leaves the archive readable by older installers.
+        cache_rules = header.get("weixin_cache_rules", 1)
+        if type(cache_rules) is not int or cache_rules not in (1, 2):
+            raise LegacyAssembledUpgradeError("ARCHIVE_INVALID")
+        legacy_cache_rules = cache_rules == 1
         hashes = header.get("sha256")
         if type(hashes) is not dict or len(hashes) > _MAX_ENTRIES:
             raise LegacyAssembledUpgradeError("ARCHIVE_INVALID")
@@ -263,7 +275,7 @@ def _unpack(bundle: Path, stage: Path, root: Path, reference: str, authority: st
             leaf = name.removesuffix("/")
             key = leaf.casefold()
             if (not _safe_name(leaf) or key in seen or key in _BLOCKED or key in _EXCLUDED_FILES
-                    or _under_excluded_cache(key)
+                    or _under_excluded_cache(key, legacy_cache_rules=legacy_cache_rules or name.endswith("/"))
                     or _rebuildable_quote(leaf)
                     or type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected)):
                 raise LegacyAssembledUpgradeError("ARCHIVE_INVALID")
@@ -285,14 +297,14 @@ def _unpack(bundle: Path, stage: Path, root: Path, reference: str, authority: st
                         verified = hashlib.file_digest(restored, "sha256").hexdigest()
                     if actual != expected or verified != expected:
                         raise LegacyAssembledUpgradeError("CONTENT_CHANGED")
-    if set(_inventory(stage)) != set(hashes):
+    if set(_inventory(stage, legacy_cache_rules=legacy_cache_rules)) != set(hashes):
         raise LegacyAssembledUpgradeError("ARCHIVE_INVALID")
     return header
 
 
 def _verify_restored_assembly(stage: Path, view: Path, account: str) -> None:
     view.mkdir()
-    for name in _CORE | {"paper.sqlite3" + suffix for suffix in _SIDECARS}:
+    for name in _CORE | {"paper.sqlite3" + suffix for suffix in _VIEW_SIDECARS}:
         path = stage / name
         if os.path.lexists(path):
             with path.open("rb") as stream, (view / name).open("xb") as output:
@@ -301,7 +313,19 @@ def _verify_restored_assembly(stage: Path, view: Path, account: str) -> None:
         raise _identity_unverified()
 
 
-def capture_legacy_assembled_upgrade(lease: ProfileLease) -> dict:
+def capture_legacy_assembled_upgrade(
+    lease: ProfileLease, *, _retry_delays: tuple[float, ...] = _RETRY_DELAYS,
+) -> dict:
+    for delay in (*_retry_delays, None):
+        try:
+            return _capture_once(lease)
+        except LegacyAssembledUpgradeError as exc:
+            if delay is None or exc.code not in _SNAPSHOT_RETRY_CODES:
+                raise
+        time.sleep(delay)
+
+
+def _capture_once(lease: ProfileLease) -> dict:
     root = _root()
     profile = root / "profile"
     if type(lease) is not ProfileLease or lease.profile_root != profile:
@@ -327,7 +351,7 @@ def capture_legacy_assembled_upgrade(lease: ProfileLease) -> dict:
             _protect_directory(work)
             view = work / "identity"
             view.mkdir()
-            identity_members = _CORE | {name for name in held if name.startswith("paper.sqlite3-")}
+            identity_members = _CORE | (held.keys() & {"paper.sqlite3" + suffix for suffix in _VIEW_SIDECARS})
             for name in identity_members:
                 with ExitStack() as opened, (view / name).open("xb") as output:
                     stream = held.get(name) or _open_source(opened, profile, name, entries[name])
@@ -349,6 +373,7 @@ def capture_legacy_assembled_upgrade(lease: ProfileLease) -> dict:
                 archive.writestr("manifest", json.dumps({
                     "schema": _SCHEMA, "reference": reference, "authority": authority,
                     "root": _binding(root), "account_id": account, "sha256": hashes,
+                    **_WEIXIN_CACHE_RULES,
                 }, sort_keys=True))
             bundle = work / "protected.bin"
             with bundle.open("xb") as output:

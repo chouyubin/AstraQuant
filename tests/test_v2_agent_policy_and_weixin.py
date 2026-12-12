@@ -12,7 +12,7 @@ import pytest
 
 from aq_next.local_sandbox_paper import LocalSandboxError, LocalSandboxStore
 from aq_next.personal_weixin import (
-    _BARE_CANCEL, _BARE_CONFIRM, _CODE_COMMAND, _ORDINAL_COMMAND, _bare_candidates,
+    _BARE_CANCEL, _BARE_CONFIRM, _BARE_INTERCEPT, _CODE_COMMAND, _ORDINAL_COMMAND, _bare_candidates,
 )
 from aq_next.sandbox_action_policy import (
     EXECUTE, CONFIRM, LOCAL_ONLY, DENY, CLARIFY,
@@ -101,6 +101,51 @@ def sandbox(tmp_path):
     return store, team, tmp_path / "profile"
 
 
+def test_batch2_authorizes_whole_plan_against_ordered_list(sandbox):
+    from aq_next.ashare_symbol_resolver import AshareSymbolResolver
+    from aq_next.sandbox_chat_router import _authorize_dispatch
+    from aq_next.sandbox_session_dispatcher import validate_plan
+
+    store, team, root = sandbox
+    resolver = AshareSymbolResolver(root, allow_network=False)
+    symbols = ["002023.SZ", STOCK, "000001.SZ"]
+    context = {"last_listed_items": [{"symbol": symbol} for symbol in symbols]}
+
+    def authorize(text, *orders):
+        plan = validate_plan({"speech_act": "ACTION", "constraints": {"allocation_mode": "total"}, "steps": [
+            {"op": "stage_order", "params": {"side": "buy", "symbols": targets, "amount": amount}}
+            for targets, amount in orders]})
+        _authorize_dispatch(plan, text, context, resolver, {}, store, team)
+        return plan["steps"]
+
+    text = "第1只和第2只一共买1万自己分配"
+    with pytest.raises(LocalSandboxError, match="共用总预算"):
+        authorize(text, (symbols[:1], 10000), (symbols[1:2], 10000))
+    assert len(authorize(text, (symbols[:1], 6000), (symbols[1:2], 4000))) == 2
+    assert authorize(text, (symbols[:2], 10000))[0]["params"]["weights"] == ["0.5", "0.5"]
+    bare = "第1只和第2只一共买10000自己分配，按现价"
+    with pytest.raises(LocalSandboxError, match="共用总预算"):
+        authorize(bare, (symbols[:1], 9000), (symbols[1:2], 9000))
+    assert len(authorize(bare, (symbols[:1], 6000), (symbols[1:2], 4000))) == 2
+    with pytest.raises(LocalSandboxError, match="唯一"):
+        authorize(bare.replace("10000", "多少"), (symbols[:2], 10000))
+    with pytest.raises(LocalSandboxError, match="序号"):
+        authorize("把第1和第3只各买5000元", (symbols[:1], 5000), (symbols[1:2], 5000))
+    with pytest.raises(LocalSandboxError, match="平分"):
+        authorize("第1只和第2只一共买1万平分", (symbols[:2], 5000))
+    with pytest.raises(LocalSandboxError, match="平分"):
+        authorize("第1、第2、第3只一共买12000元平分", (symbols[:2], 6000), (symbols[2:], 6000))
+    with pytest.raises(LocalSandboxError, match="成交净所得"):
+        authorize("先清仓海特高新然后用卖出的钱买紫金矿业", (symbols[1:2], 100000))
+
+
+def test_batch2_negation_only_permits_readonly_monitor():
+    message = "明天别买，帮我建个盯盘任务"
+    policy = evaluate_action_policy("manage_scheduled_tasks", message, sub_action="create")
+    assert policy["decision"] == EXECUTE and policy["no_order"]
+    assert evaluate_action_policy("manage_scheduled_tasks", message + "并自动卖出", sub_action="create")["decision"] != EXECUTE
+
+
 def tool_suite(sandbox, message, **overrides):
     store, team, root = sandbox
     return build_business_tools(store, team, {"profile_root": root}, {"message": message}, **overrides)
@@ -108,20 +153,26 @@ def tool_suite(sandbox, message, **overrides):
 
 def test_every_tool_contract_is_advertised_and_tiered():
     contracts = plan_tool_schemas()
-    assert len(contracts) == 20
+    assert len(contracts) == 27
     for name, (description, required, properties) in contracts.items():
         assert description and isinstance(properties, dict)
         assert isinstance(required, tuple)
         assert all(field in properties for field in required)
         tier_of(name)  # every advertised tool must be classified
+    assert {"manage_strategy_presets", "manage_model_routing"} <= contracts.keys()
+    assert tier_of("manage_strategy_presets") is ActionTier.LOW_RISK_MUTATION
+    assert tier_of("manage_model_routing") is ActionTier.LOW_RISK_MUTATION
+    assert tier_of("manage_strategy_presets", "list") is ActionTier.READ_ONLY
+    assert tier_of("manage_model_routing", "get") is ActionTier.READ_ONLY
 
 
 def test_read_only_suite_hides_every_write_tool(sandbox):
     read_only = tool_suite(sandbox, "看系统体检", read_only=True)
     assert set(read_only) == {"get_sandbox_history", "get_sandbox_analytics", "get_market_quote",
-                              "get_intraday_kline", "get_system_health"}
+                              "get_intraday_kline", "get_system_health", "compute_quant_indicators", "screen_quant_candidates", "run_readonly_factor", "build_execution_card", "manage_dispatch_tasks"}
     full = tool_suite(sandbox, "看系统体检")
-    assert len(full) == 20
+    assert len(full) == 27
+    assert {"manage_strategy_presets", "manage_model_routing"} <= full.keys() - read_only.keys()
 
 
 def test_clear_all_and_reset_return_confirmation_cards(sandbox):
@@ -145,8 +196,168 @@ def test_watchlist_and_autopilot_round_trip(sandbox):
     assert "601899.SH" in tools["manage_watchlist"]("add", [STOCK])["data"]["summary"]
     listed = tools["manage_watchlist"]("list")["data"]
     assert [row["symbol"] for row in listed["watchlist"]] == [STOCK]
-    configured = tools["manage_autopilot_config"]("set", stop_loss_pct=8)["data"]
-    assert configured["autopilot"]["stop_loss_pct"] == 8
+    assert not tools["manage_autopilot_config"]("set", stop_loss_pct=8)["ok"]
+    tools = tool_suite(sandbox, "把自动盯盘止损设置为3%")
+    configured = tools["manage_autopilot_config"]("set", stop_loss_pct=3)["data"]
+    assert configured["autopilot"]["stop_loss_pct"] == 3
+
+
+def test_wave_b_config_authority_and_atomic_undo(tmp_path, monkeypatch):
+    team = SandboxMultiAgentStore(tmp_path)
+    sandbox = None, team, tmp_path
+    state = team._load_unlocked()
+    state["autopilot"].update(circuit_tripped_at="2026-12-10T10:00:00+08:00", circuit_reason="回撤")
+    team._save_unlocked(state)
+    saves = []
+    save = team._save_unlocked
+
+    def capture(state):
+        saves.append(state["version"])
+        save(state)
+
+    monkeypatch.setattr(team, "_save_unlocked", capture)
+    for message, allowed in [("请保存研究笔记", False), ("请开启全自动模拟", True)]:
+        result = tool_suite(sandbox, message)["manage_autopilot_config"]("set", execution_mode="FULL_AUTO", enabled=True)
+        assert result["ok"] is allowed
+        if allowed:
+            assert result["data"]["_draft_card"]["action"] == "full_auto"
+    risk = tool_suite(sandbox, "请提高止损到8%")["manage_autopilot_config"]("set", stop_loss_pct=8)
+    assert risk["data"]["_draft_card"]["autopilot"] == {"stop_loss_pct": 8}
+    assert not saves
+    changed = tool_suite(sandbox, "设置自动盯盘止损3%")["manage_autopilot_config"]("set", stop_loss_pct=3)
+    assert len(saves) == 1
+    undo = tool_suite(sandbox, "撤销上次操作")["undo_last_action"]
+    draft = undo()["data"]["_draft_card"]
+    assert draft["action"] == "undo_config" and len(saves) == 1
+    undone = team.undo_action_receipt(draft["receipt_id"], confirmed=True)
+    assert len(saves) == 2 and undone["receipt"]["receipt_id"] == changed["data"]["receipt_id"]
+    assert undone["receipt"]["undone_at"] and not undone["receipt"]["undoable"]
+    assert team.status()["autopilot"]["circuit_reason"] == "回撤"
+    assert team.status()["autopilot"]["stop_loss_pct"] == 5
+    interval = tool_suite(sandbox, "设置巡检间隔10分钟")["manage_autopilot_config"]("set", poll_interval_minutes=10)
+    ordinary = undo()["data"]
+    assert len(saves) == 4 and ordinary["receipt_id"] == interval["data"]["receipt_id"]
+    assert ordinary["receipt_id"] == ordinary["receipt"]["receipt_id"]
+
+
+@pytest.mark.parametrize("channel", ["desktop", "weixin"])
+def test_wave_b_undo_full_auto_card(tmp_path, channel):
+    from aq_next.sandbox_agent_runtime import run_sandbox_agent_turn
+    from aq_next.sandbox_chat_actions import change_config
+
+    team = SandboxMultiAgentStore(tmp_path)
+    team.update_config({"autopilot": {"enabled": True, "execution_mode": "FULL_AUTO"}})
+    changed = change_config(team, {"execution_mode": "SEMI_AUTO"})
+    message = "撤销上次操作"
+    tools = tool_suite((None, team, tmp_path), message, channel=channel)
+    replies = iter([{"action": "tool", "tool": "undo_last_action", "arguments": {}},
+                    {"action": "final", "reply": "请确认撤销。"}])
+    turn = run_sandbox_agent_turn(message, llm_invoker=lambda messages: next(replies), tools=tools)
+    assert turn["draft_card"]["action"] == "undo_full_auto"
+    assert turn["draft_card"]["receipt_id"] == changed["receipt_id"]
+    assert team.status()["autopilot"]["execution_mode"] == "SEMI_AUTO"
+
+
+def test_wave_b_watchlist_auto_trade_no_strategy_side_effect(tmp_path):
+    team = SandboxMultiAgentStore(tmp_path)
+    sandbox = None, team, tmp_path
+    tool_suite(sandbox, "加入自选")["manage_watchlist"]("add", [STOCK])
+    team.update_watchlist_item(STOCK, auto_trade_enabled=False)
+    strategy = tool_suite(sandbox, f"开启{STOCK}自动交易")["manage_symbol_strategy"]
+    result = strategy("set_auto_trade", STOCK, auto_trade_enabled=True)["data"]
+    saved = next(item for item in team.status()["watchlist_items"] if item["symbol"] == STOCK)
+    assert result["receipt"] and saved["auto_trade_enabled"] and result["item"] == saved
+    empty = tool_suite(sandbox, "清除策略卡")["manage_symbol_strategy"]("clear", STOCK)["data"]
+    assert empty["changed"] is False and empty["receipt"] is empty["deleted"] is None
+
+
+def _r2_turn(message, tools, calls, *, read_only=False):
+    from aq_next.sandbox_agent_runtime import run_sandbox_agent_turn
+
+    replies = iter([*(dict(action="tool", tool=name, arguments=args) for name, args in calls),
+                    {"action": "final", "reply": "已核对。"}])
+    return run_sandbox_agent_turn(message, llm_invoker=lambda messages: next(replies), tools=tools, read_only=read_only)
+
+
+@pytest.mark.parametrize("message", ["请保存研究笔记", "开启601899.SH自动交易", "关闭000001.SZ自动交易"])
+def test_r2_auto_trade_requires_matching_command(tmp_path, message):
+    team = SandboxMultiAgentStore(tmp_path)
+    sandbox = None, team, tmp_path
+    symbol = "000001.SZ"
+    tool_suite(sandbox, "加入自选")["manage_watchlist"]("add", [symbol])
+    team.update_watchlist_item(symbol, auto_trade_enabled=False)
+    before = team._load_unlocked()["action_receipts"]
+    turn = _r2_turn(message, tool_suite(sandbox, message), [("manage_symbol_strategy", {
+        "action": "set_auto_trade", "symbol": symbol, "auto_trade_enabled": True})])
+    assert not turn["tool_trace"][0]["ok"]
+    assert not team.status()["watchlist_items"][0]["auto_trade_enabled"]
+    assert team._load_unlocked()["action_receipts"] == before
+
+
+def test_r2_dispatch_switch_direction(tmp_path):
+    from aq_next.sandbox_chat_router import _authorize_dispatch, LocalSandboxError
+    from aq_next.sandbox_session_dispatcher import validate_plan
+
+    team = SandboxMultiAgentStore(tmp_path)
+    plan = validate_plan({"speech_act": "ACTION", "steps": [{"op": "toggle_watchlist",
+        "params": {"symbols": ["000001.SZ"], "auto_trade_enabled": True}}]})
+    with pytest.raises(LocalSandboxError, match="开关方向"):
+        _authorize_dispatch(plan, "关闭000001.SZ自动交易", {}, team._directory, {}, None, team)
+    _authorize_dispatch(plan, "打开000001.SZ自动交易", {}, team._directory, {}, None, team)
+
+
+def test_r2_discipline_reuses_effective_write(tmp_path):
+    team = SandboxMultiAgentStore(tmp_path)
+    message = "请保存交易纪律：不追高"
+    tools = tool_suite((None, team, tmp_path), message)
+    name = "save_research_note_or_preference"
+    version = team._load_unlocked()["version"]
+    turn = _r2_turn(message, tools, [(name, {"text": " 不追高 "}),
+        (name, {"kind": "discipline", "text": "不追高", "symbols": [STOCK]})])
+    assert team.trading_disciplines() == ["不追高"]
+    assert team._load_unlocked()["version"] == version + 1
+    assert len(turn["write_receipts"]) == 1
+    assert turn["tool_trace"][1]["ok"] and turn["tool_trace"][1]["summary"] == "DUPLICATE_WRITE"
+
+
+@pytest.mark.parametrize("failure", [None, TimeoutError, "cancel"])
+def test_r2_factor_archive_once(tmp_path, monkeypatch, failure):
+    from aq_next import quant_toolkit, sandbox_agent_runtime
+
+    archives = []
+
+    def archive(*args, **params):
+        archives.append(args)
+        if failure:
+            raise sandbox_agent_runtime.AgentCancelled if failure == "cancel" else failure
+        return "version", "mean.py", "mean_result.json"
+
+    monkeypatch.setattr(quant_toolkit, "_compute_readonly_factor_script", lambda **kwargs: {"ok": True, "result": 2})
+    monkeypatch.setattr(quant_toolkit, "_archive_factor", archive)
+    message = "计算因子"
+    tools = tool_suite((None, None, tmp_path), message)
+    args = {"factor_name": "mean", "code": "def compute(data): return 2"}
+    turn = _r2_turn(message, tools, [("run_readonly_factor", args),
+        ("run_readonly_factor", dict(args, data_context={}, timeout_seconds=10.0))])
+    assert len(archives) == 1
+    if failure:
+        assert turn["write_uncertain"] and len(turn["tool_trace"]) == 1
+    else:
+        assert turn["tool_trace"][1]["summary"] == "DUPLICATE_WRITE"
+        assert len(turn["write_receipts"]) == 1
+
+
+def test_r2_factor_preview_timeout_is_not_uncertain(tmp_path, monkeypatch):
+    from aq_next import quant_toolkit
+
+    def preview(**kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(quant_toolkit, "preview_readonly_factor_script", preview)
+    tools = tool_suite((None, None, tmp_path), "计算因子", read_only=True)
+    args = {"factor_name": "mean", "code": "def compute(data): return 2"}
+    turn = _r2_turn("计算因子", tools, [("run_readonly_factor", args)], read_only=True)
+    assert turn["tool_trace"][0]["summary"] == "TOOL_TIMEOUT" and not turn.get("write_uncertain")
 
 
 def test_health_report_lists_every_subsystem(sandbox):
@@ -242,14 +453,113 @@ def test_two_open_items_ask_for_a_number_instead_of_guessing():
     from aq_next.personal_weixin import PersonalWeixin
 
     service = object.__new__(PersonalWeixin)
-    orders = {"111111": order_ticket(),
-              "222222": order_ticket(payload={"symbol": "002023.SZ", "side": "SELL",
-                                              "quantity": 200, "limit_price": "8.50"})}
-    state = {}
-    assert service._resolve_bare_answer(state, "确认", orders, time.time()) is None
-    assert len(state["_bare_choice_hint"]) == 2
-    assert service._resolve_bare_answer({}, "确认 1", orders, time.time()) == "确认 111111"
-    assert service._resolve_bare_answer({}, "确认 2", orders, time.time()) == "确认 222222"
+    now = time.time()
+    orders = {
+        "111111": {"action": "cancel_orders", "order_ids": ["SBX-O-1"], "expires_at": now + 600},
+        "222222": {"action": "cooldown_cancel", "cooldown_id": "CLD-1", "expires_at": now + 60},
+        "333333": {"action": "proposal", "proposal_id": "PROP-1", "expires_at": now + 600},
+    }
+    state = {"orders": orders}
+    decisions = []
+
+    def decide(ticket, verb):
+        decisions.append((ticket["action"], verb))
+        if ticket["action"] == "cooldown_cancel":
+            return {"status": "CANCELLED", "summary": "测试回执"}
+        return "测试回执"
+
+    def answer(text):
+        return service._execute(state, text, text, None, None, None, decide)[0]
+    assert "上次菜单已失效" in answer("确认 1")
+    assert state["confirmation_menu"]["rows"] == [
+        ["333333", "proposal"], ["222222", "cooldown_cancel"], ["111111", "cancel_orders"],
+    ]
+    assert "确认 1" in answer("确认")
+    orders["444444"] = {"action": "proposal", "proposal_id": "PROP-2", "expires_at": now + 600}
+    refreshed = answer("确认")
+    assert "上次菜单已失效" in refreshed and "确认 M1-1" in refreshed
+    assert "确认 M1-1" in answer("M1-1")
+    assert "带版本的序号或六位码" in answer("确认 1")
+    assert not decisions
+    assert answer("拦截 M1-3") == "测试回执"
+    assert decisions == [("cooldown_cancel", "拦截")]
+    assert "确认 M2-1" in answer("确认 M1-1")
+    assert len(decisions) == 1
+    assert answer("取消 111111") == "测试回执"
+    assert decisions[-1] == ("cancel_orders", "取消")
+    assert answer("确认 333333") == "测试回执"
+    assert decisions[-1] == ("proposal", "批准")
+    orders["444444"]["expires_at"] = 0
+    assert "没有待处理项" in answer("确认 M2-1")
+
+    for code in ("555555", "666666"):
+        orders[code] = {"action": "proposal", "proposal_id": code, "expires_at": now + 600}
+    assert "确认 1" in answer("确认")
+    assert answer("确认 1") == "测试回执"
+    assert orders["666666"]["receipt"] == "测试回执" and "receipt" not in orders["555555"]
+
+
+def test_contextual_task_write_does_not_use_unrelated_account_focus(sandbox):
+    from aq_next.sandbox_chat_router import dispatch_sandbox_chat
+    from aq_next.sandbox_scheduled_tasks import manage_scheduled_tasks
+
+    store, team, root = sandbox
+    first, second = [manage_scheduled_tasks(team, {"action": "create", "goal": goal, "run_time": "10:00"})["task"]
+                     for goal in ("本会话研究", "另一会话研究")]
+
+    def dispatch(text, task_ref):
+        return dispatch_sandbox_chat(
+            sandbox_store=store, team_store=team, profile_root=root,
+            payload={"message": text}, allow_network_quotes=False,
+            thread_context={"working_memory": {"active_task_ref": task_ref}},
+        )
+
+    assert "任务编号或名称" in dispatch("改成14:30", None)["summary"]
+    manage_scheduled_tasks(team, {"action": "delete", "task_id": first["task_id"]})
+    for message, stale_ref in (("停掉刚才那个任务", first["task_id"]), ("改成14:30", first["task_id"]),
+                               ("停掉刚才那个任务", "DISP-ABCD1234")):
+        reply = dispatch(message, stale_ref)
+        assert "任务编号或名称" in reply["summary"] and second["task_id"] in reply["summary"]
+    remaining, = team.status()["scheduled_tasks"]
+    assert (remaining["status"], remaining["run_time"]) == ("ACTIVE", "10:00")
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_late_weixin_correction_keeps_only_current_draft(replaced):
+    from aq_next.personal_weixin import PersonalWeixin, _confirmation_projection
+
+    now = time.time()
+    old_code = "123456"
+    orders = {old_code: order_ticket()}
+    pending = _confirmation_projection(orders, now)
+    if replaced:
+        orders["234567"] = {
+            **orders[old_code], "payload": {**orders[old_code]["payload"], "quantity": 200},
+        }
+        orders[old_code]["invalidated"] = True
+    else:
+        orders[old_code]["expires_at"] = now - 1
+    snapshot = {code: row.copy() for code, row in orders.items()}
+    result = {"kind": "ACTION_CONFIRM", "action": "order", "summary": "旧更正",
+              "order": {**orders[old_code]["payload"], "quantity": 300},
+              "pending_confirmations": [{**pending[0], "quantity": 300}]}
+    service = object.__new__(PersonalWeixin)
+    reply, _, receipt = service._apply_chat_result(
+        {"orders": orders}, "改成300股", "late", "thread", result, pending, None, None, None,
+    )
+    assert "这次更正未应用" in reply and not receipt
+    assert orders == snapshot
+    if replaced:
+        assert "200 股" in reply and "确认 234567" in reply
+    else:
+        assert "没有有效确认卡" in reply
+
+
+def test_cloud_grant_prompt_uses_existing_desktop_instructions():
+    from aq_next.personal_weixin import PersonalWeixin
+
+    denied = PersonalWeixin._chat_error_text(LocalSandboxError("SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED"))
+    assert "云端模型授权" in denied and "保存后重新发送" in denied
 
 
 def test_bare_confirmation_ignores_expired_executed_and_invalidated_items():
@@ -257,7 +567,7 @@ def test_bare_confirmation_ignores_expired_executed_and_invalidated_items():
     assert _bare_candidates({"333333": order_ticket(expires_at=now - 1)}, now) == []
     assert _bare_candidates({"444444": order_ticket(receipt="已成交", order_status="FILLED")}, now) == []
     assert _bare_candidates({"555555": order_ticket(invalidated=True)}, now) == []
-    assert len(_bare_candidates({"666666": order_ticket(receipt="回执", order_status="PENDING")}, now)) == 1
+    assert _bare_candidates({"666666": order_ticket(receipt="回执", order_status="PENDING")}, now) == []
 
 
 def test_bare_cancel_targets_the_cancellable_item():
@@ -266,17 +576,91 @@ def test_bare_cancel_targets_the_cancellable_item():
     service = object.__new__(PersonalWeixin)
     orders = {"777777": {"action": "cancel_orders", "order_ids": ["ORD-SA-0001"],
                          "expires_at": time.time() + 600}}
-    assert service._resolve_bare_answer({}, "取消", orders, time.time()) == "撤单确认 777777"
+    assert service._resolve_bare_answer({}, "取消", orders, time.time()) == "取消 777777"
+    assert service._resolve_bare_answer({}, "算了不撤了", orders, time.time()) == "取消 777777"
+    assert service._resolve_bare_answer({}, "继续撤单", orders, time.time()) == "确认 777777"
 
 
 def test_bare_words_stay_narrow_and_legacy_codes_still_parse():
     assert _BARE_CONFIRM.fullmatch("确认") and _BARE_CONFIRM.fullmatch("同意")
     assert not _BARE_CONFIRM.fullmatch("好的")
     assert not _BARE_CONFIRM.fullmatch("可以")
-    assert _BARE_CANCEL.fullmatch("取消") and _BARE_CANCEL.fullmatch("拦截")
+    assert _BARE_CANCEL.fullmatch("取消") and not _BARE_CANCEL.fullmatch("拦截")
+    assert _BARE_INTERCEPT.fullmatch("拦截") and _BARE_INTERCEPT.fullmatch("不下单了")
     assert _ORDINAL_COMMAND.fullmatch("确认 1")
     assert _CODE_COMMAND.fullmatch("确认 123456")[2] == "123456"
     assert _CODE_COMMAND.fullmatch("批准 WX-ABCDEF1234567890")[1] == "批准"
+
+
+def test_batch1_weixin_shortcuts_bind_only_matching_cards():
+    from aq_next.personal_weixin import PersonalWeixin
+
+    service = object.__new__(PersonalWeixin)
+    now = time.time()
+    buy = order_ticket(expires_at=now + 600)
+    sell = {**buy, "payload": {**buy["payload"], "side": "SELL"}}
+    cancel = {"action": "cancel_orders", "order_ids": ["SBX-O-1"], "expires_at": now + 600}
+    orders = {"111111": buy, "222222": sell, "333333": cancel}
+    for text in ("买吧", "就按这个买", "下单吧", "买它"):
+        assert service._resolve_bare_answer({}, text, orders, now) == "确认 111111"
+    for text in ("卖吧", "就按这个卖"):
+        assert service._resolve_bare_answer({}, text, orders, now) == "确认 222222"
+    for text in ("先不撤了", "不撤了", "取消撤单"):
+        assert service._resolve_bare_answer({}, text, orders, now) == "取消 333333"
+    assert service._resolve_bare_answer({}, "算了", orders, now) == "取消 333333"
+    assert service._resolve_bare_answer({}, "不买了", orders, now) == "取消 111111"
+    assert service._resolve_bare_answer({}, "不卖了", orders, now) == "取消 222222"
+    assert service._resolve_bare_answer({}, "不要了", {"111111": buy}, now) == "取消 111111"
+    for text in ("好的", "好", "行", "可以", "收到", "嗯", "OK"):
+        reply = service._execute({"orders": {"111111": buy}}, text, "cmd", None, None, None)[0]
+        assert "111111" in reply and "请回复『确认』" in reply and "receipt" not in buy
+
+
+def test_batch1_alert_tool_does_not_replace_pause_or_query_with_delete(sandbox):
+    from aq_next.sandbox_intraday_alerts import manage_intraday_alerts
+
+    store, team, _ = sandbox
+    created = manage_intraday_alerts(team, {"action": "create", "kind": "intraday_pct", "pct": 3},
+                                     sandbox_store=store)["rule"]
+    aid = created["rule_id"]
+    for text in (f"停用盘中提醒 {aid}", f"关闭盘中提醒 {aid}", f"暂停盘中提醒 {aid}", f"查询提醒 {aid}"):
+        tool = tool_suite(sandbox, text)["manage_intraday_alerts"]
+        assert not tool(action="delete", rule_id=aid)["ok"]
+    assert tool_suite(sandbox, f"暂停盘中提醒 {aid}")["manage_intraday_alerts"](action="pause", rule_id=aid)["ok"]
+    assert team.status()["intraday_alerts"][0]["status"] == "PAUSED"
+
+
+def test_batch1_alert_update_tool_cannot_add_to_grounded_edit(sandbox):
+    from aq_next.sandbox_intraday_alerts import manage_intraday_alerts
+
+    store, team, _ = sandbox
+    created = manage_intraday_alerts(team, {"action": "create", "kind": "price_range", "low": 10,
+                                          "symbol": "601899.SH", "notify_weixin": True}, sandbox_store=store)["rule"]
+    aid = created["rule_id"]
+    tool = tool_suite(sandbox, f"把提醒 {aid} 的价格下限改为9元")["manage_intraday_alerts"]
+    for fields in ({"low": 8}, {"low": 9, "symbol": "002023.SZ"}, {"low": 9, "notify_weixin": False}):
+        assert not tool(action="update", rule_id=aid, **fields)["ok"]
+        assert team.status()["intraday_alerts"] == [created]
+    assert tool(action="update", rule_id=aid, low=9)["ok"]
+    rule, = team.status()["intraday_alerts"]
+    assert (rule["low"], rule["symbol"], rule["notify_weixin"]) == (9, "601899.SH", True)
+
+
+def test_batch1_polish_alert_create_tool_binds_user_parameters(sandbox):
+    _, team, _ = sandbox
+    tool = tool_suite(sandbox, "紫金矿业跌超3%提醒我，发到微信")["manage_intraday_alerts"]
+    for fields in ({"symbol": "002023.SZ"}, {"pct": 4}, {"notify_weixin": False}):
+        params = {"action": "create", "kind": "intraday_pct", "symbol": "601899.SH", "pct": 3, **fields}
+        assert not tool(**params)["ok"]
+        assert not team.status()["intraday_alerts"]
+    assert tool(action="create", kind="intraday_pct", symbol="601899.SH", pct=3)["ok"]
+    rule, = team.status()["intraday_alerts"]
+    assert (rule["symbol"], rule["pct"], rule["direction"], rule["notify_weixin"]) == ("601899.SH", 3, "drop", True)
+    local = tool_suite(sandbox, "紫金矿业涨超3%提醒我，不用发微信")["manage_intraday_alerts"]
+    assert not local(action="create", kind="intraday_pct", notify_weixin=True)["ok"]
+    assert local(action="create", kind="intraday_pct")["ok"]
+    assert team.status()["intraday_alerts"][-1]["direction"] == "rise"
+    assert team.status()["intraday_alerts"][-1]["notify_weixin"] is False
 
 
 # --------------------------------------------------------------------------
@@ -337,6 +721,9 @@ def test_grounded_schedule_only_policing_explicit_weixin_intent():
     assert _grounded_schedule("每天九点找股", {"action": "create", "goal": "找股",
                                              "schedule_kind": "trading_days",
                                              "notify_desktop": True}) is not None
+    params = {"action": "create", "goal": "分析全部自选", "schedule_kind": "trading_days", "notify_weixin": True}
+    assert _grounded_schedule("每天九点分析全部自选", params, channel="weixin")["notify_weixin"] is True
+    assert _grounded_schedule("每天九点分析全部自选，不用发微信", params, channel="weixin")["notify_weixin"] is False
 
 
 # --------------------------------------------------------------------------

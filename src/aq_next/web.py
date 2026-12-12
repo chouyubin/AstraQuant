@@ -65,6 +65,25 @@ _HISTORY_EXPORT_STATUS_PATH = re.compile(r"/api/history/export/([A-Za-z0-9_-]{43
 _HISTORY_EXPORT_ACTION_PATH = re.compile(
     r"/api/history/export/([A-Za-z0-9_-]{43})/(download|cancel)\Z"
 )
+_SANDBOX_WORKSPACE_GET = {
+    "/api/local-sandbox/model-routing": ("sandbox_model_routing", ()),
+    "/api/local-sandbox/data-sources/pool": ("sandbox_data_pool", ()),
+    "/api/local-sandbox/strategies/presets": ("sandbox_strategy_presets", ()),
+    "/api/local-sandbox/dispatch-tasks": ("sandbox_dispatch_tasks", ("task_id", "status", "limit")),
+    "/api/local-sandbox/execution-cards": ("sandbox_execution_cards", ("symbol", "history", "cursor", "limit")),
+    "/api/local-sandbox/memory/workspace": ("sandbox_memory_workspace", ()),
+    "/api/local-sandbox/factors": ("sandbox_factor_list", ()),
+    "/api/local-sandbox/mcp-presets": ("sandbox_mcp_presets", ()),
+}
+_SANDBOX_WORKSPACE_POST = {
+    "/api/local-sandbox/model-routing": "sandbox_model_routing_save",
+    "/api/local-sandbox/data-sources/pool": "sandbox_data_pool_save",
+    "/api/local-sandbox/strategies/presets": "sandbox_strategy_presets_save",
+    "/api/local-sandbox/dispatch-tasks": "sandbox_dispatch_task_submit",
+}
+_SANDBOX_CARD_HTML = re.compile(r"/api/local-sandbox/execution-cards/([^/]+)/html")
+_SANDBOX_FACTOR = re.compile(r"/api/local-sandbox/factors/([^/]+)(?:/(preview|save))?")
+_SANDBOX_TASK_CANCEL = re.compile(r"/api/local-sandbox/dispatch-tasks/([^/]+)/cancel")
 _NOTIFICATION_ROUTES = {
     "/api/notifications/list": "list",
     "/api/notifications/ack": "ack",
@@ -895,7 +914,8 @@ class Handler(BaseHTTPRequestHandler):
                 body["details"] = details
             return self._send(status, body)
 
-    def _send(self, status: int, body, content_type: str = "application/json", *, close=False, offline_page=False):
+    def _send(self, status: int, body, content_type: str = "application/json", *,
+              close=False, offline_page=False, execution_card=False):
         raw = body if isinstance(body, bytes) else (json.dumps(body, ensure_ascii=False).encode() if content_type == "application/json" else str(body).encode())
         self.send_response(status)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
@@ -918,10 +938,35 @@ class Handler(BaseHTTPRequestHandler):
                 "object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'",
             )
             self.send_header("Referrer-Policy", "no-referrer")
+        elif execution_card:
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'")
         else:
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _sandbox_workspace_execute(self, action, payload):
+        return self.workbench.execute(action, payload)
+
+    def _sandbox_workspace_response(self, action, payload):
+        try:
+            result = self._sandbox_workspace_execute(action, payload)
+            if action == "sandbox_execution_card_html":
+                return self._send(200, result, "text/html", execution_card=True)
+            return self._send(200, encode(result))
+        except FileNotFoundError:
+            return self._send(404, {"error": "NOT_FOUND"})
+        except PathGuardError:
+            return self._send(503, {"error": "LOCAL_STORAGE_INTEGRITY_ERROR"})
+        except (OSError, sqlite3.Error):
+            return self._send(503, {"error": "LOCAL_STORAGE_UNAVAILABLE"})
+        except (ProfileLeaseError, RuntimeError) as exc:
+            return self._send(503, {"error": getattr(exc, "code", "LOCAL_STORAGE_UNAVAILABLE")})
+        except (ValueError, TypeError) as exc:
+            code = getattr(exc, "code", str(exc))
+            if code == "VERSION_CONFLICT":
+                return self._send(409, {"error": code, "code": code})
+            return self._send(400, {"error": code})
 
     def _sandbox_chat_stream(self):
         from aq_next.providers.budgeted import RequestCancellation
@@ -2136,6 +2181,26 @@ class Handler(BaseHTTPRequestHandler):
                 and not (restore_status == "COMPLETED"
                          and self._completed_restore_route_allowed("GET", path))):
             return self._restore_pending_response(restore_status)
+        card_html = _SANDBOX_CARD_HTML.fullmatch(path)
+        factor = _SANDBOX_FACTOR.fullmatch(path)
+        if factor and factor[2] is None:
+            if parsed.query:
+                return self._send(400, {"error": "INVALID_QUERY"})
+            return self._sandbox_workspace_response("sandbox_factor_read", {"factor_name": unquote(factor[1])})
+        if path in _SANDBOX_WORKSPACE_GET or card_html:
+            action, allowed = (_SANDBOX_WORKSPACE_GET[path] if card_html is None else
+                               ("sandbox_execution_card_html", ("card_id",)))
+            fields = parse_qs(parsed.query, keep_blank_values=True)
+            if fields.keys() - set(allowed) or any(len(values) != 1 for values in fields.values()):
+                return self._send(400, {"error": "INVALID_QUERY"})
+            payload = {key: values[0] for key, values in fields.items()}
+            if card_html:
+                payload["symbol"] = card_html[1]
+            if "limit" in payload:
+                if re.fullmatch(r"[0-9]{1,3}", payload["limit"]) is None:
+                    return self._send(400, {"error": "INVALID_QUERY"})
+                payload["limit"] = int(payload["limit"])
+            return self._sandbox_workspace_response(action, payload)
         if path == "/api/local-sandbox/scheduled-tasks/runs":
             fields = parse_qs(parsed.query, keep_blank_values=True)
             if fields.keys() - {"task_id"} or any(len(values) != 1 for values in fields.values()):
@@ -2367,6 +2432,10 @@ class Handler(BaseHTTPRequestHandler):
                 content_type = "text/javascript"
             elif candidate.suffix == ".json":
                 content_type = "application/json"
+            elif candidate.suffix == ".svg":
+                content_type = "image/svg+xml"
+            elif candidate.suffix == ".woff2":
+                content_type = "font/woff2"
             else:
                 content_type = "application/octet-stream"
             body = candidate.read_bytes()
@@ -2840,7 +2909,8 @@ class Handler(BaseHTTPRequestHandler):
         # Consume a bounded body before replying. Closing a Windows socket with
         # unread request bytes can reset it and discard the rejection response.
         self.connection.settimeout(5)
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         weixin_action = _WEIXIN_ROUTES.get(path)
         weixin_bridge = weixin_action in _WEIXIN_BRIDGE_ACTIONS
         max_body_bytes = _DEFAULT_REQUEST_BODY_MAX_BYTES
@@ -3075,6 +3145,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._risk_policy_confirm()
         if path == "/api/local-sandbox/chat/stream":
             return self._sandbox_chat_stream()
+        if path in _SANDBOX_WORKSPACE_POST:
+            return self._sandbox_workspace_response(_SANDBOX_WORKSPACE_POST[path], self._payload)
+        if (factor := _SANDBOX_FACTOR.fullmatch(path)) and factor[2]:
+            if parsed.query or "factor_name" in self._payload:
+                return self._send(400, {"error": "FACTOR_REQUEST_INVALID"})
+            return self._sandbox_workspace_response(
+                f"sandbox_factor_{factor[2]}", {**self._payload, "factor_name": unquote(factor[1])},
+            )
+        if cancel_task := _SANDBOX_TASK_CANCEL.fullmatch(path):
+            if self._payload:
+                return self._send(400, {"error": "STRATEGY_REQUEST_INVALID"})
+            return self._sandbox_workspace_response("sandbox_dispatch_task_cancel", {"task_id": cancel_task[1]})
         workbench_routes = {
             "/api/workbench/manual_order/preview": "manual_order_preview",
             "/api/workbench/manual_order/confirm": "manual_order_preview_confirm",
@@ -3630,6 +3712,13 @@ def handler_for_bootstrap(
             application._assert_profile()
             application._require_restore_clear()
             return workbench._workbench_for_current_state()
+
+        def _sandbox_workspace_execute(self, action, payload):
+            with application._profile_lease.operation():
+                application._require_open()
+                application._assert_profile()
+                application._require_restore_clear()
+                return workbench._workbench_for_current_state().execute(action, payload)
 
         @property
         def csrf_token(self):

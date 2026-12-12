@@ -25,13 +25,16 @@ from contextvars import copy_context
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
+from functools import partial
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
-from threading import Event, RLock, Thread
+import sqlite3
+from threading import Event, RLock, Thread, current_thread
 import time
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
@@ -39,11 +42,16 @@ from zoneinfo import ZoneInfo
 from aq_next.ashare_symbol_resolver import AshareSymbolResolver
 from aq_next.data.pingan_skill_client import PingAnSkillClient, PingAnSkillError, to_pingan_symbol
 from aq_next.data.source_settings import DataSourceSettings
+from aq_next.data.silent_quote_pool import fetch_quote_silent_failover
+from aq_next.home_conversation import contains_sensitive_home_text
 from aq_next import market_terminal as market_terminal_module
 from aq_next.persistence.profile_lease import ProfileLeaseError
 from aq_next.providers.secret_store import SecretStorageError
 from aq_next.sandbox_calendar import adjacent_trading_day, trading_day
-from aq_next.sandbox_scheduled_tasks import retain_task_runs, run_due_scheduled_tasks, should_poll_scheduled_task
+from aq_next.sandbox_analytics import RiskScanJournal, risk_checkpoint, segment_attribution, uncovered_day_facts
+from aq_next.sandbox_scheduled_tasks import (
+    recover_missed_tasks_on_startup, retain_task_runs, run_due_scheduled_tasks, should_poll_scheduled_task,
+)
 from aq_next.sandbox_execution_quote import (
     PRACTICE_LABEL, PRACTICE_MODE, STRICT_MODE, exchange_session_open, execution_quote_status,
     read_execution_quote, select_execution_quote,
@@ -150,9 +158,12 @@ SANDBOX_TEAM_ROLES: tuple[dict[str, str], ...] = (
 )
 
 ROLE_ID_SET = frozenset(role["role_id"] for role in SANDBOX_TEAM_ROLES)
+_MODEL_ROUTING_ROLES = ROLE_ID_SET | {"assistant", "watcher", "researcher", "reviewer"}
+_MODEL_ROUTING_FIELDS = ("model_routing_mode", "primary_model", "role_model_bindings", "fallback_models")
 
 _STORE_LOCKS: dict[str, RLock] = {}
 _STORE_LOCKS_GUARD = RLock()
+_SCAN_JOURNALS: dict[Path, RiskScanJournal] = {}
 _STRATEGY_PRICE_FIELDS = {"entry_low", "entry_high", "stop_loss_price", "take_profit_price"}
 _STRATEGY_PCT_LIMITS = {
     "target_position_pct": 100, "stop_loss_pct": 100, "take_profit_pct": 1000,
@@ -205,6 +216,10 @@ def _default_state(account_id: str) -> dict[str, Any]:
         "execution_quote_mode": PRACTICE_MODE,
         "last_execution_channels": {},
         "role_models": {role["role_id"]: None for role in SANDBOX_TEAM_ROLES},
+        "model_routing_mode": "single",
+        "primary_model": None,
+        "role_model_bindings": {},
+        "fallback_models": [],
         "autopilot": {
             "enabled": False,
             "execution_mode": "SEMI_AUTO",  # SEMI_AUTO | FULL_AUTO
@@ -253,8 +268,15 @@ def _default_state(account_id: str) -> dict[str, Any]:
         "eod_reviews": [],
         "last_eod_review_day": "",
         "equity_baseline": {},
+        "risk_segment": "",
+        "risk_generation": 1,
+        "risk_scans": [],
+        "pending_attribution": [],
+        "order_decisions": {},
+        "risk_rejections": {},
         "equity_high_water": {},
         "daily_auto_trades": {},
+        "scheduled_auto_trade_attempt": None,
         "last_symbol_run_at": {},
         "last_observations": {},
         "trailing_highs": {},
@@ -311,9 +333,44 @@ def _default_chat_route(raw: Any) -> dict[str, str] | None:
     service_id = raw.get("service_id", "default") if isinstance(raw, Mapping) else None
     model = raw.get("model") if isinstance(raw, Mapping) else None
     if (not isinstance(service_id, str) or not 1 <= len(service_id.strip()) <= 128
-            or not isinstance(model, str) or not 1 <= len(model.strip()) <= 512):
+            or not isinstance(model, str) or not 1 <= len(model.strip()) <= 512
+            or contains_sensitive_home_text(service_id) or contains_sensitive_home_text(model)):
         raise ValueError("默认对话模型需要有效的服务和模型名称。")
     return {"service_id": service_id.strip(), "model": model.strip()}
+
+
+def _model_binding(raw: Any) -> dict[str, str]:
+    route = _default_chat_route(raw)
+    connection = raw.get("connection_id") if route else None
+    if (not isinstance(connection, str) or not 1 <= len(connection.strip()) <= 128
+            or contains_sensitive_home_text(connection)):
+        raise ValueError("模型路由需要有效的连接标识和模型名称。")
+    binding = {"connection_id": connection.strip(), "model": route["model"]}
+    if "service_id" in raw:
+        binding["service_id"] = route["service_id"]
+    return binding
+
+
+def _model_routing_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    mode, primary, roles, fallbacks = (state[key] for key in _MODEL_ROUTING_FIELDS)
+    if mode not in ("single", "per_role"):
+        raise ValueError("模型路由模式须为 single 或 per_role。")
+    if not isinstance(roles, Mapping) or any(role not in _MODEL_ROUTING_ROLES for role in roles):
+        raise ValueError("分角色模型中包含未知角色。")
+    if not isinstance(fallbacks, list):
+        raise ValueError("备选模型须为有序列表。")
+    return {"model_routing_mode": mode, "primary_model": _model_binding(primary) if primary is not None else None,
+            "role_model_bindings": {role: _model_binding(value) for role, value in roles.items()},
+            "fallback_models": [_model_binding(value) for value in fallbacks]}
+
+
+def _model_candidates(state, role_key):
+    binding = state["role_model_bindings"].get(role_key) if state["model_routing_mode"] == "per_role" else None
+    candidates = {}
+    for row in (binding, state["primary_model"], *state["fallback_models"]):
+        if row is not None:
+            candidates.setdefault((row["connection_id"], row["model"]), row)
+    return list(candidates.values())
 
 
 class SandboxMultiAgentStore:
@@ -327,6 +384,12 @@ class SandboxMultiAgentStore:
         self.file_path = self.dir_path / f"multi-agent-{safe_acct}.json"
         self.price_rule_history_path = self.dir_path / f"multi-agent-{safe_acct}-price-rule-history.jsonl"
         self._lock = _lock_for(self.file_path)
+        with _STORE_LOCKS_GUARD:
+            journal = _SCAN_JOURNALS.get(self.file_path)
+            if journal is None:
+                journal = RiskScanJournal(self.file_path.with_suffix(".risk-scans.sqlite3"))
+                _SCAN_JOURNALS[self.file_path] = journal
+            self.scan_journal = journal
         self._directory = AshareSymbolResolver(self.profile_root, allow_network=False)
 
     @staticmethod
@@ -461,6 +524,7 @@ class SandboxMultiAgentStore:
                 if isinstance(default, list) and any(not isinstance(item, dict) for item in value):
                     raise ValueError(f"{key} 包含无效记录")
             default_chat_model = _default_chat_route(raw.get("default_chat_model"))
+            routing = _model_routing_state({key: raw.get(key, base[key]) for key in _MODEL_ROUTING_FIELDS})
             for key in ("watchlist_items", "symbol_strategies"):
                 if any(not isinstance(item, dict) for item in raw.get(key, {}).values()):
                     raise ValueError(f"{key} 包含无效记录")
@@ -493,6 +557,7 @@ class SandboxMultiAgentStore:
         if "cloud_grants" not in raw and base["cloud_grant"]:
             base["cloud_grants"] = [base["cloud_grant"]]
         base["default_chat_model"] = default_chat_model
+        base.update(routing)
         base["scheduled_task_runs"] = retain_task_runs(base["scheduled_task_runs"])
         if "poll_interval_seconds" not in autopilot:
             base["autopilot"]["poll_interval_seconds"] = 60 * _safe_int(
@@ -509,7 +574,9 @@ class SandboxMultiAgentStore:
         if isinstance(raw.get("role_models"), dict):
             for role_id in ROLE_ID_SET:
                 entry = raw["role_models"].get(role_id)
-                if isinstance(entry, dict) and entry.get("model"):
+                if (isinstance(entry, dict) and entry.get("model")
+                        and not any(contains_sensitive_home_text(entry.get(field))
+                                    for field in ("service_id", "model"))):
                     base["role_models"][role_id] = {
                         "service_id": str(entry.get("service_id") or "default"),
                         "model": str(entry["model"]),
@@ -853,6 +920,7 @@ class SandboxMultiAgentStore:
                 "strategy_style": state.get("strategy_style", "BALANCED_SWING"),
                 "custom_guidance": state.get("custom_guidance", ""),
                 "role_models": dict(state.get("role_models") or {}),
+                **{key: state[key] for key in _MODEL_ROUTING_FIELDS},
                 "execution_quote_mode": state["execution_quote_mode"],
                 "default_chat_model": state["default_chat_model"],
                 "scheduled_tasks": state["scheduled_tasks"],
@@ -897,6 +965,10 @@ class SandboxMultiAgentStore:
                 },
                 "action_receipts": [self._public_receipt(receipt) for receipt in state["action_receipts"]],
                 "eod_reviews": state["eod_reviews"],
+                "risk_segment": state["risk_segment"],
+                "risk_scans": (state["risk_scans"][-32:] + self.scan_journal.projection())[-32:],
+                "pending_attribution": state["pending_attribution"],
+                "order_decisions": state["order_decisions"],
                 "last_eod_review_day": state["last_eod_review_day"],
                 "pending_proposals": pending[-12:],
                 "recent_runs": list(state.get("recent_runs") or [])[-12:],
@@ -1460,6 +1532,7 @@ class SandboxMultiAgentStore:
                 return []
             price = _q2(qualified_price)
             state = self._load_unlocked()
+            self._recover_scheduled_auto_trade_unlocked(state, sandbox_store)
             today = moment.astimezone(_SHANGHAI).date().isoformat()
             local_moment = moment.astimezone(_SHANGHAI)
             rule_day = local_moment.date()
@@ -1470,6 +1543,7 @@ class SandboxMultiAgentStore:
                     self.evaluate_circuit(
                         current_sandbox["sandbox_day"], current_sandbox["total_equity"],
                         net_cash_flows=current_sandbox["net_cash_flows"],
+                        snapshot=current_sandbox, observed_at=moment.isoformat(),
                     )
                     state = self._load_unlocked()
             mutated = False
@@ -1781,131 +1855,150 @@ class SandboxMultiAgentStore:
                 self._save_unlocked(state)
         return outputs
 
-    def update_config(self, payload: Mapping[str, Any], *, preserve_circuit: bool = False) -> dict[str, Any]:
+    def configure_model_routing(self, mode=None, primary_model=None, role_bindings=None, fallback_models=None) -> dict:
+        patch = dict(zip(_MODEL_ROUTING_FIELDS, (mode, primary_model, role_bindings, fallback_models)))
+        state = self.update_config({key: value for key, value in patch.items() if value is not None})
+        return {key: state[key] for key in _MODEL_ROUTING_FIELDS}
+
+    def resolve_model_candidates_for_role(self, role_key: str) -> list[dict]:
+        with self._lock:
+            return _model_candidates(self._load_unlocked(), role_key)
+
+    def _apply_config_unlocked(self, state, payload):
+        routing_patch = {key: payload[key] for key in _MODEL_ROUTING_FIELDS if key in payload}
+        if routing_patch:
+            routing = _model_routing_state({**state, **routing_patch})
+            state.update(routing)
+        if "default_chat_model" in payload:
+            try:
+                state["default_chat_model"] = _default_chat_route(payload["default_chat_model"])
+            except ValueError as exc:
+                raise LocalSandboxError("SANDBOX_DEFAULT_CHAT_MODEL_INVALID", str(exc)) from exc
+        if "execution_quote_mode" in payload:
+            mode = payload["execution_quote_mode"]
+            if mode not in (PRACTICE_MODE, STRICT_MODE):
+                raise LocalSandboxError("SANDBOX_QUOTE_MODE_INVALID", "请选择公开五档演练或仅授权盘口。")
+            state["execution_quote_mode"] = mode
+        if "strategy_style" in payload:
+            style = str(payload.get("strategy_style") or "").strip().upper()
+            if style not in STRATEGY_STYLES:
+                raise LocalSandboxError("SANDBOX_STRATEGY_STYLE_INVALID", f"不支持的策略风格：{style}")
+            state["strategy_style"] = style
+        if "custom_guidance" in payload:
+            state["custom_guidance"] = str(payload.get("custom_guidance") or "").strip()[:1200]
+        if isinstance(payload.get("role_models"), Mapping):
+            rm = state.setdefault("role_models", {})
+            for role_id, entry in payload["role_models"].items():
+                if role_id not in ROLE_ID_SET:
+                    continue
+                if entry is None or entry == "" or (isinstance(entry, Mapping) and not entry.get("model")):
+                    rm[role_id] = None
+                elif isinstance(entry, Mapping) and entry.get("model"):
+                    if any(contains_sensitive_home_text(entry.get(field)) for field in ("service_id", "model")):
+                        raise ValueError("模型路由需要有效的服务和模型名称。")
+                    rm[role_id] = {
+                        "service_id": str(entry.get("service_id") or "default").strip()[:128],
+                        "model": str(entry["model"]).strip()[:256],
+                    }
+        ap_in = payload.get("autopilot")
+        if isinstance(ap_in, Mapping):
+            ap = state["autopilot"]
+            if "enabled" in ap_in:
+                control = state.get("transfer_control")
+                if (ap_in["enabled"] is True and isinstance(control, Mapping)
+                        and control.get("state") in {"RETIRED", "RECEIVED_MANUAL"}):
+                    raise LocalSandboxError(
+                        "SANDBOX_TRANSFER_REACQUIRE_REQUIRED",
+                        "此设备的模拟账户已迁出/接收移交且保持手动。请先明确重新取得执行权，并确认另一设备可能仍保有副本。",
+                    )
+                ap["enabled"] = bool(ap_in["enabled"])
+            if "execution_mode" in ap_in:
+                mode = str(ap_in["execution_mode"] or "").strip().upper()
+                if mode not in {"SEMI_AUTO", "FULL_AUTO"}:
+                    raise LocalSandboxError("SANDBOX_AUTOPILOT_MODE_INVALID", "执行模式须为 SEMI_AUTO 或 FULL_AUTO。")
+                if mode == "FULL_AUTO" and ap.get("circuit_tripped_at"):
+                    raise LocalSandboxError("SANDBOX_AUTOPILOT_CIRCUIT_TRIPPED", "请先解除回撤熔断，再启动全自动模拟。")
+                if mode == "FULL_AUTO" and ap.get("execution_mode") != "FULL_AUTO":
+                    state["equity_baseline"] = {}
+                    state["risk_segment"] = f"SEG-{secrets.token_hex(8)}"
+                ap["execution_mode"] = mode
+            if "trading_hours_only" in ap_in:
+                ap["trading_hours_only"] = bool(ap_in["trading_hours_only"])
+            for key in ("direct_stop_take_exit", "eod_review_enabled"):
+                if key in ap_in:
+                    if type(ap_in[key]) is not bool:
+                        raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", f"{key} 须为布尔值。")
+                    ap[key] = ap_in[key]
+            if "drawdown_circuit_pct" in ap_in:
+                ap["drawdown_circuit_pct"] = _safe_float(ap_in["drawdown_circuit_pct"], 8.0, low=0.0, high=50.0)
+            if "poll_interval_seconds" in ap_in:
+                seconds = ap_in["poll_interval_seconds"]
+                if type(seconds) is not int or not 10 <= seconds <= 14_400:
+                    raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", "巡检间隔须为 10 至 14400 秒。")
+                ap["poll_interval_seconds"] = seconds
+                ap["poll_interval_minutes"] = max(1, seconds // 60)
+            elif "poll_interval_minutes" in ap_in:
+                ap["poll_interval_minutes"] = _safe_int(ap_in["poll_interval_minutes"], 15, low=1, high=240)
+                ap["poll_interval_seconds"] = 60 * ap["poll_interval_minutes"]
+            for key in _TRAILING_CONFIG_KEYS:
+                if key in ap_in:
+                    ap[key] = _strategy_number(key, ap_in[key])
+            if "exit_slippage_bps" in ap_in:
+                bps = ap_in["exit_slippage_bps"]
+                if type(bps) is not int or not 0 <= bps < 10_000:
+                    raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", "保护性卖出滑点须为 0 至 9999 个基点。")
+                ap["exit_slippage_bps"] = bps
+            if "price_alert_pct" in ap_in:
+                ap["price_alert_pct"] = _safe_float(ap_in["price_alert_pct"], 2.0, low=0.2, high=20.0)
+            if "cooldown_minutes" in ap_in:
+                ap["cooldown_minutes"] = _safe_int(ap_in["cooldown_minutes"], 30, low=1, high=1440)
+            if "max_single_order_amount" in ap_in:
+                ap["max_single_order_amount"] = _safe_float(ap_in["max_single_order_amount"], 20000.0, low=500.0, high=50000000.0)
+            if "max_position_pct" in ap_in:
+                ap["max_position_pct"] = _safe_float(ap_in["max_position_pct"], 25.0, low=5.0, high=100.0)
+            if "stop_loss_pct" in ap_in:
+                ap["stop_loss_pct"] = _safe_float(ap_in["stop_loss_pct"], 5.0, low=1.0, high=50.0)
+            if "take_profit_pct" in ap_in:
+                ap["take_profit_pct"] = _safe_float(ap_in["take_profit_pct"], 12.0, low=1.0, high=200.0)
+            if "max_daily_auto_trades" in ap_in:
+                ap["max_daily_auto_trades"] = _safe_int(ap_in["max_daily_auto_trades"], 5, low=1, high=50)
+            if "min_confidence" in ap_in:
+                ap["min_confidence"] = _safe_float(ap_in["min_confidence"], 0.65, low=0.1, high=0.99)
+            if "watchlist" in ap_in and isinstance(ap_in["watchlist"], list):
+                cleaned: list[str] = []
+                for raw_sym in ap_in["watchlist"][:20]:
+                    text = str(raw_sym or "").strip()
+                    if not text:
+                        continue
+                    norm = normalize_ashare_symbol(text)
+                    if norm not in cleaned:
+                        cleaned.append(norm)
+                items = state["watchlist_items"]
+                for symbol in cleaned:
+                    if symbol not in items:
+                        items[symbol] = self._watchlist_item(symbol)
+                for symbol, item in items.items():
+                    item["monitor_enabled"] = symbol in cleaned
+                ap["watchlist"] = cleaned
+        state["version"] = int(state.get("version", 1)) + 1
+        mode_label = "全自动闭环" if state["autopilot"]["execution_mode"] == "FULL_AUTO" else "半自动确认"
+        ap_state_label = "已开启" if state["autopilot"]["enabled"] else "已关闭"
+        self._append_activity_unlocked(
+            state,
+            "CONFIG_SAVED",
+            f"更新多 Agent 与自动巡检配置：风格 {STRATEGY_STYLES[state['strategy_style']]['label']} · 自动观测{ap_state_label}（{mode_label}）",
+        )
+        return routing if routing_patch else None
+
+    def update_config(self, payload: Mapping[str, Any], *, preserve_circuit: bool = True) -> dict[str, Any]:
         with self._lock:
             state = self._load_unlocked()
-            if "default_chat_model" in payload:
-                try:
-                    state["default_chat_model"] = _default_chat_route(payload["default_chat_model"])
-                except ValueError as exc:
-                    raise LocalSandboxError("SANDBOX_DEFAULT_CHAT_MODEL_INVALID", str(exc)) from exc
-            if "execution_quote_mode" in payload:
-                mode = payload["execution_quote_mode"]
-                if mode not in (PRACTICE_MODE, STRICT_MODE):
-                    raise LocalSandboxError("SANDBOX_QUOTE_MODE_INVALID", "请选择公开五档演练或仅授权盘口。")
-                state["execution_quote_mode"] = mode
-            if "strategy_style" in payload:
-                style = str(payload.get("strategy_style") or "").strip().upper()
-                if style not in STRATEGY_STYLES:
-                    raise LocalSandboxError("SANDBOX_STRATEGY_STYLE_INVALID", f"不支持的策略风格：{style}")
-                state["strategy_style"] = style
-            if "custom_guidance" in payload:
-                state["custom_guidance"] = str(payload.get("custom_guidance") or "").strip()[:1200]
-            if isinstance(payload.get("role_models"), Mapping):
-                rm = state.setdefault("role_models", {})
-                for role_id, entry in payload["role_models"].items():
-                    if role_id not in ROLE_ID_SET:
-                        continue
-                    if entry is None or entry == "" or (isinstance(entry, Mapping) and not entry.get("model")):
-                        rm[role_id] = None
-                    elif isinstance(entry, Mapping) and entry.get("model"):
-                        rm[role_id] = {
-                            "service_id": str(entry.get("service_id") or "default").strip()[:128],
-                            "model": str(entry["model"]).strip()[:256],
-                        }
-            ap_in = payload.get("autopilot")
-            if isinstance(ap_in, Mapping):
-                ap = state["autopilot"]
-                if "enabled" in ap_in:
-                    control = state.get("transfer_control")
-                    if (ap_in["enabled"] is True and isinstance(control, Mapping)
-                            and control.get("state") in {"RETIRED", "RECEIVED_MANUAL"}):
-                        raise LocalSandboxError(
-                            "SANDBOX_TRANSFER_REACQUIRE_REQUIRED",
-                            "此设备的模拟账户已迁出/接收移交且保持手动。请先明确重新取得执行权，并确认另一设备可能仍保有副本。",
-                        )
-                    ap["enabled"] = bool(ap_in["enabled"])
-                if "execution_mode" in ap_in:
-                    mode = str(ap_in["execution_mode"] or "").strip().upper()
-                    if mode not in {"SEMI_AUTO", "FULL_AUTO"}:
-                        raise LocalSandboxError("SANDBOX_AUTOPILOT_MODE_INVALID", "执行模式须为 SEMI_AUTO 或 FULL_AUTO。")
-                    if mode == "FULL_AUTO" and preserve_circuit and ap.get("circuit_tripped_at"):
-                        raise LocalSandboxError("SANDBOX_AUTOPILOT_CIRCUIT_TRIPPED", "请先解除回撤熔断，再启动全自动模拟。")
-                    if mode == "FULL_AUTO" and ap.get("execution_mode") != "FULL_AUTO":
-                        # The user explicitly re-armed full auto: clear a previous breaker trip.
-                        if ap.get("circuit_tripped_at"):
-                            state["equity_high_water"] = {}
-                        ap["circuit_tripped_at"] = None
-                        ap["circuit_reason"] = ""
-                        state["equity_baseline"] = {}
-                    ap["execution_mode"] = mode
-                if "trading_hours_only" in ap_in:
-                    ap["trading_hours_only"] = bool(ap_in["trading_hours_only"])
-                for key in ("direct_stop_take_exit", "eod_review_enabled"):
-                    if key in ap_in:
-                        if type(ap_in[key]) is not bool:
-                            raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", f"{key} 须为布尔值。")
-                        ap[key] = ap_in[key]
-                if "drawdown_circuit_pct" in ap_in:
-                    ap["drawdown_circuit_pct"] = _safe_float(ap_in["drawdown_circuit_pct"], 8.0, low=0.0, high=50.0)
-                if "poll_interval_seconds" in ap_in:
-                    seconds = ap_in["poll_interval_seconds"]
-                    if type(seconds) is not int or not 10 <= seconds <= 14_400:
-                        raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", "巡检间隔须为 10 至 14400 秒。")
-                    ap["poll_interval_seconds"] = seconds
-                    ap["poll_interval_minutes"] = max(1, seconds // 60)
-                elif "poll_interval_minutes" in ap_in:
-                    ap["poll_interval_minutes"] = _safe_int(ap_in["poll_interval_minutes"], 15, low=1, high=240)
-                    ap["poll_interval_seconds"] = 60 * ap["poll_interval_minutes"]
-                for key in _TRAILING_CONFIG_KEYS:
-                    if key in ap_in:
-                        ap[key] = _strategy_number(key, ap_in[key])
-                if "exit_slippage_bps" in ap_in:
-                    bps = ap_in["exit_slippage_bps"]
-                    if type(bps) is not int or not 0 <= bps < 10_000:
-                        raise LocalSandboxError("SANDBOX_AUTOPILOT_CONFIG_INVALID", "保护性卖出滑点须为 0 至 9999 个基点。")
-                    ap["exit_slippage_bps"] = bps
-                if "price_alert_pct" in ap_in:
-                    ap["price_alert_pct"] = _safe_float(ap_in["price_alert_pct"], 2.0, low=0.2, high=20.0)
-                if "cooldown_minutes" in ap_in:
-                    ap["cooldown_minutes"] = _safe_int(ap_in["cooldown_minutes"], 30, low=1, high=1440)
-                if "max_single_order_amount" in ap_in:
-                    ap["max_single_order_amount"] = _safe_float(ap_in["max_single_order_amount"], 20000.0, low=500.0, high=50000000.0)
-                if "max_position_pct" in ap_in:
-                    ap["max_position_pct"] = _safe_float(ap_in["max_position_pct"], 25.0, low=5.0, high=100.0)
-                if "stop_loss_pct" in ap_in:
-                    ap["stop_loss_pct"] = _safe_float(ap_in["stop_loss_pct"], 5.0, low=1.0, high=50.0)
-                if "take_profit_pct" in ap_in:
-                    ap["take_profit_pct"] = _safe_float(ap_in["take_profit_pct"], 12.0, low=1.0, high=200.0)
-                if "max_daily_auto_trades" in ap_in:
-                    ap["max_daily_auto_trades"] = _safe_int(ap_in["max_daily_auto_trades"], 5, low=1, high=50)
-                if "min_confidence" in ap_in:
-                    ap["min_confidence"] = _safe_float(ap_in["min_confidence"], 0.65, low=0.1, high=0.99)
-                if "watchlist" in ap_in and isinstance(ap_in["watchlist"], list):
-                    cleaned: list[str] = []
-                    for raw_sym in ap_in["watchlist"][:20]:
-                        text = str(raw_sym or "").strip()
-                        if not text:
-                            continue
-                        norm = normalize_ashare_symbol(text)
-                        if norm not in cleaned:
-                            cleaned.append(norm)
-                    items = state["watchlist_items"]
-                    for symbol in cleaned:
-                        if symbol not in items:
-                            items[symbol] = self._watchlist_item(symbol)
-                    for symbol, item in items.items():
-                        item["monitor_enabled"] = symbol in cleaned
-                    ap["watchlist"] = cleaned
-            state["version"] = int(state.get("version", 1)) + 1
-            mode_label = "全自动闭环" if state["autopilot"]["execution_mode"] == "FULL_AUTO" else "半自动确认"
-            ap_state_label = "已开启" if state["autopilot"]["enabled"] else "已关闭"
-            self._append_activity_unlocked(
-                state,
-                "CONFIG_SAVED",
-                f"更新多 Agent 与自动巡检配置：风格 {STRATEGY_STYLES[state['strategy_style']]['label']} · 自动观测{ap_state_label}（{mode_label}）",
-            )
+            routing = self._apply_config_unlocked(state, payload)
             self._save_unlocked(state)
+            if routing:
+                state = self._load_unlocked()
+                if any(state[key] != value for key, value in routing.items()):
+                    raise OSError("模型路由保存后的磁盘读回值不一致。")
             return state
 
     def mark_sandbox_transfer(self, control: Mapping[str, Any]) -> dict[str, Any]:
@@ -2128,9 +2221,9 @@ class SandboxMultiAgentStore:
     def submit_auto_order_if_allowed(
         self, sandbox_store: LocalSandboxStore, payload: Mapping[str, Any], *,
         symbol: str, trigger: str, explicit_auto: bool | None = None, execution_quote=None,
-        now_dt: datetime | None = None,
+        now_dt: datetime | None = None, trusted_decision_ref=None,
     ) -> dict[str, Any]:
-        """Serialize automatic order authorization with per-symbol stop/reentry changes."""
+        """Serialize automatic order authorization and scheduled quota accounting."""
         with self._lock:
             current = self.status()
             if not _allows_auto_execution(current, symbol, trigger, explicit_auto, side=payload.get("side")):
@@ -2138,7 +2231,63 @@ class SandboxMultiAgentStore:
             if (execution_quote is not None and execution_quote.practice_public_l1
                     and current["execution_quote_mode"] != PRACTICE_MODE):
                 execution_quote = None
-            return sandbox_store.submit_order(payload, execution_quote=execution_quote, now_dt=now_dt)
+            if trigger != "SCHEDULED_TASK":
+                return sandbox_store.submit_order(payload, execution_quote=execution_quote, now_dt=now_dt, trusted_decision_ref=trusted_decision_ref)
+            return self._submit_scheduled_auto_order_unlocked(sandbox_store, payload, execution_quote, now_dt, trusted_decision_ref)
+
+    def _recover_scheduled_auto_trade_unlocked(self, state, sandbox_store):
+        attempt = state["scheduled_auto_trade_attempt"]
+        if attempt is None:
+            return
+        with sandbox_store._lock:
+            ledger = sandbox_store._load_unlocked()
+            if attempt["command_key"] in (ledger or {}).get("order_command_index", {}):
+                day = attempt["day"]
+                counts = state["daily_auto_trades"]
+                counts[day] = int(counts.get(day, 0)) + 1
+            state["scheduled_auto_trade_attempt"] = None
+            state["version"] += 1
+            self._save_unlocked(state)
+
+    def _scheduled_auto_order_receipt_unlocked(self, state, sandbox_store, command_key, payload):
+        with sandbox_store._lock:
+            self._recover_scheduled_auto_trade_unlocked(state, sandbox_store)
+            ledger = sandbox_store._load_unlocked()
+            entry = (ledger or {}).get("order_command_index", {}).get(command_key)
+            if entry is not None:
+                quantity = entry["terms"]["quantity"]
+                if type(quantity) is not int or not 0 < quantity <= payload["quantity"]:
+                    raise LocalSandboxError("SANDBOX_ORDER_COMMAND_CONFLICT", "已有委托股数与冷静期预告不符。")
+                terms = sandbox_store._order_terms({**payload, "quantity": quantity})
+                return sandbox_store._replay_order(ledger, command_key, terms)
+        return None
+
+    def _submit_scheduled_auto_order_unlocked(self, sandbox_store, payload, execution_quote, now_dt, trusted_decision_ref):
+        with sandbox_store._lock:
+            state = self._load_unlocked()
+            self._recover_scheduled_auto_trade_unlocked(state, sandbox_store)
+            ledger = sandbox_store._load_unlocked()
+            commands = (ledger or {}).get("order_command_index", {})
+            counts = state["daily_auto_trades"]
+            command_key = payload["command_key"]
+            if command_key in commands:
+                return sandbox_store.submit_order(payload, execution_quote=execution_quote, now_dt=now_dt, trusted_decision_ref=trusted_decision_ref)
+            today = _today_str() if now_dt is None else (
+                now_dt.replace(tzinfo=_SHANGHAI) if now_dt.tzinfo is None else now_dt.astimezone(_SHANGHAI)
+            ).date().isoformat()
+            used = int(counts.get(today, 0))
+            if used >= int(state["autopilot"].get("max_daily_auto_trades", 5)):
+                raise LocalSandboxError("RISK_DAILY_TRADE_LIMIT_REACHED", "今日自动交易次数已达上限。")
+            state["scheduled_auto_trade_attempt"] = {"command_key": command_key, "day": today}
+            state["version"] += 1
+            self._save_unlocked(state)
+            execution = sandbox_store.submit_order(payload, execution_quote=execution_quote, now_dt=now_dt, trusted_decision_ref=trusted_decision_ref)
+            if not execution.get("cached"):
+                counts[today] = used + 1
+            state["scheduled_auto_trade_attempt"] = None
+            state["version"] += 1
+            self._save_unlocked(state)
+            return execution
 
     def add_watchlist_items(self, items: list[dict], *, source="USER_CHAT", record_receipt=True) -> dict[str, Any]:
         with self._lock:
@@ -2251,11 +2400,15 @@ class SandboxMultiAgentStore:
         with self._lock:
             state = self._load_unlocked()
             old = state["symbol_strategies"].pop(symbol, None)
+            if old is None:
+                return {"changed": False, "deleted": None, "receipt": None}
             receipt = self._save_action_unlocked(state, "symbol_strategies", {symbol: old}, kind="STRATEGY_DELETED", title="移除个股策略",
                                                  source="USER_CHAT", record_receipt=record_receipt)
-            return {"deleted": old, "receipt": receipt}
+            return {"changed": True, "deleted": old, "receipt": receipt}
 
-    def undo_action_receipt(self, receipt_id: str) -> dict[str, Any]:
+    def undo_action_receipt(self, receipt_id: str, *, confirmed=False) -> dict[str, Any]:
+        from aq_next.sandbox_action_policy import requires_config_confirmation
+
         with self._lock:
             state = self._load_unlocked()
             receipt = next((item for item in state["action_receipts"] if item["receipt_id"] == receipt_id), None)
@@ -2264,6 +2417,30 @@ class SandboxMultiAgentStore:
             if not receipt["undoable"] or receipt["undone_at"]:
                 raise LocalSandboxError("SANDBOX_ACTION_NOT_UNDOABLE", "该操作不能再次撤销。")
             snapshot = receipt["undo_snapshot"]
+            config = snapshot.get("config", {})
+            top_config = snapshot.get("top_config", {})
+            conflict = any(state["autopilot"][k] != v["after"] for k, v in config.items())
+            conflict = conflict or any(state.get(k) != v["after"] for k, v in top_config.items())
+            if conflict:
+                raise LocalSandboxError("SANDBOX_ACTION_UNDO_CONFLICT", "配置已变化，请核对当前值。")
+            restores_full = config.get("execution_mode", {}).get("before") == "FULL_AUTO"
+            resumes_full = (config.get("enabled", {}).get("before")
+                            and state["autopilot"]["execution_mode"] == "FULL_AUTO")
+            if not confirmed and (restores_full or resumes_full):
+                return {"kind": "ACTION_CONFIRM", "action": "undo_full_auto", "receipt_id": receipt_id,
+                        "summary": "撤销这次切换会重新开启沙盒全自动交易，请确认。"}
+            restore = {key: change["before"] for key, change in config.items()}
+            if not confirmed and requires_config_confirmation(restore, state["autopilot"]):
+                return {"kind": "ACTION_CONFIRM", "action": "undo_config", "receipt_id": receipt_id,
+                        "autopilot": restore, "requires_explicit_confirmation": True,
+                        "summary": "撤销将恢复自动执行或放宽风控，请在桌面核对：" +
+                                   "，".join(f"{key}={value}" for key, value in restore.items())}
+            if config or top_config:
+                restore_body = {
+                    **{k: v["before"] for k, v in top_config.items()},
+                    **({"autopilot": restore} if config else {}),
+                }
+                self._apply_config_unlocked(state, restore_body)
             sections = {name: snapshot[name] for name in ("watchlist_items", "symbol_strategies") if name in snapshot}
             if any(state[section].get(symbol) != change["after"]
                    for section, rows in sections.items() for symbol, change in rows.items()):
@@ -2296,12 +2473,14 @@ class SandboxMultiAgentStore:
             if ap["circuit_tripped_at"]:
                 ap.update(circuit_tripped_at=None, circuit_reason="", execution_mode="SEMI_AUTO")
                 state["equity_baseline"] = {"day": sandbox_day, "equity": equity, "net_cash_flows": net_cash_flows}
+                state["risk_segment"] = f"SEG-{secrets.token_hex(8)}"
                 state["equity_high_water"] = {"equity": equity, "net_cash_flows": net_cash_flows}
                 state["version"] += 1
                 self._append_activity_unlocked(state, "CIRCUIT_RESET", "用户解除熔断，按当前权益重设基准，保持半自动确认。")
                 self._save_unlocked(state)
 
-    def evaluate_circuit(self, sandbox_day: str, equity: Any, *, net_cash_flows: str = "0.00") -> dict[str, Any]:
+    def evaluate_circuit(self, sandbox_day: str, equity: Any, *, net_cash_flows: str = "0.00",
+                         snapshot=None, observed_at=None) -> dict[str, Any]:
         """Trip on a cash-flow-adjusted loss from the daily baseline or the historical peak."""
         equity_dec = _decimal_or_none(equity)
         cash_flows = Decimal(net_cash_flows)
@@ -2310,17 +2489,36 @@ class SandboxMultiAgentStore:
             ap = state["autopilot"]
             baseline = state["equity_baseline"]
             peak = state["equity_high_water"]
+            generation = snapshot.get("ledger_generation", 1) if snapshot is not None else state["risk_generation"]
+            if generation < state["risk_generation"]:
+                raise LocalSandboxError("SANDBOX_STALE_LEDGER_GENERATION", "风控扫描引用了重置前的账本。")
+            changed = generation != state["risk_generation"]
+            if changed:
+                state["risk_generation"] = generation
+                state["equity_baseline"] = baseline = {}
+                state["equity_high_water"] = peak = {}
+                state["risk_segment"] = ""
             result: dict[str, Any] = {
                 "tripped": False, "drawdown_pct": 0.0, "cumulative_drawdown_pct": 0.0, "baseline": None,
             }
+            if not state["risk_segment"] or (baseline and baseline.get("day") != sandbox_day):
+                state["risk_segment"] = f"SEG-{secrets.token_hex(8)}"
+                changed = True
+            scan = {"account_id": self.account_id, "trade_day": sandbox_day, "ledger_generation": generation,
+                    "observed_at": observed_at or _now_iso(), "segment_id": state["risk_segment"],
+                    "baseline": dict(baseline), "high_water_mark": dict(peak), "net_cash_flow": net_cash_flows,
+                    "receipt_ref": f"SCAN-{secrets.token_hex(8)}", "checkpoint": risk_checkpoint(snapshot)}
             if equity_dec is None:
-                return result
-            changed = False
+                scan["result"] = {**result, "status": "UNKNOWN"}
+                if changed:
+                    self._save_unlocked(state)
+                self.scan_journal.submit(scan)
+                return scan["result"]
             if baseline.get("day") != sandbox_day:
+                changed = True
                 state["equity_baseline"] = baseline = {
                     "day": sandbox_day, "equity": f"{_q2(equity_dec):.2f}", "net_cash_flows": net_cash_flows,
                 }
-                changed = True
             base_dec = _decimal_or_none(baseline.get("equity"))
             result["baseline"] = f"{_q2(base_dec):.2f}" if base_dec is not None else None
             drawdown = Decimal(0)
@@ -2331,8 +2529,8 @@ class SandboxMultiAgentStore:
             adjusted_equity = equity_dec - (cash_flows - Decimal(peak.get("net_cash_flows", "0.00")))
             cumulative = Decimal(0)
             if peak_equity is None or adjusted_equity > peak_equity:
-                state["equity_high_water"] = {"equity": f"{_q2(equity_dec):.2f}", "net_cash_flows": net_cash_flows}
                 changed = True
+                state["equity_high_water"] = {"equity": f"{_q2(equity_dec):.2f}", "net_cash_flows": net_cash_flows}
             else:
                 cumulative = (peak_equity - adjusted_equity) * 100 / peak_equity
             result["drawdown_pct"] = round(float(drawdown), 2)
@@ -2346,9 +2544,10 @@ class SandboxMultiAgentStore:
                 state["version"] = int(state.get("version", 1)) + 1
                 self._append_activity_unlocked(state, "CIRCUIT_BREAKER", reason)
                 result.update(tripped=True, reason=reason)
-                changed = True
-            if changed:
+            scan.update(baseline=dict(baseline), high_water_mark=dict(state["equity_high_water"]), result=dict(result))
+            if changed or result["tripped"]:
                 self._save_unlocked(state)
+            self.scan_journal.submit(scan)
             return result
 
     def record_run(
@@ -2373,6 +2572,15 @@ class SandboxMultiAgentStore:
                 except LocalSandboxError as exc:
                     run_record["strategy_card_error"] = str(exc)
             runs = state.setdefault("recent_runs", [])
+            risk = run_record.get("risk_check") or {}
+            if (risk.get("verdict") == "BLOCKED" and risk.get("reasons") and risk.get("side") in ("BUY", "SELL")
+                    and run_record.get("run_id") and symbol and run_record.get("created_at")):
+                fact_id = "RISK-" + run_record["run_id"]
+                fact = {"risk_ref": fact_id, "decision_ref": run_record["run_id"], "symbol": symbol,
+                        "observed_at": run_record["created_at"], "side": risk["side"], "reasons": list(risk["reasons"])}
+                state["risk_rejections"][fact_id] = fact
+                if fact not in state["pending_attribution"]:
+                    state["pending_attribution"].append(fact)
             runs.append(run_record)
             if len(runs) > 20:
                 del runs[:-20]
@@ -2400,14 +2608,80 @@ class SandboxMultiAgentStore:
     def record_eod_review(self, review: dict[str, Any], *, force: bool = False) -> bool:
         with self._lock:
             state = self._load_unlocked()
-            if not force and (not state["autopilot"]["eod_review_enabled"] or state["last_eod_review_day"] == review["day"]):
+            identity = (review["day"], review.get("ledger_generation", 1))
+            other = [r for r in state["eod_reviews"] if (r["day"], r.get("ledger_generation", 1)) != identity]
+            if not force and (not state["autopilot"]["eod_review_enabled"] or len(other) != len(state["eod_reviews"])):
                 return False
-            state["eod_reviews"] = [item for item in state["eod_reviews"] if item["day"] != review["day"]][-9:] + [review]
+            state["eod_reviews"] = other[-9:] + [review]
             state["last_eod_review_day"] = review["day"]
+            for segment in review.get("attribution", []):
+                for row in segment["contributions"]:
+                    if row["status"] == "已绑定":
+                        receipt = {"segment_id": segment["segment_id"], "day": review["sandbox_day"],
+                                   "ledger_generation": review["ledger_generation"], **row}
+                        if receipt not in state["pending_attribution"]:
+                            state["pending_attribution"].append(receipt)
             self._append_activity_unlocked(state, "EOD_REVIEW", review["summary"])
             state["version"] += 1
             self._save_unlocked(state)
             return True
+
+    def migrate_risk_scans(self):
+        with self._lock:
+            rows = self._load_unlocked()["risk_scans"]
+        if rows and self.scan_journal.import_legacy(rows):
+            with self._lock:
+                state = self._load_unlocked()
+                if state["risk_scans"] == rows:
+                    state["risk_scans"] = []
+                    self._save_unlocked(state)
+
+    def flush_attribution(self, sandbox_store, knowledge, *, projection_scope=nullcontext):
+        """Repair the derived index using the saved review and the current authoritative fill."""
+        if sandbox_store.account_id != self.account_id:
+            raise ValueError("SANDBOX_ATTRIBUTION_ACCOUNT_MISMATCH")
+        with self._lock:
+            saved = self._load_unlocked()
+            pending = saved["pending_attribution"]
+        if not pending:
+            return "CURRENT"
+        fills = {f["fill_id"]: f for f in sandbox_store.fills_since(None)}
+        attempted = pending[:16]
+        completed = []
+        for row in attempted:
+            try:
+                if "risk_ref" in row:
+                    if row != saved["risk_rejections"].get(row["risk_ref"]):
+                        continue
+                    arguments = dict(outcome_type="RISK_REJECTED", outcome_ref=row["risk_ref"], relation="prevented",
+                                     evidence_ref=row["risk_ref"], observed_at=row["observed_at"], decision_action=row.get("side"))
+                else:
+                    fill = fills.get(row["fill_id"])
+                    if not fill or not (
+                        fill["order_id"] == row["order_id"] and fill["sandbox_day"] == row["day"]
+                        and fill["symbol"] == row["symbol"] and fill.get("realized_pnl") == row["realized_pnl"]
+                        and fill.get("ledger_generation", 1) == row.get("ledger_generation", 1)
+                        and row.get("decision_ref") and fill.get("trusted_decision_ref") == row["decision_ref"]
+                    ):
+                        continue
+                    arguments = dict(outcome_type="FILL_CONFIRMED", outcome_ref=fill["fill_id"], relation="caused",
+                                     evidence_ref=fill["fill_id"], observed_at=fill["filled_at"], decision_action=fill["side"],
+                                     trade_day=row["day"], segment_id=row["segment_id"])
+                with projection_scope():
+                    knowledge._record_verified_edge(account_id=f"sandbox:{self.account_id}", ledger_source="LOCAL_SANDBOX",
+                                                    decision_ref=row["decision_ref"], instrument_id=row["symbol"],
+                                                    weight=1.0, **arguments)
+                completed.append(row)
+            except (sqlite3.Error, ProfileLeaseError, OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Sandbox attribution pending: %s", type(exc).__name__)
+        with self._lock:
+            state = self._load_unlocked()
+            before = state["pending_attribution"]
+            state["pending_attribution"] = ([r for r in before if r not in attempted]
+                                            + [r for r in before if r in attempted and r not in completed])
+            if before != state["pending_attribution"]:
+                self._save_unlocked(state)
+            return "PENDING" if state["pending_attribution"] else "CURRENT"
 
     def record_observation_cycle(
         self,
@@ -3204,11 +3478,14 @@ def _resolve_model_route(
 
     target_service = str((role_override or {}).get("service_id") or requested_service or "").strip()
     target_model = str((role_override or {}).get("model") or requested_model or "").strip()
+    target_connection = (role_override or {}).get("connection_id")
 
     options = chat_options(settings_store, {"service_id": target_service} if target_service else {})
     models = options.get("models") or []
     if target_service:
         models = [row for row in models if row.get("service_id") == target_service]
+    if target_connection:
+        models = [row for row in models if row.get("connection_id") == target_connection]
     chosen = None
     if target_model:
         chosen = next(
@@ -3272,8 +3549,20 @@ def _sandbox_thread_model_context(thread_context, option_row):
 
     history = []
     for row in thread_context.get("messages", []):
-        result = row["evidence"].get("sandbox_chat_result", {})
-        turn = result.get("turn", {}) if result.get("kind") == "SINGLE" else {}
+        evidence = row["evidence"]
+        result = evidence.get("sandbox_chat_result") or evidence.get("ACTION_RECEIPT") or {}
+        kind = result.get("kind")
+        if not kind and (evidence.get("scheduled_task_id") or evidence.get("dispatch_task_id")):
+            kind, result = "SCHEDULED_TASK", {"summary": row["content"]}
+        if kind in {"ACTION_RECEIPT", "TEAM", "SCHEDULED_TASK", "STATUS"}:
+            summary = result.get("summary")
+            if summary and not contains_sensitive_home_text(summary):
+                order = result.get("order") or {}
+                symbol = order.get("symbol") or (result.get("run") or {}).get("symbol") or result.get("symbol")
+                label = f"{kind} {symbol}" if isinstance(symbol, str) and re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", symbol) else kind
+                history.append({"role": "assistant", "content": f"[{label}] {summary[:400]}"})
+            continue
+        turn = result.get("turn", {}) if kind == "SINGLE" else {}
         if turn and all(turn.get(key) == option_row.get(key) for key in ("connection_id", "service_id", "model")):
             question, answer = turn.get("user_message"), turn.get("reply")
             if question and answer and not any(map(contains_sensitive_home_text, (question, answer))):
@@ -3404,21 +3693,15 @@ def parse_synthesizer_decision(
     text = str(raw_content or "")
     if synth_failed or not text.strip():
         error = str(synth_error or "首席策略决策官返回空正文").strip()[:240] or "首席策略决策官返回空正文"
-        excerpts = [f"{role['label']}：{' '.join(str(role.get('content') or '').split())[:160]}"
-                    for role in upstream_roles or [] if role.get("status") == "COMPLETED" and str(role.get("content") or "").strip()]
-        narrative = f"首席策略决策未完成（{error}）；仅转述已完成的角色意见，本轮观望，不产生委托。"
-        if excerpts:
-            narrative += "\n" + "\n".join(excerpts)
-        else:
-            narrative += "没有可供转述的上游报告。"
         return {
             "action": "HOLD", "symbol": fallback_symbol, "suggested_quantity": 0, "suggested_price": None,
             "stop_loss_price": None, "take_profit_price": None, "confidence": None,
-            "rationale": error, "narrative": narrative, "risk_warnings": [], "invalidation_conditions": [],
+            "rationale": error, "narrative": _SYNTH_UNSTRUCTURED_NOTICE, "risk_warnings": [], "invalidation_conditions": [],
             "structured_parsed": False, "synth_failed": True, "synth_error": error,
         }
     parsed: dict[str, Any] | None = None
     fenced = _JSON_FENCE_RE.findall(text)
+    bare_span = None
     candidates = list(reversed(fenced))
     if not candidates:
         brace_start = text.find("{")
@@ -3430,6 +3713,8 @@ def parse_synthesizer_decision(
             obj = json.loads(cand)
             if isinstance(obj, dict) and str(obj.get("action") or "").strip().upper() in {"BUY", "ADD", "REDUCE", "EXIT", "HOLD"}:
                 parsed = obj
+                if not fenced:
+                    bare_span = (brace_start, brace_end + 1)
                 break
         except json.JSONDecodeError:
             continue
@@ -3463,10 +3748,11 @@ def parse_synthesizer_decision(
     inv_raw = (parsed or {}).get("invalidation_conditions")
     invalidations = [str(w).strip() for w in inv_raw[:6] if str(w).strip()] if isinstance(inv_raw, list) else []
 
-    narrative = _JSON_FENCE_RE.sub("", text).strip() or str((parsed or {}).get("rationale") or "").strip() or text.strip()
-    rationale = str((parsed or {}).get("rationale") or narrative[:280]).strip()
+    prose = text[:bare_span[0]] + text[bare_span[1]:] if bare_span else _JSON_FENCE_RE.sub("", text)
+    narrative = prose.strip() or str((parsed or {}).get("rationale") or "").strip() or text.strip()
+    rationale = str((parsed or {}).get("rationale") or narrative).strip()
     if parsed is None:
-        rationale = f"{rationale}\n首席未给出有效的结构化策略，本轮未生成策略卡。"
+        narrative = rationale = _SYNTH_UNSTRUCTURED_NOTICE
     structured_strategy = {}
     for key in _STRATEGY_PRICE_FIELDS | _STRATEGY_PCT_LIMITS.keys():
         if key not in (parsed or {}) or parsed[key] is None:
@@ -3509,6 +3795,9 @@ def parse_synthesizer_decision(
         "structured_parsed": parsed is not None,
         "synth_failed": False,
     }
+
+
+_SYNTH_UNSTRUCTURED_NOTICE = "本次未生成有效策略，先观望不下单。"
 
 
 def _order_quantity_or_zero(raw: Any) -> int:
@@ -3809,11 +4098,12 @@ def _stage_decision_proposal(
         try:
             execution = team_store.submit_auto_order_if_allowed(sandbox_store, {
                 "command_key": f"auto-{run_id}", "symbol": decision["symbol"], "side": side,
+                "decision_ref": run_id,
                 "quantity": risk_check["approved_quantity"], "limit_price": price,
                 "reference_price": market.get("last_price") or price,
                 "quote_source": proposal["quote_source"], "execution_mode": "IMMEDIATE_OR_PENDING",
             }, symbol=decision["symbol"], trigger=trigger, explicit_auto=should_auto_execute,
-                execution_quote=execution_quote, now_dt=now_dt)
+                execution_quote=execution_quote, now_dt=now_dt, trusted_decision_ref=run_id)
             _set_proposal_execution_receipt(proposal, execution)
         except LocalSandboxError as exc:
             proposal["status"] = "AUTO_FAILED"
@@ -3883,25 +4173,32 @@ def run_multi_agent_meeting(
     if not symbol and team_state.get("autopilot", {}).get("watchlist"):
         symbol = str(team_state["autopilot"]["watchlist"][0])
 
-    role_models_cfg = team_state.get("role_models") or {}
+    role_models_cfg = team_state["role_models"]
+    role_candidates = {role: _model_candidates(team_state, role) or [override or {}]
+                       for role, override in role_models_cfg.items()}
+
+    def route_key(override):
+        return tuple(override.get(key) for key in ("connection_id", "service_id", "model"))
+
     routes = {}
     route_errors = {}
     shared_remote = (thread_context or payload).get("allow_remote") is True
     if llm_invoker is None and settings_store is not None:
-        for role in SANDBOX_TEAM_ROLES:
-            override = role_models_cfg.get(role["role_id"]) or {}
-            route_key = (override.get("service_id"), override.get("model"))
-            if route_key in routes or route_key in route_errors:
+        for override in (row for rows in role_candidates.values() for row in rows):
+            identity = route_key(override)
+            if identity in routes or identity in route_errors:
                 continue
             try:
-                cfg, key, option = _resolve_model_route(settings_store, requested_service=requested_service,
-                                                        requested_model=requested_model, role_override=override)
+                cfg, key, option = _resolve_model_route(
+                    settings_store, requested_service="" if override.get("connection_id") else requested_service,
+                    requested_model=requested_model, role_override=override,
+                )
                 grant = _role_grant(team_store, settings_store, option, thread_context or payload)
                 require_sandbox_model_grant(option, grant)
-                routes[route_key] = (cfg, key, option, grant)
+                routes[identity] = (cfg, key, option, grant)
                 shared_remote |= bool(option.get("remote"))
             except LocalSandboxError as exc:
-                route_errors[route_key] = exc
+                route_errors[identity] = exc
         if not routes and all(e.code == "SANDBOX_REMOTE_CONTEXT_NOT_AUTHORIZED" for e in route_errors.values()):
             raise next(iter(route_errors.values()))
 
@@ -3943,9 +4240,8 @@ def run_multi_agent_meeting(
         if symbol else "请对当前本地沙盒模拟组合进行全面体检并给出下一步调仓策略。"
     )
 
-    def _run_one_role(role_spec: dict[str, str], system_prompt: str, prompt_body: str, *, retry: bool = False) -> dict[str, Any]:
+    def _try_role(role_spec, system_prompt, prompt_body, override, *, retry, attempt):
         role_id = role_spec["role_id"]
-        override = role_models_cfg.get(role_id)
         try:
             if stop_requested is not None and stop_requested():
                 raise LocalSandboxError("SANDBOX_AUTO_EXECUTION_PAUSED")
@@ -3956,26 +4252,26 @@ def run_multi_agent_meeting(
                     system_prompt,
                     prompt_body,
                     (override or {}).get("model") or requested_model,
-                    (override or {}).get("service_id") or requested_service,
+                    override.get("service_id") or override.get("connection_id") or requested_service,
                     reasoning_effort,
                 )
                 if inv.get("status") == "FAILED":
                     raise LocalSandboxError("SANDBOX_ROLE_FAILED", str(inv.get("error") or "模型调用失败"))
                 res = {
                     "content": str(inv.get("content") or ""),
-                    "model": str(inv.get("model") or requested_model or "injected-model"),
+                    "model": str(inv.get("model") or override.get("model") or requested_model or "injected-model"),
                     "service_id": str(inv.get("service_id") or requested_service or "default"),
                     "remote": bool(inv.get("remote")),
                     "reasoning_effort": inv.get("reasoning_effort", reasoning_effort),
                     "latency_ms": int(inv.get("latency_ms", int((time.monotonic() - t0) * 1000))),
                 }
             else:
-                route_key = ((override or {}).get("service_id"), (override or {}).get("model"))
-                if route_key in route_errors:
-                    raise route_errors[route_key]
-                if route_key not in routes:
+                identity = route_key(override)
+                if identity in route_errors:
+                    raise route_errors[identity]
+                if identity not in routes:
                     raise LocalSandboxError("SANDBOX_RESEARCH_MODEL_UNAVAILABLE", "尚未保存可用模型，请先配置模型服务。")
-                cfg, api_key, opt, role_grant = routes[route_key]
+                cfg, api_key, opt, role_grant = routes[identity]
                 instructions, history = _sandbox_thread_model_context(thread_context, opt)
                 if shared_remote:
                     from aq_next.sandbox_session_dispatcher import _redact_account_disclosures
@@ -3995,7 +4291,7 @@ def run_multi_agent_meeting(
                         *history,
                         {"role": "user", "content": prompt_body},
                     ],
-                    command_key=f"{run_id}-{role_id}" + ("-retry" if retry else ""),
+                    command_key=f"{run_id}-{role_id}" + ("-retry" if retry else "") + (f"-{attempt}" if attempt else ""),
                     context_tokens=context_tokens,
                     **_sandbox_reasoning_selection(payload, opt, override),
                 )
@@ -4030,6 +4326,15 @@ def run_multi_agent_meeting(
                 "error": str(exc)[:240],
                 "error_code": getattr(exc, "code", None),
             }
+
+    def _run_one_role(role_spec, system_prompt, prompt_body, *, retry=False):
+        for attempt, override in enumerate(role_candidates[role_spec["role_id"]]):
+            result = _try_role(role_spec, system_prompt, prompt_body, override, retry=retry, attempt=attempt)
+            if result["status"] == "COMPLETED" or result.get("error_code") == "SANDBOX_AUTO_EXECUTION_PAUSED":
+                break
+        if role_spec["role_id"] == "synthesizer":
+            result["route_attempt"] = attempt
+        return result
 
     # --- Stage 1: 3 Specialist Analysts in Parallel ---
     stage1_specs = [r for r in SANDBOX_TEAM_ROLES if r["stage"] == "1"]
@@ -4122,12 +4427,45 @@ def run_multi_agent_meeting(
         fallback_price=market.get("last_price"),
         synth_failed=synth_failed,
         synth_error=synth_res.get("error"),
-        upstream_roles=upstream_roles,
     )
+    route_attempt = synth_res.pop("route_attempt")
+    repaired = False
+    if not synth_failed and not decision["structured_parsed"] and not synth_res.get("retried"):
+        from aq_next.sandbox_agent_runtime import _bounded, agent_stream, agent_stream_hooks
+
+        prose = synth_res["content"]
+        override = role_candidates["synthesizer"][route_attempt]
+        _, parent_cancel = agent_stream_hooks()
+        repair_cancel = Event()
+
+        def repair_json():
+            with agent_stream(None, repair_cancel):
+                return _try_role(
+                    synth_spec,
+                    "只从已有综述提取合法 JSON，不新增建议。字段：action（BUY/ADD/REDUCE/EXIT/HOLD）、"
+                    "symbol、rationale 及原文明确给出的点位和失效条件。缺少明确方向时输出 HOLD。",
+                    f"本轮标的：{symbol or '组合'}\n【原始综述】\n{prose}",
+                    override, retry=True, attempt=route_attempt,
+                )
+
+        try:
+            repair = _bounded(repair_json, time.monotonic() + 10, parent_cancel)
+            candidate = parse_synthesizer_decision(
+                repair["content"], fallback_symbol=symbol, fallback_price=market.get("last_price"),
+            )
+            if candidate["structured_parsed"] and not candidate.get("symbol_error"):
+                decision = {**candidate, "narrative": prose}
+                repaired = True
+        except TimeoutError:
+            pass
+        finally:
+            repair_cancel.set()
+        synth_res["json_repair_status"] = "COMPLETED" if repaired else "UNRESOLVED"
     symbol_mismatch = bool(decision.get("symbol_error"))
     if symbol_mismatch:
-        note = f"{decision['symbol_error']}本轮观望。"
-        decision.update(action="HOLD", symbol=symbol, confidence=None, rationale=note, narrative=note)
+        note = f"{_SYNTH_UNSTRUCTURED_NOTICE}{decision['symbol_error']}"
+        decision.update(action="HOLD", symbol=symbol, confidence=None, rationale=note,
+                        narrative=note, structured_parsed=False)
 
     run_record = {
         "run_id": run_id,
@@ -4163,6 +4501,8 @@ def run_multi_agent_meeting(
     }
 
     with team_store._lock, sandbox_store._lock:
+        if hasattr(team_store, "_recover_scheduled_auto_trade_unlocked"):
+            team_store._recover_scheduled_auto_trade_unlocked(team_store._load_unlocked(), sandbox_store)
         current_state = team_store.status()
         decision_time = (observation_time + timedelta(seconds=time.monotonic() - started_at)
                          if observation_time is not None else _now_dt())
@@ -4180,7 +4520,8 @@ def run_multi_agent_meeting(
             if decision["action"] in {"BUY", "ADD"} else None,
         )
         proposal, execution_result = None, None
-        if decision["action"] != "HOLD" and decision["symbol"] and payload.get("suppress_proposals") is not True:
+        if (not repaired and decision["action"] != "HOLD" and decision["symbol"]
+                and payload.get("suppress_proposals") is not True):
             should_auto_execute = _allows_auto_execution(
                 current_state, decision["symbol"], trigger, payload.get("auto_execute"), side=risk_check["side"],
             )
@@ -4214,10 +4555,10 @@ def run_multi_agent_meeting(
             strategy_patch.update(status="ACTIVE", style_tag=team_state["strategy_style"], last_run_id=run_id)
             strategy_patch.setdefault("thesis", (decision["rationale"] or decision["narrative"])[:1200])
         action_zh = {"BUY": "买入", "ADD": "加仓", "REDUCE": "减仓", "EXIT": "清仓", "HOLD": "观望"}[decision["action"]]
-        if synth_failed:
-            summary = f"首席策略决策失败 [{run_record['symbol'] or '组合'}]：{decision['synth_error']}；观望。"
-        elif not decision["structured_parsed"]:
-            summary = f"联席研究已记录 [{run_record['symbol'] or '组合'}]，首席未给出有效的结构化策略，本轮未生成策略卡。"
+        if not decision["structured_parsed"]:
+            summary = _SYNTH_UNSTRUCTURED_NOTICE
+            if decision.get("synth_error"):
+                summary += f"首席阶段失败：{decision['synth_error']}"
         else:
             order_note = ""
             if auto_executed:
@@ -4271,6 +4612,8 @@ def run_sandbox_single_chat(
     thread_context=None,
 ) -> dict[str, Any]:
     """Fast single-model chat inside Local Sandbox with truthful sandbox & quote context."""
+    from aq_next.providers.budgeted import BudgetedProviderError
+
     sandbox = sandbox_store.status()
     if not sandbox["enabled"]:
         raise LocalSandboxError("SANDBOX_NOT_ENABLED", "请先开启本地沙盒模拟模式。")
@@ -4289,57 +4632,56 @@ def run_sandbox_single_chat(
         except LocalSandboxError:
             symbol = ""
 
-    cfg, api_key, opt = _resolve_model_route(
-        settings_store,
-        requested_service=str(payload.get("service_id") or "").strip(),
-        requested_model=str(payload.get("model") or "").strip(),
-    )
-
-    require_sandbox_model_grant(opt, thread_context or payload)
     context_tokens = _sandbox_context_budget(payload)
-
-    system_lines = [
+    base_prompt = [
         "你是 QuantVista 专属 A 股本地模拟盘（Local Sandbox）交易与策略助手。",
         "重要说明：当前环境是用户本机的纯虚拟资金模拟练习沙盒（无券商连接、无真实资金），用户可在界面确认委托，成交取决于合格盘口和委托条件。",
         "因此请**不要**再回复“我是一个AI助手，无法接入券商/无法帮您买入”这类免责套话；请直接结合给出的行情与沙盒持仓，为用户评估买入/卖出价位、止损止盈位、仓位占比与 A 股 T+1 纪律。",
     ]
     market_snap = None
-    if include_context:
-        market_snap = fetch_market_context(
-            symbol,
-            profile_root=profile_root,
-            profile_lease=profile_lease,
-            sandbox_snapshot=sandbox,
-            market_hint=market_hint,
-            quote_fetcher=quote_fetcher,
-            allow_network=allow_network_quotes,
-        )
-        system_lines.append("\n" + format_market_and_sandbox_brief(market=market_snap, sandbox=sandbox, team_config=team_state, redact_account=bool(opt.get("remote"))))
-
-    instructions, thread_history = _sandbox_thread_model_context(thread_context, opt)
-    if instructions:
-        system_lines.append(instructions)
-    history_msgs: list[dict[str, str]] = [{"role": "system", "content": "\n".join(system_lines)}, *thread_history]
-    if thread_context is None and not opt.get("remote"):
-        for prev in (team_state.get("recent_single_chats") or [])[-4:]:
-            if prev.get("user_message") and prev.get("reply"):
-                history_msgs.append({"role": "user", "content": str(prev["user_message"])})
-                history_msgs.append({"role": "assistant", "content": str(prev["reply"])})
-    history_msgs.append({"role": "user", "content": message})
-
     cmd_key = str(payload.get("command_key") or f"sbx-chat-{secrets.token_hex(6)}")[:128]
-    res = _invoke_sandbox_model(
-        profile_root=profile_root,
-        profile_lease=profile_lease,
-        settings_store=settings_store,
-        config=cfg,
-        api_key=api_key,
-        option_row=opt, model_grant=thread_context or payload,
-        messages=history_msgs,
-        command_key=cmd_key,
-        context_tokens=context_tokens,
-        **_sandbox_reasoning_selection(payload, opt),
-    )
+    candidates = _model_candidates(team_state, "assistant") or [None]
+    for attempt, override in enumerate(candidates):
+        try:
+            cfg, api_key, opt = _resolve_model_route(
+                settings_store, role_override=override,
+                requested_service=str(payload.get("service_id") or "").strip() if override is None else "",
+                requested_model=str(payload.get("model") or "").strip(),
+            )
+            grant = thread_context or payload
+            if override is not None:
+                grant = _role_grant(team_store, settings_store, opt, grant)
+            require_sandbox_model_grant(opt, grant)
+            system_lines = base_prompt[:]
+            if include_context:
+                if market_snap is None:
+                    market_snap = fetch_market_context(
+                        symbol, profile_root=profile_root, profile_lease=profile_lease, sandbox_snapshot=sandbox,
+                        market_hint=market_hint, quote_fetcher=quote_fetcher, allow_network=allow_network_quotes,
+                    )
+                system_lines.append("\n" + format_market_and_sandbox_brief(
+                    market=market_snap, sandbox=sandbox, team_config=team_state, redact_account=bool(opt.get("remote")),
+                ))
+            instructions, thread_history = _sandbox_thread_model_context(thread_context, opt)
+            if instructions:
+                system_lines.append(instructions)
+            history_msgs = [{"role": "system", "content": "\n".join(system_lines)}, *thread_history]
+            if thread_context is None and not opt.get("remote"):
+                for prev in (team_state.get("recent_single_chats") or [])[-4:]:
+                    if prev.get("user_message") and prev.get("reply"):
+                        history_msgs.append({"role": "user", "content": str(prev["user_message"])})
+                        history_msgs.append({"role": "assistant", "content": str(prev["reply"])})
+            history_msgs.append({"role": "user", "content": message})
+            res = _invoke_sandbox_model(
+                profile_root=profile_root, profile_lease=profile_lease, settings_store=settings_store,
+                config=cfg, api_key=api_key, option_row=opt, model_grant=grant, messages=history_msgs,
+                command_key=f"{cmd_key[:112]}-fallback-{attempt}" if attempt else cmd_key,
+                context_tokens=context_tokens, **_sandbox_reasoning_selection(payload, opt, override),
+            )
+            break
+        except (LocalSandboxError, BudgetedProviderError, OSError):
+            if attempt + 1 == len(candidates):
+                raise
     turn = {
         "turn_id": f"CHAT-{secrets.token_hex(5)}",
         "created_at": _now_iso(),
@@ -4417,6 +4759,7 @@ def _hard_exit_signal(held, strategy, ap, price, high=None):
 
 def _run_direct_exit(*, sandbox_store, team_store, symbol, market, moment, followup_quote=None):
     with team_store._lock, sandbox_store._lock:
+        team_store._recover_scheduled_auto_trade_unlocked(team_store._load_unlocked(), sandbox_store)
         team_state = team_store.status()
         ap = team_state["autopilot"]
         snapshot = sandbox_store.status(now_dt=moment)
@@ -4502,23 +4845,47 @@ def _run_direct_exit(*, sandbox_store, team_store, symbol, market, moment, follo
         return run
 
 
-def _eod_due(moment: datetime, team: Mapping[str, Any], profile_root=None) -> bool:
+def _eod_due(moment: datetime, team: Mapping[str, Any], profile_root=None, *, generation=None) -> bool:
     return (team["autopilot"]["eod_review_enabled"] and trading_day(moment.date(), profile_root) is True
-            and (moment.hour, moment.minute) >= (15, 5) and team["last_eod_review_day"] != moment.date().isoformat())
+            and (moment.hour, moment.minute) >= (15, 5) and (team["last_eod_review_day"] != moment.date().isoformat()
+            or (generation is not None and all(r.get("ledger_generation", 1) != generation
+                                               for r in team["eod_reviews"] if r["day"] == moment.date().isoformat()))))
+
+
+def flush_review_edges(team_store, sandbox_store, profile_lease):
+    from aq_next.persistence.knowledge import KnowledgeStore
+
+    with team_store._lock:
+        if not team_store._load_unlocked()["pending_attribution"]:
+            return "CURRENT"
+    if profile_lease is None:
+        return "PENDING"
+    try:
+        knowledge = KnowledgeStore(team_store.profile_root, profile_lease=profile_lease)
+        return team_store.flush_attribution(sandbox_store, knowledge, projection_scope=knowledge.try_feedback_projection)
+    except (sqlite3.Error, ProfileLeaseError, OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Sandbox attribution pending: %s", type(exc).__name__)
+        return "PENDING"
 
 
 def run_eod_review(
     *, sandbox_store: LocalSandboxStore, team_store: SandboxMultiAgentStore,
-    now_dt: datetime | None = None, force: bool = False, origin_channel: str = "background",
+    now_dt: datetime | None = None, force: bool = False, origin_channel: str = "background", profile_lease=None,
 ) -> dict[str, Any]:
     moment = (now_dt or _now_dt()).astimezone(_SHANGHAI)
     day = moment.date().isoformat()
-    team = team_store.status()
-    if not force and not _eod_due(moment, team, sandbox_store.profile_root):
-        return {"status": "SKIPPED", "review": None}
-    snapshot = sandbox_store.status(now_dt=moment)
-    if not snapshot["enabled"]:
-        return {"status": "SKIPPED", "review": None}
+    team_store.migrate_risk_scans()
+    with team_store._lock:
+        team = team_store.status()
+        snapshot, fills, actions, cash = sandbox_store.attribution_snapshot(moment)
+        last_scan = next((row for row in reversed(team["risk_scans"])
+                          if row.get("ledger_generation", 1) == snapshot.get("ledger_generation")
+                          and row["trade_day"] == snapshot["sandbox_day"]), None)
+    if not snapshot["enabled"] or (not force and not _eod_due(
+        moment, team, sandbox_store.profile_root, generation=snapshot.get("ledger_generation"),
+    )):
+        return {"status": "SKIPPED", "review": None,
+                "causal_index_status": flush_review_edges(team_store, sandbox_store, profile_lease)}
     strategies = team["symbol_strategies"]
     positions = [
         {**{key: position[key] for key in ("symbol", "quantity", "available_quantity", "market_value", "unrealized_pnl")},
@@ -4527,6 +4894,35 @@ def run_eod_review(
     ]
     counts = {status: sum(card["status"] == status for card in strategies.values()) for status in ("ACTIVE", "PAUSED", "DRAFT")}
     unprotected = [position["symbol"] for position in positions if position["strategy_status"] != "ACTIVE"]
+    generation = snapshot["ledger_generation"]
+    scans, journal_gap = team_store.scan_journal.read_day(generation, snapshot["sandbox_day"])
+    observed_generations = sorted({generation, *team_store.scan_journal.generations(snapshot["sandbox_day"]),
+                                   *([generation - 1] if snapshot.get("generation_reset_day") == snapshot["sandbox_day"] else []),
+                                   *(r.get("ledger_generation", 1) for r in team["eod_reviews"]
+                                     if r.get("sandbox_day") == snapshot["sandbox_day"])})
+    if last_scan:
+        cutoff = next((i for i, row in enumerate(scans) if row["receipt_ref"] == last_scan["receipt_ref"]), None)
+        if cutoff is None:
+            journal_gap = True
+            scans = []
+        else:
+            scans = scans[:cutoff + 1]
+    else:
+        scans, journal_gap = [], True
+    attribution = segment_attribution(scans, snapshot, fills, actions, team["risk_segment"])
+    uncovered = uncovered_day_facts(snapshot["sandbox_day"], attribution, fills, actions, cash)
+    for segment in attribution:
+        for row in segment["contributions"]:
+            if row["decision_ref"] and segment["status"] == "已核对" and row["realized_pnl"] is not None:
+                row["status"] = "已绑定"
+            else:
+                row["status"] = "未解释"
+        verified = {row["fill_id"]: row for row in segment["contributions"]}
+        for row in segment["drawdown"]["contributions"]:
+            if segment["drawdown"]["status"] == "已核对" and row["fill_id"] in verified:
+                row.update(verified[row["fill_id"]])
+            else:
+                row["status"] = "未解释"
     summary = (
         f"本地沙盒收盘复盘：权益 ¥{snapshot['total_equity']}，已实现盈亏 ¥{snapshot['realized_pnl']}，"
         f"浮动盈亏 ¥{snapshot['unrealized_pnl']}，持仓 {len(positions)} 只（{len(unprotected)} 只未配置生效策略），"
@@ -4534,15 +4930,23 @@ def run_eod_review(
     )
     review = {
         "day": day, "created_at": moment.isoformat(timespec="seconds"), "sandbox_day": snapshot["sandbox_day"],
+        "attribution": attribution, "unexplained_facts": uncovered, "ledger_generation": generation,
+        "scan_journal_gap": journal_gap,
+        "day_ledger_generations": observed_generations,
+        "attribution_status": "已核对" if len(observed_generations) == 1 and attribution and not uncovered and not journal_gap and all(
+            s["status"] == "已核对" and s["drawdown"]["status"] == "已核对" and "until_next_anchor" not in s
+            and not s.get("unexplained_components") and not s["drawdown"].get("unexplained_components")
+            and all(r["status"] == "已绑定" for r in s["contributions"])
+            for s in attribution) else "未解释",
         "summary": summary, "positions": positions, "strategy_counts": counts,
         "holdings_without_active_strategy": unprotected, "pending_order_count": snapshot["pending_order_count"],
         **{key: snapshot[key] for key in ("total_equity", "available_cash", "realized_pnl", "unrealized_pnl")},
         "origin_channel": str(origin_channel or "background"),
         "sandbox_only": True, "broker_enabled": False, "live_enabled": False,
     }
-    if not team_store.record_eod_review(review, force=force):
-        return {"status": "SKIPPED", "review": None}
-    return {"status": "COMPLETED", "review": review}
+    recorded = team_store.record_eod_review(review, force=force)
+    return {"status": "COMPLETED" if recorded else "SKIPPED", "review": review if recorded else None,
+            "causal_index_status": flush_review_edges(team_store, sandbox_store, profile_lease)}
 
 
 def run_observation_cycle(
@@ -4563,6 +4967,7 @@ def run_observation_cycle(
     pending_only: bool = False,
     execution_quote_fetcher: Callable[[str], Mapping[str, Any] | None] | None = None,
     commercial_quote_fetcher: Callable | None = None,
+    silent_quote_fetcher: Callable | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Match sandbox orders and run deterministic exits before model-driven reviews."""
@@ -4578,7 +4983,7 @@ def run_observation_cycle(
     team_store.prune_trailing_highs(sandbox_store)
     team_state = team_store.status()
     ap = team_state.get("autopilot") or {}
-    if not pending_only and _eod_due(current_dt, team_state, sandbox_store.profile_root):
+    if not pending_only and _eod_due(current_dt, team_state, sandbox_store.profile_root, generation=sandbox.get("ledger_generation")):
         run_eod_review(sandbox_store=sandbox_store, team_store=team_store, now_dt=current_dt)
 
     # A-share trading session gate: save tokens & avoid noisy after-hours loops unless explicitly forced
@@ -4650,14 +5055,22 @@ def run_observation_cycle(
     sandbox_day = sandbox["sandbox_day"]
     circuit = {"tripped": False} if pending_only else team_store.evaluate_circuit(
         sandbox_day, sandbox["total_equity"], net_cash_flows=sandbox["net_cash_flows"],
+        snapshot=sandbox, observed_at=current_dt.isoformat(),
     )
 
     def matching_quote(sym, quote_time, *, network, snapshot=None):
+        pool = silent_quote_fetcher
+        if pool is None and now_dt is None and allow_network_quotes and network:
+            def pool(symbol, *, accept):
+                client = _pingan_research_client(profile_root, profile_lease, True)
+                return fetch_quote_silent_failover(symbol, terminal=_sandbox_market_terminal(),
+                                                   pingan_client=client, accept=accept)
         return select_execution_quote(
             sandbox_store.profile_root, sym, now=quote_time, mode=team_state["execution_quote_mode"],
             allow_network=allow_network_quotes and network,
             bridge_fetcher=execution_quote_fetcher, commercial_fetcher=commercial_quote_fetcher,
             commercial_snapshot=snapshot, clock=_now_dt if now_dt is None else None,
+            silent_quote_fetcher=pool,
         )
 
     def followup_exit_quote(sym):
@@ -4851,8 +5264,11 @@ def run_observation_cycle(
             else:
                 triggered_targets.append((sym, trigger_code, market))
         if not pending_only:
+            scan_time = current_dt if now_dt is not None else _now_dt()
+            sandbox = sandbox_store.status(now_dt=scan_time)
             cycle_circuit = team_store.evaluate_circuit(
-                sandbox_day, sandbox["total_equity"], net_cash_flows=sandbox["net_cash_flows"],
+                sandbox["sandbox_day"], sandbox["total_equity"], net_cash_flows=sandbox["net_cash_flows"],
+                snapshot=sandbox, observed_at=scan_time.isoformat(),
             )
             if not circuit["tripped"]:
                 circuit = cycle_circuit
@@ -4934,6 +5350,19 @@ def run_observation_cycle(
     }
 
 
+def sandbox_autopilot_required(sandbox, team):
+    from aq_next.sandbox_scheduled_tasks import classify_missed_policy
+
+    return bool(sandbox["active"] and (
+        sandbox["pending_order_count"] or team["autopilot"]["enabled"]
+        or any(task["status"] == "ACTIVE" or (
+            task["status"] == "MISSED" and classify_missed_policy(task) == "safe_auto_catch_up"
+        ) for task in team["scheduled_tasks"])
+        or any(cd.get("status") == "PENDING" for cd in team.get("scheduled_cooldowns") or ())
+        or any(alert.get("status") == "ACTIVE" for alert in team.get("intraday_alerts") or ())
+    ))
+
+
 class SandboxAutopilotWorker:
     """Poll accepted orders while strategy and scheduled research wait on separate threads."""
 
@@ -4959,6 +5388,7 @@ class SandboxAutopilotWorker:
         self._thread: Thread | None = None
         self._strategy_thread: Thread | None = None
         self._scheduled_task_thread: Thread | None = None
+        self._schedule_recovery_thread: Thread | None = None
         self._lock = RLock()
 
     @property
@@ -4987,7 +5417,7 @@ class SandboxAutopilotWorker:
             self._stop.set()
             self._wake.set()
             t = self._thread
-        if t is not None and t.is_alive():
+        if t is not None and t is not current_thread() and t.is_alive():
             t.join(timeout=timeout)
 
     def _run_strategy(self, ctx, stop: Event) -> None:
@@ -5027,6 +5457,23 @@ class SandboxAutopilotWorker:
             # The order/risk poll stays operational if a research receipt cannot be saved.
             return
 
+    def _recover_scheduled_tasks(self, ctx, stop: Event, moment: datetime) -> None:
+        _, _, sandbox_store, team_store, _ = ctx
+
+        def run_recovery(task):
+            if not stop.is_set():
+                with chat_projection():
+                    state = sandbox_store.status()
+                if state["enabled"] and state["active"]:
+                    return self._scheduled_task_runner(ctx, task)
+            return {"status": "CANCELLED", "reply": "沙盒已暂停，未执行只读补跑。"}
+
+        try:
+            if not stop.is_set():
+                recover_missed_tasks_on_startup(team_store, run_agent=run_recovery, now=moment)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Scheduled task recovery failed (%s)", type(exc).__name__)
+
     def _loop(self, stop: Event) -> None:
         try:
             self._poll(stop)
@@ -5039,8 +5486,12 @@ class SandboxAutopilotWorker:
     def _poll(self, stop: Event) -> None:
         next_due = 0.0
         next_pending_due = 0.0
+        edge_thread = None
+        next_edge_due = 0.0
         next_alert_due = 0.0
         prior_interval = None
+        recovery_pending = True
+        previous_poll_at = None
         while not stop.is_set():
             try:
                 ctx = self._context_factory()
@@ -5048,17 +5499,21 @@ class SandboxAutopilotWorker:
                     self._wake.wait(timeout=5.0)
                     self._wake.clear()
                     continue
-                _, _, sandbox_store, team_store, _ = ctx
+                profile_lease, _, sandbox_store, team_store, _ = ctx
                 moment = _now_dt()
                 sbx = sandbox_store.status(now_dt=moment)
                 ts = team_store.status()
                 ap = ts.get("autopilot") or {}
                 now_mono = time.monotonic()
                 active = sbx.get("enabled") and sbx.get("active") and not stop.is_set()
+                if previous_poll_at is not None and moment - previous_poll_at > timedelta(seconds=30):
+                    recovery_pending = True
+                previous_poll_at = moment
                 if active and sbx.get("pending_order_count") and now_mono >= next_pending_due:
                     if exchange_session_open(moment, self.profile_root):
                         run_observation_cycle(
-                            profile_root=self.profile_root, sandbox_store=sandbox_store, team_store=team_store,
+                            profile_root=self.profile_root, profile_lease=profile_lease,
+                            sandbox_store=sandbox_store, team_store=team_store,
                             execution_quote_fetcher=self._execution_quote_fetcher,
                             commercial_quote_fetcher=self._commercial_quote_fetcher,
                             pending_only=True, stop_requested=stop.is_set,
@@ -5087,18 +5542,13 @@ class SandboxAutopilotWorker:
                         if self._execution_quote_fetcher:
                             q = self._execution_quote_fetcher(sym)
                             if isinstance(q, Mapping):
-                                return q
-                            if q is not None:
-                                book = q.book("BUY") if hasattr(q, "book") else ()
-                                price = (book[0].price if book else None) or getattr(q, "prev_close", None)
-                                if price is not None:
-                                    return {
-                                        "last_price": float(price),
-                                        "prev_close": float(getattr(q, "prev_close", price) or price),
-                                    }
+                                packet = q.get("execution_quote", q)
+                                if isinstance(packet, Mapping) and any(
+                                    packet.get(key) is not None for key in ("last_price", "last", "price")
+                                ):
+                                    return q
                         try:
-                            data = terminal.read(sym, interval="1m", limit=20)
-                            return data.get("quote")
+                            return terminal.read(sym, interval="1m", limit=20)
                         except Exception:
                             return None
 
@@ -5106,17 +5556,31 @@ class SandboxAutopilotWorker:
                         try:
                             data = terminal.read(sym, interval="1m", limit=max(20, minutes + 5))
                             bars = data.get("bars") or []
-                            return bars[-max(2, minutes):] if bars else []
+                            return {**data, "bars": bars[-max(2, minutes):]}
                         except Exception:
                             return []
+
+                    def _sync_after_expiry():
+                        with self._lock:
+                            if not sandbox_autopilot_required(sandbox_store.status(now_dt=moment), team_store.status()):
+                                self.stop()
 
                     try:
                         evaluate_intraday_alerts(
                             team_store, sandbox_store=sandbox_store,
                             quote_fetcher=_alert_quote, minute_reader=_alert_minutes, now=moment,
+                            on_expired=_sync_after_expiry, require_market_evidence=True,
                         )
                     except (OSError, LocalSandboxError):
                         pass
+                if (active and recovery_pending and self._scheduled_task_runner is not None and ts["scheduled_tasks"]
+                        and (self._schedule_recovery_thread is None or not self._schedule_recovery_thread.is_alive())):
+                    self._schedule_recovery_thread = Thread(
+                        target=self._recover_scheduled_tasks, args=(ctx, stop, moment),
+                        name=f"aqn-sandbox-schedule-recovery-{self.account_id[:16]}", daemon=True,
+                    )
+                    self._schedule_recovery_thread.start()
+                    recovery_pending = False
                 if (active and self._scheduled_task_runner is not None
                         and (self._scheduled_task_thread is None or not self._scheduled_task_thread.is_alive())
                         and any(should_poll_scheduled_task(row, moment, self.profile_root)
@@ -5126,13 +5590,19 @@ class SandboxAutopilotWorker:
                         name=f"aqn-sandbox-scheduled-{self.account_id[:16]}", daemon=True,
                     )
                     self._scheduled_task_thread.start()
+                if (ts.get("pending_attribution") and profile_lease is not None and now_mono >= next_edge_due
+                        and (edge_thread is None or not edge_thread.is_alive())):
+                    edge_thread = Thread(target=flush_review_edges, args=(team_store, sandbox_store, profile_lease),
+                                         name="aqn-sandbox-attribution", daemon=True)
+                    edge_thread.start()
+                    next_edge_due = now_mono + 60.0
                 if not active or not ap.get("enabled"):
                     next_due = 0.0
                     if self._wake.wait(timeout=15.0):
                         self._wake.clear()
                         next_pending_due = 0.0
                     continue
-                if _eod_due(moment, ts, sandbox_store.profile_root):
+                if _eod_due(moment, ts, sandbox_store.profile_root, generation=sbx.get("ledger_generation")):
                     sandbox_store.auto_roll_day(now_dt=moment)
                     run_eod_review(sandbox_store=sandbox_store, team_store=team_store, now_dt=moment)
                 interval_sec = (ap["poll_interval_seconds"] if "poll_interval_seconds" in ap else

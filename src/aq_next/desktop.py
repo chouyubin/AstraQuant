@@ -1361,7 +1361,9 @@ def _prepare_existing_profiles(explicit_roots: list[Path]) -> dict[str, Any]:
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             current = registry.lookup(opener=loopback_open)
-            if current is None or current.process_id != host.process_id:
+            if (current is None or current.process_id != host.process_id) and _background_process_has_exited(
+                host.process_id,
+            ):
                 break
             time.sleep(0.25)
         else:
